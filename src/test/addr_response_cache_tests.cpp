@@ -8,7 +8,7 @@
 
 #include <boost/test/unit_test.hpp>
 
-#include <arpa/inet.h>
+#include <compat.h>
 
 #include <string>
 #include <vector>

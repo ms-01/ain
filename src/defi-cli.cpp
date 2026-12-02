@@ -27,7 +27,9 @@
 #include <fcntl.h>
 #include <functional>
 #include <memory>
+#ifndef WIN32
 #include <poll.h>
+#endif
 #include <stdio.h>
 #include <tuple>
 #include <utility>
@@ -278,6 +280,22 @@ private:
     {
         // Connect with a timeout: the socket is put into non-blocking mode for
         // the connect and polled afterwards.
+#ifdef WIN32
+        u_long nonblock = 1;
+        if (ioctlsocket(fd, FIONBIO, &nonblock) == SOCKET_ERROR) {
+            error = "could not set the socket to non-blocking mode";
+            return false;
+        }
+        if (connect(fd, addr, addr_len) == 0) {
+            nonblock = 0;
+            ioctlsocket(fd, FIONBIO, &nonblock);
+            return true;
+        }
+        if (WSAGetLastError() != WSAEWOULDBLOCK) {
+            error = strprintf("connect(): WSA error %d", WSAGetLastError());
+            return false;
+        }
+#else
         const int flags = fcntl(fd, F_GETFL, 0);
         if (flags == SOCKET_ERROR || fcntl(fd, F_SETFL, flags | O_NONBLOCK) == SOCKET_ERROR) {
             error = "could not set the socket to non-blocking mode";
@@ -291,11 +309,16 @@ private:
             error = strprintf("connect(): %s", strerror(errno));
             return false;
         }
+#endif
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLOUT;
         pfd.revents = 0;
+#ifdef WIN32
+        const int rc = WSAPoll(&pfd, 1, m_timeout * 1000);
+#else
         const int rc = poll(&pfd, 1, m_timeout * 1000);
+#endif
         if (rc == 0) {
             error = "connection timed out";
             return false;
@@ -310,7 +333,12 @@ private:
             error = strprintf("connect(): %s", strerror(err ? err : errno));
             return false;
         }
+#ifdef WIN32
+        nonblock = 0;
+        ioctlsocket(fd, FIONBIO, &nonblock);
+#else
         fcntl(fd, F_SETFL, flags);
+#endif
         return true;
     }
 
