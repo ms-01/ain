@@ -1,0 +1,82 @@
+name: Build - macOS Release (Native)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach assets to (e.g. v4.2.7-beta1). Leave empty to build current ref without release upload."
+        required: false
+        default: ""
+  release:
+    types: [published, prereleased]
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    env:
+      TARGET: aarch64-apple-darwin
+      GIT_VERSION: 1
+      MAKE_JOBS: 4
+
+    steps:
+      - name: Determine checkout ref
+        id: ref
+        shell: bash
+        run: |
+          if [[ -n "${{ inputs.tag }}" ]]; then
+            echo "checkout_ref=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+            echo "release_tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            echo "checkout_ref=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "checkout_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            echo "release_tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.checkout_ref }}
+          fetch-depth: 0
+
+      - name: Install Homebrew build dependencies
+        run: |
+          brew install autoconf automake libtool pkg-config cmake coreutils gnu-sed
+
+      - name: Install Rust 1.79 toolchain
+        run: |
+          rustup toolchain install 1.79 --profile minimal
+          rustup default 1.79
+          rustc --version
+          cargo --version
+
+      - name: Build and package macOS release (native Apple Silicon)
+        env:
+          PATH: /opt/homebrew/opt/gnu-sed/libexec/gnubin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+        run: |
+          ./make.sh release "${TARGET}"
+          ls -lh ./build/defichain-*-${TARGET}.*
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: defichain-${{ steps.ref.outputs.release_tag || github.sha }}-${{ env.TARGET }}
+          path: |
+            ./build/defichain-*-${{ env.TARGET }}.tar.gz
+            ./build/defichain-*-${{ env.TARGET }}.tar.gz.SHA256
+
+      - name: Attach binaries to GitHub Release
+        if: steps.ref.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ref.outputs.release_tag }}"
+          gh release upload "$TAG" \
+            ./build/defichain-*-${TARGET}.tar.gz \
+            ./build/defichain-*-${TARGET}.tar.gz.SHA256 \
+            --clobber
