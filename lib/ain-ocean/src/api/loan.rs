@@ -775,19 +775,29 @@ async fn map_token_amounts(
     Ok(vault_token_amounts)
 }
 
+fn parse_list_auctions_next(next: &str) -> Result<AuctionPaginationStart> {
+    let vault_id = next.get(0..64).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+    let height = next.get(64..).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+    Ok(AuctionPaginationStart {
+        vault_id: vault_id.to_string(),
+        height: height.parse::<u64>().unwrap_or_default(),
+    })
+}
+
 #[ocean_endpoint]
 async fn list_auctions(
     Query(query): Query<PaginationQuery>,
     Extension(ctx): Extension<Arc<AppContext>>,
 ) -> Result<ApiPagedResponse<VaultLiquidatedResponse>> {
-    let start = query.next.as_ref().map(|next| {
-        let vault_id = &next[0..64];
-        let height = &next[64..];
-        AuctionPaginationStart {
-            vault_id: vault_id.to_string(),
-            height: height.parse::<u64>().unwrap_or_default(),
-        }
-    });
+    let start = query
+        .next
+        .as_deref()
+        .map(parse_list_auctions_next)
+        .transpose()?;
 
     let pagination = AuctionPagination {
         start,
@@ -837,4 +847,30 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         )
         .route("/auctions", get(list_auctions))
         .layer(Extension(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn test_parse_list_auctions_next_invalid() {
+        let multibyte = "€".repeat(30);
+        for invalid in ["", "abc", &"a".repeat(63), &multibyte] {
+            let err = parse_list_auctions_next(invalid).unwrap_err();
+            let (status, _) = err.into_code_and_message();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "input: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_list_auctions_next_valid() {
+        let vault_id = "a".repeat(64);
+        let token = format!("{vault_id}12345");
+        let parsed = parse_list_auctions_next(&token).unwrap();
+        assert_eq!(parsed.vault_id, vault_id);
+        assert_eq!(parsed.height, 12345);
+    }
 }

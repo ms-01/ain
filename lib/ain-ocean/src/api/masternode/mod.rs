@@ -89,6 +89,23 @@ impl MasternodeData {
     }
 }
 
+fn parse_list_masternodes_next(q: &str) -> Result<(u32, bitcoin::Txid)> {
+    let height = q
+        .get(0..8)
+        .ok_or_else(|| Error::BadRequest {
+            msg: format!("Invalid next token: {q}"),
+        })?
+        .parse::<u32>()?;
+    let txid = q
+        .get(8..)
+        .ok_or_else(|| Error::BadRequest {
+            msg: format!("Invalid next token: {q}"),
+        })?
+        .parse::<Txid>()?;
+
+    Ok((height, txid))
+}
+
 #[ocean_endpoint]
 async fn list_masternodes(
     Query(query): Query<PaginationQuery>,
@@ -97,13 +114,8 @@ async fn list_masternodes(
     let repository = &ctx.services.masternode.by_height;
     let next = query
         .next
-        .as_ref()
-        .map(|q| {
-            let height = q[0..8].parse::<u32>()?;
-            let txid = q[8..].parse::<Txid>()?;
-
-            Ok::<(u32, bitcoin::Txid), Error>((height, txid))
-        })
+        .as_deref()
+        .map(parse_list_masternodes_next)
         .transpose()?;
 
     let height = ctx
@@ -164,4 +176,31 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/", get(list_masternodes))
         .route("/:id", get(get_masternode))
         .layer(Extension(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use bitcoin::hashes::Hash;
+
+    use super::*;
+
+    #[test]
+    fn test_parse_list_masternodes_next_invalid() {
+        let multibyte = "€".repeat(10);
+        for invalid in ["", "abc", "1234567", &multibyte] {
+            let err = parse_list_masternodes_next(invalid).unwrap_err();
+            let (status, _) = err.into_code_and_message();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "input: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_list_masternodes_next_valid() {
+        let txid_hex = "00".repeat(32);
+        let token = format!("00000123{txid_hex}");
+        let (height, txid) = parse_list_masternodes_next(&token).unwrap();
+        assert_eq!(height, 123);
+        assert_eq!(txid, Txid::from_byte_array([0u8; 32]));
+    }
 }

@@ -10,7 +10,7 @@ use snafu::OptionExt;
 use super::query::PaginationQuery;
 use crate::{
     error::{
-        Error::ToArrayError, InvalidAmountSnafu, InvalidFixedIntervalPriceSnafu,
+        Error, Error::ToArrayError, InvalidAmountSnafu, InvalidFixedIntervalPriceSnafu,
         InvalidPoolPairSymbolSnafu, InvalidPriceTickerSortKeySnafu, InvalidTokenCurrencySnafu,
     },
     hex_encoder::as_sha256,
@@ -134,10 +134,18 @@ pub fn parse_price_ticker_sort(item: &str) -> Result<PriceTickerId> {
     let count_height_token = parts
         .next()
         .context(InvalidPriceTickerSortKeySnafu { item })?;
-    let encoded_count = &count_height_token[..8];
-    let encoded_height = &count_height_token[8..16];
-    let token = &count_height_token[16..];
-    let token = token.to_string();
+    let encoded_count = count_height_token.get(..8).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {item}"),
+    })?;
+    let encoded_height = count_height_token.get(8..16).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {item}"),
+    })?;
+    let token = count_height_token
+        .get(16..)
+        .ok_or_else(|| Error::BadRequest {
+            msg: format!("Invalid next token: {item}"),
+        })?
+        .to_string();
 
     let count: [u8; 4] = hex::decode(encoded_count)?
         .try_into()
@@ -489,5 +497,26 @@ mod tests {
             .fake_paginate(&q3, |el| *el != 2)
             .collect();
         assert_eq!(fake, vec![3, 4]);
+    }
+
+    #[test]
+    fn test_parse_price_ticker_sort_invalid_tokens() {
+        use axum::http::StatusCode;
+
+        let multibyte = format!("{}-USD", "€".repeat(10));
+        for invalid in ["", "abc", "00000001-USD", &multibyte] {
+            let err = parse_price_ticker_sort(invalid).unwrap_err();
+            let (status, _) = err.into_code_and_message();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "input: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_price_ticker_sort_valid() {
+        let parsed = parse_price_ticker_sort("0000000100000002BTC-USD").unwrap();
+        assert_eq!(
+            parsed,
+            ([0, 0, 0, 1], [0, 0, 0, 2], "BTC".to_string(), "USD".to_string())
+        );
     }
 }
