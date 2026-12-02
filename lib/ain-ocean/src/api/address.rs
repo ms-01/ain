@@ -316,6 +316,35 @@ pub struct ScriptActivityVinVoutResponse {
     pub n: usize,
 }
 
+fn parse_list_transactions_next(
+    next: &str,
+) -> Result<([u8; 4], ScriptActivityTypeHex, Txid, [u8; 8])> {
+    let height = next.get(0..8).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+    let vin_vout_type = next.get(8..8 + 2).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+    let txid = next.get(8 + 2..64 + 8 + 2).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+    let n = next.get(64 + 8 + 2..).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+
+    let decoded_height = hex::decode(height)?;
+    let height = decoded_height.try_into().map_err(|_| Error::Other {
+        msg: format!("Invalid height: {}", height),
+    })?;
+    let vin_vout_type = match vin_vout_type {
+        "00" => ScriptActivityTypeHex::Vin,
+        _ => ScriptActivityTypeHex::Vout,
+    };
+    let txid = Txid::from_str(txid)?;
+    let n = n.parse::<usize>()?.to_be_bytes();
+    Ok((height, vin_vout_type, txid, n))
+}
+
 #[ocean_endpoint]
 async fn list_transactions(
     Path(Address { address }): Path<Address>,
@@ -325,30 +354,8 @@ async fn list_transactions(
     let hid = address_to_hid(&address, ctx.network)?;
     let next = query
         .next
-        .as_ref()
-        .map(|next| {
-            let height = &next[0..8];
-            let vin_vout_type = &next[8..8 + 2];
-            let txid = &next[8 + 2..64 + 8 + 2];
-            let n = &next[64 + 8 + 2..];
-
-            let decoded_height = hex::decode(height)?;
-            let height = decoded_height.try_into().map_err(|_| Error::Other {
-                msg: format!("Invalid height: {}", height),
-            })?;
-            let vin_vout_type = match vin_vout_type {
-                "00" => ScriptActivityTypeHex::Vin,
-                _ => ScriptActivityTypeHex::Vout,
-            };
-            let txid = Txid::from_str(txid)?;
-            let n = n.parse::<usize>()?.to_be_bytes();
-            Ok::<([u8; 4], ScriptActivityTypeHex, Txid, [u8; 8]), Error>((
-                height,
-                vin_vout_type,
-                txid,
-                n,
-            ))
-        })
+        .as_deref()
+        .map(parse_list_transactions_next)
         .transpose()?
         .unwrap_or((
             [0xffu8; 4],
@@ -436,6 +443,29 @@ pub struct ScriptUnspentVoutResponse {
     pub token_id: Option<u32>,
 }
 
+fn parse_list_unspent_next(next: &str) -> Result<([u8; 4], Txid, [u8; 8])> {
+    let height = next.get(0..8).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+    let txid = next.get(8..64 + 8).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+    let n = next.get(64 + 8..).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {next}"),
+    })?;
+
+    let decoded_height = hex::decode(height)?;
+    let height = decoded_height.try_into().map_err(|_| Error::Other {
+        msg: format!("Invalid height: {}", height),
+    })?;
+    let txid = Txid::from_str(txid)?;
+    let decoded_n = hex::decode(n)?;
+    let n = decoded_n.try_into().map_err(|_| Error::Other {
+        msg: format!("Invalid txno: {}", n),
+    })?;
+    Ok((height, txid, n))
+}
+
 #[ocean_endpoint]
 async fn list_transaction_unspent(
     Path(Address { address }): Path<Address>,
@@ -446,23 +476,8 @@ async fn list_transaction_unspent(
 
     let next = query
         .next
-        .as_ref()
-        .map(|next| {
-            let height = &next[0..8];
-            let txid = &next[8..64 + 8];
-            let n = &next[64 + 8..];
-
-            let decoded_height = hex::decode(height)?;
-            let height = decoded_height.try_into().map_err(|_| Error::Other {
-                msg: format!("Invalid height: {}", height),
-            })?;
-            let txid = Txid::from_str(txid)?;
-            let decoded_n = hex::decode(n)?;
-            let n = decoded_n.try_into().map_err(|_| Error::Other {
-                msg: format!("Invalid txno: {}", n),
-            })?;
-            Ok::<([u8; 4], Txid, [u8; 8]), Error>((height, txid, n))
-        })
+        .as_deref()
+        .map(parse_list_unspent_next)
         .transpose()?
         .unwrap_or(([0u8; 4], Txid::from_byte_array([0x00u8; 32]), [0u8; 8]));
 
@@ -564,4 +579,52 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
             get(list_transaction_unspent),
         )
         .layer(Extension(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn test_parse_list_transactions_next_invalid() {
+        let multibyte = "€".repeat(30);
+        for invalid in ["", "abc", "0000000100", &multibyte] {
+            let err = parse_list_transactions_next(invalid).unwrap_err();
+            let (status, _) = err.into_code_and_message();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "input: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_list_transactions_next_valid() {
+        let txid_hex = "00".repeat(32);
+        let token = format!("0000000100{txid_hex}5");
+        let (height, ty, txid, n) = parse_list_transactions_next(&token).unwrap();
+        assert_eq!(height, [0, 0, 0, 1]);
+        assert!(matches!(ty, ScriptActivityTypeHex::Vin));
+        assert_eq!(txid, Txid::from_byte_array([0u8; 32]));
+        assert_eq!(n, 5usize.to_be_bytes());
+    }
+
+    #[test]
+    fn test_parse_list_unspent_next_invalid() {
+        let multibyte = "€".repeat(30);
+        for invalid in ["", "abc", "00000001", &multibyte] {
+            let err = parse_list_unspent_next(invalid).unwrap_err();
+            let (status, _) = err.into_code_and_message();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "input: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_list_unspent_next_valid() {
+        let txid_hex = "00".repeat(32);
+        let token = format!("00000002{txid_hex}0000000000000003");
+        let (height, txid, n) = parse_list_unspent_next(&token).unwrap();
+        assert_eq!(height, [0, 0, 0, 2]);
+        assert_eq!(txid, Txid::from_byte_array([0u8; 32]));
+        assert_eq!(n, [0, 0, 0, 0, 0, 0, 0, 3]);
+    }
 }

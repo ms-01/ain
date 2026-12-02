@@ -166,6 +166,19 @@ async fn get_price(
     Ok(Response::new(Some(res)))
 }
 
+fn parse_price_feed_next(q: &str) -> Result<([u8; 8], [u8; 4])> {
+    let median_time = q.get(..16).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {q}"),
+    })?;
+    let height = q.get(16..).ok_or_else(|| Error::BadRequest {
+        msg: format!("Invalid next token: {q}"),
+    })?;
+
+    let median_time = median_time.parse::<i64>()?.to_be_bytes();
+    let height = height.parse::<u32>()?.to_be_bytes();
+    Ok((median_time, height))
+}
+
 #[ocean_endpoint]
 async fn get_feed(
     Path(key): Path<String>,
@@ -175,14 +188,8 @@ async fn get_feed(
     let (token, currency) = parse_token_currency(&key)?;
     let next = query
         .next
-        .map(|q| {
-            let median_time = &q[..16];
-            let height = &q[16..];
-
-            let median_time = median_time.parse::<i64>()?.to_be_bytes();
-            let height = height.parse::<u32>()?.to_be_bytes();
-            Ok::<([u8; 8], [u8; 4]), Error>((median_time, height))
-        })
+        .as_deref()
+        .map(parse_price_feed_next)
         .transpose()?
         .unwrap_or(([0xffu8; 8], [0xffu8; 4]));
 
@@ -546,4 +553,28 @@ pub fn router(ctx: Arc<AppContext>) -> Router {
         .route("/:key/feed/interval/:interval", get(get_feed_with_interval))
         .route("/:key/oracles", get(list_price_oracles))
         .layer(Extension(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn test_parse_price_feed_next_invalid() {
+        let multibyte = "€".repeat(10);
+        for invalid in ["", "abc", "123456789012345", &multibyte] {
+            let err = parse_price_feed_next(invalid).unwrap_err();
+            let (status, _) = err.into_code_and_message();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "input: {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_price_feed_next_valid() {
+        let (median_time, height) = parse_price_feed_next("000000170000000042").unwrap();
+        assert_eq!(median_time, 1_700_000_000i64.to_be_bytes());
+        assert_eq!(height, 42u32.to_be_bytes());
+    }
 }
