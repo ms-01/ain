@@ -140,7 +140,7 @@ enum class HTTPParseStatus {
     /** A complete request was parsed. */
     COMPLETE,
     /** The data does not contain a valid HTTP request. */
-    ERROR,
+    PARSE_ERROR,
 };
 
 /** A HTTP request that was parsed from a byte stream. */
