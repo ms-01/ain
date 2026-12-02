@@ -29,6 +29,7 @@
 #include <linux/rtnetlink.h>
 #elif defined(WIN32)
 #include <iphlpapi.h>
+using sa_family_t = ADDRESS_FAMILY;
 #elif defined(__APPLE__)
 #include <net/route.h>
 #include <sys/sysctl.h>

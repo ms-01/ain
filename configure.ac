@@ -507,7 +507,7 @@ case $host in
        AC_MSG_ERROR("windres not found")
      fi
 
-     CPPFLAGS="$CPPFLAGS -D_MT -DWIN32 -D_WINDOWS -D_WIN32_WINNT=0x0601"
+     CPPFLAGS="$CPPFLAGS -D_MT -DWIN32 -D_WINDOWS -D_WIN32_WINNT=0x0601 -DSECP256K1_STATIC"
      LEVELDB_TARGET_FLAGS="-DOS_WINDOWS"
      if test "x$CXXFLAGS_overridden" = "xno"; then
        CXXFLAGS="$CXXFLAGS -w"
@@ -1019,6 +1019,9 @@ fi
 
 dnl Check for SQLite, this is an optional additional wallet database backend
 DEFI_FIND_SQLITE
+if test x$TARGET_OS = xwindows; then
+    SQLITE_LIBS=$(echo "$SQLITE_LIBS" | sed 's/-ldl//g')
+fi
 
 if test x$build_defi_wallet$build_defi_cli$build_defi_tx$build_defid$use_tests$use_bench = xnonononononono; then
     use_boost=no
