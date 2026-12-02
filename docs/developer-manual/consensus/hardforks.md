@@ -60,15 +60,14 @@ Part of the [Consensus section](index.md) of the
 | `DF22MetachainHeight` | 3462000 | Metachain (v4.0.0) | EVM support, DUSD-looped vaults. |
 | `DF23Height` | 4006000 | DF23 | Token split transactions are added to the EVM block template (`src/miner.cpp`). |
 | `DF24Height` | 4463000 | DF24 | Token lock creation transactions are added to the EVM block template (`src/miner.cpp`). |
-| `DF25Height` | not scheduled (`INT_MAX`) | DF25 (v4.2.7+) | Bundled consensus hardening: account balance `MAX_MONEY` enforcement, stricter pool-pair liquidity arithmetic, stricter loan, vault, smart-contract and token-lock accounting. |
+| `DF25Height` | 6564035 | DF25 (v4.2.7) | Bundled consensus hardening: account balance `MAX_MONEY` enforcement, stricter pool-pair liquidity arithmetic, stricter loan, vault, smart-contract and token-lock accounting. |
 
-!!! note "DF25 is not scheduled on any public network"
+!!! note "DF25 activation status"
 
-    `DF25Height` is `std::numeric_limits<int>::max()` on mainnet, testnet,
-    Changi and DevNet, and `1` on regtest. `Consensus::IsDF25Active()`
-    (`src/consensus/params.h`) therefore returns `false` for every public
-    network until a release sets a concrete mainnet height. The activation
-    mechanism is documented in
+    `DF25Height` is `6564035` on mainnet (aligned with `nBalanceOverflowHeight`
+    and `nMNVersionGateHeight` for `v4.2.7`), `std::numeric_limits<int>::max()`
+    on testnet, Changi and DevNet, and `1` on regtest. Historical mainnet blocks
+    `<= 6564034` remain unaffected. The activation mechanism is documented in
     [Upgrade gating](upgrade-gating.md).
 
 ## All networks side by side
@@ -99,7 +98,7 @@ Part of the [Consensus section](index.md) of the
 | `DF22MetachainHeight` | 3462000 | 1150040 | 1586750 | 1586750 | 10000000 |
 | `DF23Height` | 4006000 | 1507200 | 1985600 | `INT_MAX` | 10000000 |
 | `DF24Height` | 4463000 | 1810800 | 2241000 | `INT_MAX` | 10000000 |
-| `DF25Height` | `INT_MAX` | `INT_MAX` | `INT_MAX` | `INT_MAX` | 1 |
+| `DF25Height` | 6564035 | `INT_MAX` | `INT_MAX` | `INT_MAX` | 1 |
 
 `INT_MAX` is `std::numeric_limits<int>::max()`, i.e. "not scheduled".
 

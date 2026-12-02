@@ -376,4 +376,15 @@ BOOST_AUTO_TEST_CASE(future_block_time_limit_df25_gate)
     BOOST_CHECK(belowGate - atGate >= legacyOffset - 2);
     BOOST_CHECK(belowGate - atGate <= legacyOffset + 2);
 }
+
+BOOST_AUTO_TEST_CASE(mainnet_df25_height_alignment)
+{
+    const auto mainParams = CreateChainParams(CBaseChainParams::MAIN);
+    const auto& consensus = mainParams->GetConsensus();
+    BOOST_CHECK_EQUAL(consensus.DF25Height, 6564035);
+    BOOST_CHECK_EQUAL(consensus.DF25Height, consensus.nBalanceOverflowHeight);
+    BOOST_CHECK_EQUAL(consensus.DF25Height, consensus.nMNVersionGateHeight);
+    BOOST_CHECK(!Consensus::IsDF25Active(6564034, consensus));
+    BOOST_CHECK(Consensus::IsDF25Active(6564035, consensus));
+}
 BOOST_AUTO_TEST_SUITE_END()

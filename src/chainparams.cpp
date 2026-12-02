@@ -144,7 +144,7 @@ public:
         consensus.DF22MetachainHeight = 3462000; // Nov 15th, 2023.
         consensus.DF23Height = 4006000; // May 23th, 2024.
         consensus.DF24Height = 4463000; // Oct 29th, 2024.
-        consensus.DF25Height = std::numeric_limits<int>::max();
+        consensus.DF25Height = 6564035;
         // Height from which on an overflowing transfer sum is rejected.
         // Below this height the historical behaviour is kept, so that already
         // mined blocks stay valid.
