@@ -221,7 +221,12 @@ bool TorControlConnection::ReceiveAndProcess()
     if (!b_conn) return false;
 
     char buf[4096];
-    const ssize_t nread = b_conn->Recv(buf, sizeof(buf), MSG_DONTWAIT);
+#ifdef MSG_DONTWAIT
+    const int flags = MSG_DONTWAIT;
+#else
+    const int flags = 0;
+#endif
+    const ssize_t nread = b_conn->Recv(buf, sizeof(buf), flags);
 
     if (nread < 0) {
         const int err = WSAGetLastError();
