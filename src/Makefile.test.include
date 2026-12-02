@@ -344,7 +344,7 @@ endif
 	} > "$@.new" && mv -f "$@.new" "$@"
 	@echo "Generated $@"
 
-%.raw.h: %.raw
+test/data/%.raw.h: test/data/%.raw
 	@$(MKDIR_P) $(@D)
 	@{ \
 	 echo "namespace raw_tests{" && \
