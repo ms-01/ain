@@ -107,7 +107,7 @@ bench: $(BENCH_BINARY) FORCE
 defi_bench_clean : FORCE
 	rm -f $(CLEAN_DEFI_BENCH) $(bench_bench_defi_OBJECTS) $(BENCH_BINARY)
 
-%.raw.h: %.raw
+bench/data/%.raw.h: bench/data/%.raw
 	@$(MKDIR_P) $(@D)
 	@{ \
 	 echo "static unsigned const char $(*F)_raw[] = {" && \
