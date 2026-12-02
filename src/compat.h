@@ -103,4 +103,8 @@ bool static inline IsSelectableSocket(const SOCKET& s) {
 #endif
 }
 
+#if !defined(MSG_DONTWAIT)
+#define MSG_DONTWAIT 0
+#endif
+
 #endif // DEFI_COMPAT_H
