@@ -245,13 +245,13 @@ HTTPParseStatus ParseHTTPRequest(std::string_view buffer, HTTPRequestData& out)
     if (header_end == std::string_view::npos) {
         if (buffer.size() > MAX_HEADERS_SIZE) {
             out.error = "HTTP request headers too large";
-            return HTTPParseStatus::ERROR;
+            return HTTPParseStatus::PARSE_ERROR;
         }
         return HTTPParseStatus::INCOMPLETE;
     }
     if (header_end > MAX_HEADERS_SIZE) {
         out.error = "HTTP request headers too large";
-        return HTTPParseStatus::ERROR;
+        return HTTPParseStatus::PARSE_ERROR;
     }
 
     const std::string_view head = buffer.substr(0, header_end);
@@ -272,7 +272,7 @@ HTTPParseStatus ParseHTTPRequest(std::string_view buffer, HTTPRequestData& out)
     }
     if (lines.empty()) {
         out.error = "Empty HTTP request";
-        return HTTPParseStatus::ERROR;
+        return HTTPParseStatus::PARSE_ERROR;
     }
 
     // Parse the request line: METHOD SP TARGET SP VERSION
@@ -280,12 +280,12 @@ HTTPParseStatus ParseHTTPRequest(std::string_view buffer, HTTPRequestData& out)
     const size_t first_space = request_line.find(' ');
     if (first_space == std::string_view::npos) {
         out.error = "Malformed HTTP request line";
-        return HTTPParseStatus::ERROR;
+        return HTTPParseStatus::PARSE_ERROR;
     }
     const size_t second_space = request_line.find(' ', first_space + 1);
     if (second_space == std::string_view::npos) {
         out.error = "Malformed HTTP request line";
-        return HTTPParseStatus::ERROR;
+        return HTTPParseStatus::PARSE_ERROR;
     }
     const std::string_view method = request_line.substr(0, first_space);
     const std::string_view target = request_line.substr(first_space + 1, second_space - first_space - 1);
@@ -293,11 +293,11 @@ HTTPParseStatus ParseHTTPRequest(std::string_view buffer, HTTPRequestData& out)
 
     if (method.empty() || target.empty()) {
         out.error = "Malformed HTTP request line";
-        return HTTPParseStatus::ERROR;
+        return HTTPParseStatus::PARSE_ERROR;
     }
     if (version != "HTTP/1.1" && version != "HTTP/1.0") {
         out.error = "Unsupported HTTP version";
-        return HTTPParseStatus::ERROR;
+        return HTTPParseStatus::PARSE_ERROR;
     }
     if (method == "GET") {
         out.method = HTTPRequest::GET;
@@ -322,7 +322,7 @@ HTTPParseStatus ParseHTTPRequest(std::string_view buffer, HTTPRequestData& out)
         const size_t colon = line.find(':');
         if (colon == std::string_view::npos) {
             out.error = "Malformed HTTP header";
-            return HTTPParseStatus::ERROR;
+            return HTTPParseStatus::PARSE_ERROR;
         }
         const std::string_view name = line.substr(0, colon);
         std::string_view value = line.substr(colon + 1);
@@ -356,7 +356,7 @@ HTTPParseStatus ParseHTTPRequest(std::string_view buffer, HTTPRequestData& out)
     const std::string* transfer_encoding = FindHeader(out.headers, "Transfer-Encoding");
     if (transfer_encoding && HeaderHasToken(*transfer_encoding, "chunked")) {
         out.error = "Chunked transfer encoding is not supported";
-        return HTTPParseStatus::ERROR;
+        return HTTPParseStatus::PARSE_ERROR;
     }
 
     const std::string* content_length = FindHeader(out.headers, "Content-Length");
@@ -367,12 +367,12 @@ HTTPParseStatus ParseHTTPRequest(std::string_view buffer, HTTPRequestData& out)
         const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed_length);
         if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) {
             out.error = "Invalid Content-Length header";
-            return HTTPParseStatus::ERROR;
+            return HTTPParseStatus::PARSE_ERROR;
         }
         body_length = parsed_length;
         if (body_length > MAX_BODY_SIZE) {
             out.error = "HTTP request body too large";
-            return HTTPParseStatus::ERROR;
+            return HTTPParseStatus::PARSE_ERROR;
         }
     }
 
@@ -811,7 +811,7 @@ bool HTTPServer::ProcessClientBuffer(const std::shared_ptr<HTTPRemoteClient>& cl
     HTTPRequestData data;
     const HTTPParseStatus status = ParseHTTPRequest(client->m_recv_buffer, data);
     if (status == HTTPParseStatus::INCOMPLETE) return true;
-    if (status == HTTPParseStatus::ERROR) {
+    if (status == HTTPParseStatus::PARSE_ERROR) {
         LogPrint(BCLog::HTTP, "HTTP request from %s rejected: %s\n", client->GetPeer().ToString(), data.error);
         // The connection is closed after the error response was sent
         client->m_keep_alive = false;

@@ -76,16 +76,16 @@ BOOST_AUTO_TEST_CASE(parse_malformed_request)
 {
     HTTPParseStatus status;
     Parse("GET\r\n\r\n", status);
-    BOOST_CHECK_EQUAL(status, HTTPParseStatus::ERROR);
+    BOOST_CHECK_EQUAL(status, HTTPParseStatus::PARSE_ERROR);
 
     Parse("GET / HTTP/2.0\r\n\r\n", status);
-    BOOST_CHECK_EQUAL(status, HTTPParseStatus::ERROR);
+    BOOST_CHECK_EQUAL(status, HTTPParseStatus::PARSE_ERROR);
 
     Parse("GET / HTTP/1.1\r\nbroken-header\r\n\r\n", status);
-    BOOST_CHECK_EQUAL(status, HTTPParseStatus::ERROR);
+    BOOST_CHECK_EQUAL(status, HTTPParseStatus::PARSE_ERROR);
 
     Parse("GET / HTTP/1.1\r\nContent-Length: abc\r\n\r\n", status);
-    BOOST_CHECK_EQUAL(status, HTTPParseStatus::ERROR);
+    BOOST_CHECK_EQUAL(status, HTTPParseStatus::PARSE_ERROR);
 }
 
 BOOST_AUTO_TEST_CASE(parse_headers_too_large)
@@ -93,7 +93,7 @@ BOOST_AUTO_TEST_CASE(parse_headers_too_large)
     HTTPParseStatus status;
     const std::string request = "GET /" + std::string(10000, 'x') + " HTTP/1.1\r\n\r\n";
     Parse(request, status);
-    BOOST_CHECK_EQUAL(status, HTTPParseStatus::ERROR);
+    BOOST_CHECK_EQUAL(status, HTTPParseStatus::PARSE_ERROR);
 }
 
 BOOST_AUTO_TEST_CASE(parse_keep_alive)
