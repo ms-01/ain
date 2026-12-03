@@ -19,12 +19,16 @@ Scenario:
   * Node restarts again to verify that the upgraded chain is not rewound.
 """
 
+import os
+
 from test_framework.test_framework import DefiTestFramework
 from test_framework.util import assert_equal
 
 VERSION_BIT_BALANCE_OVERFLOW = 1 << 24
 LEGACY_BLOCK_VERSION = 0x20000000  # 536870912
 ACTIVATION_HEIGHT = 205
+FORK_WARNING_TEXT = "We do not appear to fully agree with our peers"
+FORK_WARNING_LOG = "Found invalid chain at least ~120 blocks longer"
 
 
 class AutoResetTest(DefiTestFramework):
@@ -46,10 +50,11 @@ class AutoResetTest(DefiTestFramework):
         # Initial chain starts at height 200 on regtest
         assert_equal(node.getblockcount(), 200)
 
-        # 1. Mine legacy blocks across ACTIVATION_HEIGHT up to height 210
-        # (Blocks 201-210 will have nVersion = 0x20000000 without bit 24)
-        node.generate(10)
-        assert_equal(node.getblockcount(), 210)
+        # 1. Mine >120 legacy blocks across ACTIVATION_HEIGHT up to height 330
+        # (Blocks 201-330 will have nVersion = 0x20000000 without bit 24,
+        # exceeding the 120-block CheckForkWarningConditions threshold.)
+        node.generate(130)
+        assert_equal(node.getblockcount(), 330)
 
         # Verify block at ACTIVATION_HEIGHT does NOT have bit 24 set
         hash205 = node.getblockhash(ACTIVATION_HEIGHT)
@@ -100,7 +105,7 @@ class AutoResetTest(DefiTestFramework):
             block_new["version"] & VERSION_BIT_BALANCE_OVERFLOW
         ) != 0, f"Expected bit 24 in new block version {hex(block_new['version'])}"
 
-        # 8. Verify restart with clean chain does NOT rewind again
+        # 8. Verify restart with clean chain does NOT rewind again and emits no fork/corruption warning
         self.stop_node(0)
         self.start_node(
             0,
@@ -111,6 +116,50 @@ class AutoResetTest(DefiTestFramework):
             ],
         )
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT)
+
+        # Mine one more upgraded block to trigger CheckForkWarningConditions() after restart
+        node.generate(1)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT + 1)
+
+        assert FORK_WARNING_TEXT not in node.getblockchaininfo()["warnings"], (
+            f"Unexpected fork warning in getblockchaininfo: {node.getblockchaininfo()['warnings']}"
+        )
+        assert FORK_WARNING_TEXT not in node.getnetworkinfo()["warnings"], (
+            f"Unexpected fork warning in getnetworkinfo: {node.getnetworkinfo()['warnings']}"
+        )
+        debug_log_path = os.path.join(node.datadir, "regtest", "debug.log")
+        with open(debug_log_path, "r", encoding="utf-8") as f:
+            debug_log = f.read()
+        assert FORK_WARNING_LOG not in debug_log, (
+            "Unexpected CheckForkWarningConditions log for auto-reset legacy chain"
+        )
+
+        # 9. Positive regression check: an invalidated *upgraded* chain (>120 blocks)
+        # must still trigger the fork/corruption warning and not be shadowed by the legacy chain.
+        node.generate(125)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT + 126)
+        node.invalidateblock(hash_new)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 1)
+        # Restart so LoadBlockIndex() populates pindexBestInvalid from disk (skipping the
+        # legacy chain but picking up the invalidated upgraded chain), then mine one block
+        # to trigger CheckForkWarningConditions().
+        self.stop_node(0)
+        self.start_node(
+            0,
+            extra_args=[
+                f"-mnversiongateheight={ACTIVATION_HEIGHT}",
+                f"-balanceoverflowheight={ACTIVATION_HEIGHT}",
+                "-autoreset=1",
+            ],
+        )
+        node.generate(1)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT)
+        assert FORK_WARNING_TEXT in node.getblockchaininfo()["warnings"], (
+            f"Expected fork warning for invalidated upgraded chain, got: {node.getblockchaininfo()['warnings']}"
+        )
+        assert FORK_WARNING_TEXT in node.getnetworkinfo()["warnings"], (
+            f"Expected fork warning in getnetworkinfo, got: {node.getnetworkinfo()['warnings']}"
+        )
 
 
 if __name__ == "__main__":

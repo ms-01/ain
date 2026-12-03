@@ -829,6 +829,24 @@ static void AlertNotify(const std::string &strMessage) {
 #endif
 }
 
+// Returns true if pindex lies on the pre-v4.2.7 legacy chain that lacks
+// VERSION_BIT_BALANCE_OVERFLOW at nBalanceOverflowHeight (intentionally
+// invalidated by auto-reset).
+static bool IsLegacyBalanceOverflowChain(const CBlockIndex *pindex) {
+    if (!pindex) {
+        return false;
+    }
+    const auto &consensus = Params().GetConsensus();
+    if (consensus.nBalanceOverflowHeight <= 0 ||
+        consensus.nBalanceOverflowHeight == std::numeric_limits<int>::max() ||
+        pindex->nHeight < consensus.nBalanceOverflowHeight) {
+        return false;
+    }
+    const CBlockIndex *pindexActivation = pindex->GetAncestor(consensus.nBalanceOverflowHeight);
+    return pindexActivation != nullptr &&
+           (pindexActivation->nVersion & Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW) == 0;
+}
+
 static void CheckForkWarningConditions() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     AssertLockHeld(cs_main);
     // Before we get past initial download, we cannot reliably alert about forks
@@ -844,8 +862,9 @@ static void CheckForkWarningConditions() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
     }
 
     if (pindexBestForkTip ||
-        (pindexBestInvalid && pindexBestInvalid->nChainWork >
-                                  ::ChainActive().Tip()->nChainWork + (GetBlockProof(*::ChainActive().Tip()) * 120))) {
+        (pindexBestInvalid && !IsLegacyBalanceOverflowChain(pindexBestInvalid) &&
+         pindexBestInvalid->nChainWork >
+             ::ChainActive().Tip()->nChainWork + (GetBlockProof(*::ChainActive().Tip()) * 120))) {
         if (!GetfLargeWorkForkFound() && pindexBestForkBase) {
             std::string warning = std::string("'Warning: Large-work fork detected, forking after block ") +
                                   pindexBestForkBase->phashBlock->ToString() + std::string("'");
@@ -907,7 +926,8 @@ static void CheckForkWarningConditionsOnNewFork(CBlockIndex *pindexNewForkTip) E
 }
 
 void static InvalidChainFound(CBlockIndex *pindexNew) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
-    if (!pindexBestInvalid || pindexNew->nChainWork > pindexBestInvalid->nChainWork) {
+    if (!IsLegacyBalanceOverflowChain(pindexNew) &&
+        (!pindexBestInvalid || pindexNew->nChainWork > pindexBestInvalid->nChainWork)) {
         pindexBestInvalid = pindexNew;
     }
 
@@ -3524,7 +3544,7 @@ CBlockIndex *CChainState::FindMostWorkChain() {
             bool fMissingData = !(pindexTest->nStatus & BLOCK_HAVE_DATA);
             if (fFailedChain || fMissingData) {
                 // Candidate chain is not usable (either invalid or missing data)
-                if (fFailedChain &&
+                if (fFailedChain && !IsLegacyBalanceOverflowChain(pindexNew) &&
                     (pindexBestInvalid == nullptr || pindexNew->nChainWork > pindexBestInvalid->nChainWork)) {
                     pindexBestInvalid = pindexNew;
                 }
@@ -5803,12 +5823,12 @@ bool BlockManager::LoadBlockIndex(const Consensus::Params &consensus_params,
         if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && (pindex->HaveTxsDownloaded() || pindex->pprev == nullptr)) {
             block_index_candidates.insert(pindex);
         }
-        if (pindex->nStatus & BLOCK_FAILED_MASK &&
-            (!pindexBestInvalid || pindex->nChainWork > pindexBestInvalid->nChainWork)) {
-            pindexBestInvalid = pindex;
-        }
         if (pindex->pprev) {
             pindex->BuildSkip();
+        }
+        if ((pindex->nStatus & BLOCK_FAILED_MASK) && !IsLegacyBalanceOverflowChain(pindex) &&
+            (!pindexBestInvalid || pindex->nChainWork > pindexBestInvalid->nChainWork)) {
+            pindexBestInvalid = pindex;
         }
         // Active tip is not yet known during LoadBlockIndex(); validated blocks are O(1)
         // via IsValid(BLOCK_VALID_SCRIPTS) and unvalidated on-disk headers fall back to
