@@ -381,4 +381,85 @@ BOOST_AUTO_TEST_CASE(process_new_block_rejects_manipulated_merkle_root)
     BOOST_CHECK_EQUAL(catcher.rejectReason, "bad-txnmrklroot");
 }
 
+/**
+ * Verify that IsInitialBlockDownload() bypasses the nMaxTipAge check strictly
+ * at m_chain.Height() == consensus.nBalanceOverflowHeight - 1 (when
+ * 1 < nBalanceOverflowHeight < INT_MAX and nChainWork >= nMinimumChainWork).
+ */
+BOOST_AUTO_TEST_CASE(ibd_maxtipage_bypass_at_autoreset_height)
+{
+    auto &consensus = const_cast<Consensus::Params &>(Params().GetConsensus());
+    const int origOverflowHeight = consensus.nBalanceOverflowHeight;
+    const arith_uint256 origMinWork = nMinimumChainWork;
+    const int64_t origMaxTipAge = nMaxTipAge;
+
+    // Restore global state even if an assertion fails.
+    struct RestoreGuard {
+        Consensus::Params &c;
+        int h;
+        arith_uint256 w;
+        int64_t age;
+        ~RestoreGuard() {
+            c.nBalanceOverflowHeight = h;
+            nMinimumChainWork = w;
+            nMaxTipAge = age;
+        }
+    } guard{consensus, origOverflowHeight, origMinWork, origMaxTipAge};
+
+    nMaxTipAge = 3600;
+    nMinimumChainWork = arith_uint256(10);
+    const uint32_t agedTime = static_cast<uint32_t>(GetTime() - nMaxTipAge - 86400);
+
+    // Build a small 4-block chain (heights 0..3) with an aged timestamp.
+    std::vector<CBlockIndex> blocks(4);
+    for (int i = 0; i < 4; ++i) {
+        blocks[i].nHeight = i;
+        blocks[i].nTime = agedTime;
+        blocks[i].nChainWork = arith_uint256(10);
+        blocks[i].pprev = (i > 0) ? &blocks[i - 1] : nullptr;
+    }
+
+    // 1. Regtest default (nBalanceOverflowHeight == 1) at genesis (height 0): must stay in IBD.
+    {
+        consensus.nBalanceOverflowHeight = 1;
+        CChainState cs;
+        cs.m_chain.SetTip(&blocks[0]);
+        BOOST_CHECK(cs.IsInitialBlockDownload());
+    }
+
+    // 2. Aged tip below nBalanceOverflowHeight - 1 (height 2 vs 4 - 1 = 3): must stay in IBD.
+    {
+        consensus.nBalanceOverflowHeight = 4;
+        CChainState cs;
+        cs.m_chain.SetTip(&blocks[2]);
+        BOOST_CHECK(cs.IsInitialBlockDownload());
+    }
+
+    // 3. Aged tip at nBalanceOverflowHeight - 1 (height 3 == 4 - 1) with sufficient chain work: exits IBD.
+    {
+        consensus.nBalanceOverflowHeight = 4;
+        CChainState cs;
+        cs.m_chain.SetTip(&blocks[3]);
+        BOOST_CHECK(!cs.IsInitialBlockDownload());
+    }
+
+    // 4. Aged tip at nBalanceOverflowHeight - 1 but below nMinimumChainWork: must stay in IBD.
+    {
+        consensus.nBalanceOverflowHeight = 4;
+        blocks[3].nChainWork = arith_uint256(5);
+        CChainState cs;
+        cs.m_chain.SetTip(&blocks[3]);
+        BOOST_CHECK(cs.IsInitialBlockDownload());
+        blocks[3].nChainWork = arith_uint256(10);
+    }
+
+    // 5. Disabled / INT_MAX height: must stay in IBD.
+    {
+        consensus.nBalanceOverflowHeight = std::numeric_limits<int>::max();
+        CChainState cs;
+        cs.m_chain.SetTip(&blocks[3]);
+        BOOST_CHECK(cs.IsInitialBlockDownload());
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

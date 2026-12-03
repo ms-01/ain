@@ -782,7 +782,15 @@ bool CChainState::IsInitialBlockDownload() const {
     if (m_chain.Tip()->nChainWork < nMinimumChainWork) {
         return true;
     }
-    if (m_chain.Tip()->GetBlockTime() < (GetTime() - nMaxTipAge)) {
+    // Allow nodes that auto-reset to nBalanceOverflowHeight - 1 to leave IBD even
+    // when the reset tip is older than nMaxTipAge (e.g. mainnet height 6,564,034).
+    // Requiring nBalanceOverflowHeight > 1 prevents Regtest genesis (height 0 with
+    // default nBalanceOverflowHeight == 1) from prematurely exiting IBD.
+    const auto &consensus = Params().GetConsensus();
+    const bool atAutoResetTip = consensus.nBalanceOverflowHeight > 1 &&
+                                consensus.nBalanceOverflowHeight < std::numeric_limits<int>::max() &&
+                                m_chain.Height() == consensus.nBalanceOverflowHeight - 1;
+    if (!atAutoResetTip && m_chain.Tip()->GetBlockTime() < (GetTime() - nMaxTipAge)) {
         return true;
     }
     LogPrintf("Leaving InitialBlockDownload (latching to false)\n");
