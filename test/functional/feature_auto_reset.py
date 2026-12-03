@@ -62,22 +62,29 @@ class AutoResetTest(DefiTestFramework):
         mempool_before = node.getrawmempool()
         assert len(mempool_before) > 0, "Mempool should have unconfirmed transactions"
 
-        # 3. Stop node 0 (persisting mempool.dat)
+        # 3. Record block 204 timestamp before stopping node 0 (persisting mempool.dat)
+        tip204_time = node.getblockheader(node.getblockhash(ACTIVATION_HEIGHT - 1))["time"]
+        aged_mocktime = tip204_time + 30 * 24 * 3600  # 30 days after block 204
         self.stop_node(0)
 
         # 4. Restart node 0 with v4.2.6.1 rules active (-autoreset=1, gate and overflow active at 205)
+        #    and an aged tip (mocktime > nMaxTipAge ahead of block 204) to verify that the
+        #    auto-reset tip bypasses the IBD maxtipage check and allows minting block 205.
         self.start_node(
             0,
             extra_args=[
                 f"-mnversiongateheight={ACTIVATION_HEIGHT}",
                 f"-balanceoverflowheight={ACTIVATION_HEIGHT}",
                 "-autoreset=1",
+                f"-mocktime={aged_mocktime}",
             ],
         )
 
         # 5. Verify that Auto-Reset rewound the active chain to ACTIVATION_HEIGHT - 1 (204)
+        #    and exited IBD despite the tip being 30 days older than mocktime.
         current_height = node.getblockcount()
         assert_equal(current_height, ACTIVATION_HEIGHT - 1)
+        assert_equal(node.getblockchaininfo()["initialblockdownload"], False)
 
         # 6. Verify that the legacy mempool was discarded
         mempool_after = node.getrawmempool()
