@@ -1686,6 +1686,24 @@ class EVMTest(DefiTestFramework):
             self.eth_address, nonce, 101, 21001, self.to_address, 2
         )  # must be higher by at least one to make it to the mempool
 
+    def test_evmtx_with_data(self):
+        self.nodes[0].clearmempool()
+        nonce = self.nodes[0].w3.eth.get_transaction_count(self.eth_address)
+        data = "deadbeef01020304"
+        self.nodes[0].evmtx(
+            self.eth_address, nonce, 100, 30000, self.to_address, 1, data
+        )
+        self.nodes[0].generate(1)
+
+        block = self.nodes[0].eth_getBlockByNumber("latest", True)
+        assert_equal(len(block["transactions"]), 1)
+        tx = block["transactions"][0]
+        assert_equal(tx["input"], f"0x{data}")
+
+        receipt = self.nodes[0].eth_getTransactionReceipt(tx["hash"])
+        gas_used = int(receipt["gasUsed"], 16)
+        assert gas_used > 21000, f"Expected gasUsed > 21000, got {gas_used}"
+
     def run_test(self):
         # Check ERC55 wallet support
         self.erc55_wallet_support()
@@ -1730,6 +1748,7 @@ class EVMTest(DefiTestFramework):
         # self.test_gas_target_factor()
 
         self.test_min_rbf()
+        self.test_evmtx_with_data()
 
 
 if __name__ == "__main__":
