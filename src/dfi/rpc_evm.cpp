@@ -5,6 +5,7 @@
 #include <dfi/errors.h>
 #include <dfi/vaulthistory.h>
 #include <ffi/ffihelpers.h>
+#include <iterator>
 #include <key_io.h>
 #include <util/strencodings.h>
 
@@ -125,7 +126,7 @@ UniValue evmtx(const JSONRPCRequest &request) {
 
         const auto inputVec = ParseHex(inputStr);
         input.reserve(inputVec.size());
-        std::copy(inputVec.begin(), inputVec.end(), input.begin());
+        std::copy(inputVec.begin(), inputVec.end(), std::back_inserter(input));
     }
 
     std::array<uint8_t, 32> privKey{};
