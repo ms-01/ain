@@ -379,32 +379,70 @@ BOOST_AUTO_TEST_CASE(check_mn_version_gate)
     const auto chainParams = CreateChainParams(CBaseChainParams::REGTEST);
     Consensus::Params params = chainParams->GetConsensus();
     params.nMNVersionGateHeight = 205;
+    params.nMNVersionGateMinTime = 0;
 
     const int32_t legacyVersion = VERSIONBITS_TOP_BITS;
     const int32_t upgradedVersion = VERSIONBITS_TOP_BITS | Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW;
+    const int64_t minTime = 1796000000;
 
     std::string rejectReason;
     std::string debugMessage;
 
     // Below gate height: legacy version is accepted.
-    BOOST_CHECK(CheckMNVersionGate(legacyVersion, 204, params, &rejectReason, &debugMessage));
+    BOOST_CHECK(CheckMNVersionGate(legacyVersion, minTime - 100, 204, params, &rejectReason, &debugMessage));
     BOOST_CHECK(rejectReason.empty());
     BOOST_CHECK(debugMessage.empty());
 
     // At gate height: legacy version is rejected with bad-version(...).
-    BOOST_CHECK(!CheckMNVersionGate(legacyVersion, 205, params, &rejectReason, &debugMessage));
+    BOOST_CHECK(!CheckMNVersionGate(legacyVersion, minTime, 205, params, &rejectReason, &debugMessage));
     BOOST_CHECK_EQUAL(rejectReason, "bad-version(0x20000000)");
     BOOST_CHECK(debugMessage.find("height 205") != std::string::npos);
 
     // Above gate height: legacy version is rejected.
     rejectReason.clear();
     debugMessage.clear();
-    BOOST_CHECK(!CheckMNVersionGate(legacyVersion, 300, params, &rejectReason, &debugMessage));
+    BOOST_CHECK(!CheckMNVersionGate(legacyVersion, minTime, 300, params, &rejectReason, &debugMessage));
     BOOST_CHECK_EQUAL(rejectReason, "bad-version(0x20000000)");
 
-    // At and above gate height: upgraded version with bit 24 passes.
-    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, 205, params));
-    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, 300, params));
+    // With nMNVersionGateMinTime == 0 (disabled): upgraded version passes regardless of timestamp.
+    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, 1, 205, params));
+    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, minTime, 300, params));
+
+    // Enable minimum timestamp enforcement at or above gate height.
+    params.nMNVersionGateMinTime = minTime;
+
+    // Below gate height: timestamps before minTime are still accepted.
+    rejectReason.clear();
+    debugMessage.clear();
+    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, minTime - 1, 204, params, &rejectReason, &debugMessage));
+    BOOST_CHECK(rejectReason.empty());
+
+    // At gate height without bit 24 and before minTime: bit-24 check takes precedence
+    // so legacy v4.2.5 blocks still fail with bad-version (non-bannable).
+    rejectReason.clear();
+    debugMessage.clear();
+    BOOST_CHECK(!CheckMNVersionGate(legacyVersion, minTime - 1, 205, params, &rejectReason, &debugMessage));
+    BOOST_CHECK_EQUAL(rejectReason, "bad-version(0x20000000)");
+
+    // At gate height with bit 24 and timestamp == minTime - 1: rejected with time-before-restart.
+    rejectReason.clear();
+    debugMessage.clear();
+    BOOST_CHECK(!CheckMNVersionGate(upgradedVersion, minTime - 1, 205, params, &rejectReason, &debugMessage));
+    BOOST_CHECK_EQUAL(rejectReason, "time-before-restart");
+    BOOST_CHECK(debugMessage.find("height 205") != std::string::npos);
+
+    // Above gate height with bit 24 and timestamp < minTime: rejected with time-before-restart.
+    rejectReason.clear();
+    debugMessage.clear();
+    BOOST_CHECK(!CheckMNVersionGate(upgradedVersion, minTime - 100, 300, params, &rejectReason, &debugMessage));
+    BOOST_CHECK_EQUAL(rejectReason, "time-before-restart");
+
+    // At and above gate height with bit 24 and timestamp >= minTime: accepted.
+    rejectReason.clear();
+    debugMessage.clear();
+    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, minTime, 205, params, &rejectReason, &debugMessage));
+    BOOST_CHECK(rejectReason.empty());
+    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, minTime + 30, 300, params));
 }
 
 

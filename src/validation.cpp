@@ -2119,7 +2119,12 @@ bool CChainState::ConnectBlock(const CBlock &block,
     {
         std::string rejectReason;
         std::string debugMessage;
-        if (!CheckMNVersionGate(block.nVersion, pindex->nHeight, chainparams.GetConsensus(), &rejectReason, &debugMessage)) {
+        if (!CheckMNVersionGate(block.nVersion,
+                                block.GetBlockTime(),
+                                pindex->nHeight,
+                                chainparams.GetConsensus(),
+                                &rejectReason,
+                                &debugMessage)) {
             return state.Invalid(ValidationInvalidReason::CONSENSUS,
                                  error("%s: %s", __func__, debugMessage),
                                  rejectReason,
@@ -4158,7 +4163,7 @@ bool CChainState::EnforceMNVersionGate(CValidationState &state,
             if (candidate->nStatus & BLOCK_FAILED_MASK) {
                 continue;
             }
-            if (!CheckMNVersionGate(candidate->nVersion, candidate->nHeight, consensus)) {
+            if (!CheckMNVersionGate(candidate->nVersion, candidate->GetBlockTime(), candidate->nHeight, consensus)) {
                 violators.insert(candidate);
             }
         }
@@ -4829,6 +4834,7 @@ std::vector<unsigned char> GenerateCoinbaseCommitment(CBlock &block,
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
 bool CheckMNVersionGate(int32_t nVersion,
+                        int64_t nBlockTime,
                         int nHeight,
                         const Consensus::Params &consensusParams,
                         std::string *rejectReason,
@@ -4845,6 +4851,19 @@ bool CheckMNVersionGate(int32_t nVersion,
                 "rejected outdated nVersion=0x%08x block at height %d (missing overflow fix signal)",
                 nVersion,
                 nHeight);
+        }
+        return false;
+    }
+    if (consensusParams.nMNVersionGateMinTime > 0 && nBlockTime < consensusParams.nMNVersionGateMinTime) {
+        if (rejectReason) {
+            *rejectReason = "time-before-restart";
+        }
+        if (debugMessage) {
+            *debugMessage = strprintf(
+                "block at height %d is dated before the restart time. Block time: %d Min time: %d",
+                nHeight,
+                nBlockTime,
+                consensusParams.nMNVersionGateMinTime);
         }
         return false;
     }
@@ -4950,18 +4969,25 @@ static bool ContextualCheckBlockHeader(const CBlockHeader &block,
     }
 
     // Masternode Version Gate: reject blocks that do not signal the overflow fix
+    // or are dated before the coordinated restart time.
     {
         std::string rejectReason;
         std::string debugMessage;
-        if (!CheckMNVersionGate(block.nVersion, nHeight, consensusParams, &rejectReason, &debugMessage)) {
-            // This is a version skew of the peer software and not a misbehaviour of the peer.
-            // The dedicated reason allows the P2P layer to not punish such a peer, see
-            // MaybePunishNode() in net_processing.cpp.
-            return state.Invalid(
-                ValidationInvalidReason::BLOCK_INVALID_HEADER_VERSION,
-                false,
-                rejectReason,
-                debugMessage);
+        if (!CheckMNVersionGate(block.nVersion,
+                                block.GetBlockTime(),
+                                nHeight,
+                                consensusParams,
+                                &rejectReason,
+                                &debugMessage)) {
+            // Missing bit 24 is a version skew of legacy peer software and not
+            // misbehaviour; keep BLOCK_INVALID_HEADER_VERSION so MaybePunishNode()
+            // does not ban legacy peers. A timestamp violation on an upgraded
+            // block uses BLOCK_INVALID_HEADER so AcceptBlockHeader() preserves
+            // the "time-before-restart" rejection reason.
+            const auto reason = (rejectReason == "time-before-restart")
+                                    ? ValidationInvalidReason::BLOCK_INVALID_HEADER
+                                    : ValidationInvalidReason::BLOCK_INVALID_HEADER_VERSION;
+            return state.Invalid(reason, false, rejectReason, debugMessage);
         }
     }
 

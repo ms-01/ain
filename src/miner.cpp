@@ -1297,6 +1297,13 @@ namespace pos {
             lastBlockSeen = tip->GetBlockHash();
         }
 
+        const auto &consensus = chainparams.GetConsensus();
+        if (blockHeight >= consensus.nMNVersionGateHeight &&
+            consensus.nMNVersionGateMinTime > 0 &&
+            nLastCoinStakeSearchTime < consensus.nMNVersionGateMinTime - 1) {
+            nLastCoinStakeSearchTime = consensus.nMNVersionGateMinTime - 1;
+        }
+
         withSearchInterval(
             [&](const int64_t currentTime, const int64_t lastSearchTime, const int64_t futureTime) {
                 // update last block creation attempt ts for the master node here

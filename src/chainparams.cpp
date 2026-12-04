@@ -156,6 +156,10 @@ public:
         // This is a consensus constant: it must be identical on every node.
         consensus.nBalanceOverflowHeight = 6564035;
         consensus.nMNVersionGateHeight = 6564035;
+        // RELEASE BLOCKER: set this to the agreed restart time (Unix seconds,
+        // UTC) before tagging v4.2.7. While it is 0 the rule is disabled and
+        // blocks can be minted inside the pre-restart time gap.
+        consensus.nMNVersionGateMinTime = 0;
 
         consensus.pos.diffLimit = uint256S("00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
 //        consensus.pos.nTargetTimespan = 14 * 24 * 60 * 60; // two weeks
@@ -1432,6 +1436,10 @@ void SetupCommonArgActivationParams(Consensus::Params &consensus) {
     // SetupCommonArgActivationParams).
     UpdateHeightValidation("Balance Overflow Height", "-balanceoverflowheight", consensus.nBalanceOverflowHeight);
     UpdateHeightValidation("Masternode Version Gate Height", "-mnversiongateheight", consensus.nMNVersionGateHeight);
+    consensus.nMNVersionGateMinTime = gArgs.GetArg("-mnversiongatemintime", consensus.nMNVersionGateMinTime);
+    if (consensus.nMNVersionGateMinTime < 0) {
+        throw std::runtime_error("Invalid -mnversiongatemintime: the time cannot be negative");
+    }
 
     if (gArgs.GetBoolArg("-simulatemainnet", false)) {
         consensus.pos.nTargetTimespan = 5 * 60; // 5 min == 10 blocks
