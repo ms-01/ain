@@ -414,6 +414,7 @@ BASE_SCRIPTS = [
     "feature_dfi_rpc_boundaries.py",
     "feature_dfi_customtx_reorg.py",
     "feature_mn_version_gate.py",
+    "feature_mn_version_gate_restart.py",
     "feature_accounts_validation.py",
     "feature_listaccounts_pagination.py",
     "feature_on_chain_government.py",

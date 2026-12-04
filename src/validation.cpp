@@ -2114,6 +2114,19 @@ bool CChainState::ConnectBlock(const CBlock &block,
         return false;
     }
 
+    // Enforce the masternode version gate even for blocks whose headers were
+    // already stored in the block index before upgrade or reconsidered via RPC.
+    {
+        std::string rejectReason;
+        std::string debugMessage;
+        if (!CheckMNVersionGate(block.nVersion, pindex->nHeight, chainparams.GetConsensus(), &rejectReason, &debugMessage)) {
+            return state.Invalid(ValidationInvalidReason::CONSENSUS,
+                                 error("%s: %s", __func__, debugMessage),
+                                 rejectReason,
+                                 debugMessage);
+        }
+    }
+
     // Reset phanton TX to block TX count
     nPhantomBurnTx = block.vtx.size();
 
@@ -4118,6 +4131,160 @@ bool InvalidateBlock(CValidationState &state, const CChainParams &chainparams, C
     return ::ChainstateActive().InvalidateBlock(state, chainparams, pindex);
 }
 
+bool CChainState::EnforceMNVersionGate(CValidationState &state,
+                                       const CChainParams &chainparams,
+                                       bool fAllowRewind,
+                                       int &nRewound) {
+    nRewound = 0;
+    const auto &consensus = chainparams.GetConsensus();
+    if (consensus.nMNVersionGateHeight <= 0 ||
+        consensus.nMNVersionGateHeight == std::numeric_limits<int>::max()) {
+        return true;
+    }
+
+    CBlockIndex *pindexRewind = nullptr;
+    size_t markedSideBlocks = 0;
+
+    {
+        LOCK(cs_main);
+
+        // 1. Collect all non-failed blocks at or above nMNVersionGateHeight that fail the gate.
+        std::set<CBlockIndex *> violators;
+        for (const auto &entry : m_blockman.m_block_index) {
+            CBlockIndex *candidate = entry.second;
+            if (!candidate || candidate->nHeight < consensus.nMNVersionGateHeight) {
+                continue;
+            }
+            if (candidate->nStatus & BLOCK_FAILED_MASK) {
+                continue;
+            }
+            if (!CheckMNVersionGate(candidate->nVersion, candidate->nHeight, consensus)) {
+                violators.insert(candidate);
+            }
+        }
+
+        if (violators.empty()) {
+            return true;
+        }
+
+        // 2. Find lowest-height violator on the active chain, if any.
+        for (CBlockIndex *violator : violators) {
+            if (m_chain.Contains(violator)) {
+                if (!pindexRewind || violator->nHeight < pindexRewind->nHeight) {
+                    pindexRewind = violator;
+                }
+            }
+        }
+
+        // 3. Mark all non-active-chain violators as failed.
+        // Include m_chain.Contains(violator->pprev) in fRoot so a side-branch violator
+        // whose parent is on the active chain always has a BLOCK_FAILED_VALID root even
+        // if fAllowRewind is false or InvalidateBlock() stops early (CheckBlockIndex invariant).
+        std::vector<CBlockIndex *> newFailedRoots;
+        for (CBlockIndex *violator : violators) {
+            if (m_chain.Contains(violator)) {
+                continue;
+            }
+            const bool fRoot = !violator->pprev || m_chain.Contains(violator->pprev) ||
+                               (violators.count(violator->pprev) == 0 &&
+                                !(violator->pprev->nStatus & BLOCK_FAILED_MASK));
+            violator->nStatus |= fRoot ? BLOCK_FAILED_VALID : BLOCK_FAILED_CHILD;
+            setDirtyBlockIndex.insert(violator);
+            setBlockIndexCandidates.erase(violator);
+            if (fRoot) {
+                m_blockman.m_failed_blocks.insert(violator);
+                newFailedRoots.push_back(violator);
+            }
+            ++markedSideBlocks;
+        }
+
+        // 4. Propagate BLOCK_FAILED_CHILD to any compliant non-active-chain descendants
+        // of the newly failed side-branch roots.
+        if (!newFailedRoots.empty()) {
+            for (const auto &entry : m_blockman.m_block_index) {
+                CBlockIndex *candidate = entry.second;
+                if (!candidate || (candidate->nStatus & BLOCK_FAILED_MASK) || m_chain.Contains(candidate)) {
+                    continue;
+                }
+                for (CBlockIndex *root : newFailedRoots) {
+                    if (candidate->nHeight > root->nHeight &&
+                        candidate->GetAncestor(root->nHeight) == root) {
+                        candidate->nStatus |= BLOCK_FAILED_CHILD;
+                        setDirtyBlockIndex.insert(candidate);
+                        setBlockIndexCandidates.erase(candidate);
+                        ++markedSideBlocks;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (markedSideBlocks > 0) {
+            LogPrintf("Auto-Reset: Marked %zu stored non-compliant side-branch block(s) at/above height %d as invalid\n",
+                      markedSideBlocks,
+                      consensus.nMNVersionGateHeight);
+            if (pindexBestHeader != nullptr && (pindexBestHeader->nStatus & BLOCK_FAILED_MASK) &&
+                m_chain.Tip() != nullptr) {
+                m_blockman.RecomputeBestHeader(m_chain.Tip());
+            }
+        }
+    }
+
+    // 5. Rewind active chain if it contains a violator and rewind is permitted.
+    if (pindexRewind != nullptr && fAllowRewind) {
+        int nHeightBefore = 0;
+        {
+            LOCK(cs_main);
+            nHeightBefore = m_chain.Height();
+        }
+        LogPrintf("Auto-Reset: Legacy chain detected at height %d without overflow fix signal (block %s). Automatically invalidating...\n",
+                  pindexRewind->nHeight,
+                  pindexRewind->GetBlockHash().ToString());
+        if (!InvalidateBlock(state, chainparams, pindexRewind)) {
+            LogPrintf("Auto-Reset: InvalidateBlock failed: %s\n", FormatStateMessage(state));
+            return false;
+        }
+        int nHeightAfter = 0;
+        {
+            LOCK(cs_main);
+            nHeightAfter = m_chain.Height();
+            nRewound = nHeightBefore - nHeightAfter;
+            // Propagate BLOCK_FAILED_CHILD to any remaining non-active-chain descendants
+            // of pindexRewind (e.g., compliant blocks built on top of the invalidated active chain).
+            bool markedDescendant = false;
+            for (const auto &entry : m_blockman.m_block_index) {
+                CBlockIndex *candidate = entry.second;
+                if (!candidate || (candidate->nStatus & BLOCK_FAILED_MASK) || m_chain.Contains(candidate)) {
+                    continue;
+                }
+                if (candidate->nHeight > pindexRewind->nHeight &&
+                    candidate->GetAncestor(pindexRewind->nHeight) == pindexRewind) {
+                    candidate->nStatus |= BLOCK_FAILED_CHILD;
+                    setDirtyBlockIndex.insert(candidate);
+                    setBlockIndexCandidates.erase(candidate);
+                    markedDescendant = true;
+                }
+            }
+            if (markedDescendant && pindexBestHeader != nullptr &&
+                (pindexBestHeader->nStatus & BLOCK_FAILED_MASK) && m_chain.Tip() != nullptr) {
+                m_blockman.RecomputeBestHeader(m_chain.Tip());
+            }
+        }
+        LogPrintf("Auto-Reset: Successfully rewound active chain by %d block(s) to height %d\n",
+                  nRewound,
+                  nHeightAfter);
+    }
+
+    return true;
+}
+
+bool EnforceMNVersionGate(CValidationState &state,
+                          const CChainParams &chainparams,
+                          bool fAllowRewind,
+                          int &nRewound) {
+    return ::ChainstateActive().EnforceMNVersionGate(state, chainparams, fAllowRewind, nRewound);
+}
+
 void CChainState::ResetBlockFailureFlags(CBlockIndex *pindex) {
     AssertLockHeld(cs_main);
 
@@ -4661,6 +4828,29 @@ std::vector<unsigned char> GenerateCoinbaseCommitment(CBlock &block,
  *  in ConnectBlock ().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
+bool CheckMNVersionGate(int32_t nVersion,
+                        int nHeight,
+                        const Consensus::Params &consensusParams,
+                        std::string *rejectReason,
+                        std::string *debugMessage) {
+    if (nHeight < consensusParams.nMNVersionGateHeight) {
+        return true;
+    }
+    if ((nVersion & Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW) == 0) {
+        if (rejectReason) {
+            *rejectReason = strprintf("bad-version(0x%08x)", nVersion);
+        }
+        if (debugMessage) {
+            *debugMessage = strprintf(
+                "rejected outdated nVersion=0x%08x block at height %d (missing overflow fix signal)",
+                nVersion,
+                nHeight);
+        }
+        return false;
+    }
+    return true;
+}
+
 static bool ContextualCheckBlockHeader(const CBlockHeader &block,
                                        CValidationState &state,
                                        const CChainParams &params,
@@ -4760,18 +4950,18 @@ static bool ContextualCheckBlockHeader(const CBlockHeader &block,
     }
 
     // Masternode Version Gate: reject blocks that do not signal the overflow fix
-    if (nHeight >= consensusParams.nMNVersionGateHeight) {
-        if ((block.nVersion & Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW) == 0) {
+    {
+        std::string rejectReason;
+        std::string debugMessage;
+        if (!CheckMNVersionGate(block.nVersion, nHeight, consensusParams, &rejectReason, &debugMessage)) {
             // This is a version skew of the peer software and not a misbehaviour of the peer.
             // The dedicated reason allows the P2P layer to not punish such a peer, see
             // MaybePunishNode() in net_processing.cpp.
             return state.Invalid(
                 ValidationInvalidReason::BLOCK_INVALID_HEADER_VERSION,
                 false,
-                strprintf("bad-version(0x%08x)", block.nVersion),
-                strprintf("rejected outdated nVersion=0x%08x block at height %d (missing overflow fix signal)",
-                          block.nVersion,
-                          nHeight));
+                rejectReason,
+                debugMessage);
         }
     }
 

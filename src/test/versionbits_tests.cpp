@@ -374,5 +374,38 @@ BOOST_AUTO_TEST_CASE(versionbits_mn_version_gate)
     BOOST_CHECK_NE(ComputeBlockVersion(tip, params) & Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW, 0);
 }
 
+BOOST_AUTO_TEST_CASE(check_mn_version_gate)
+{
+    const auto chainParams = CreateChainParams(CBaseChainParams::REGTEST);
+    Consensus::Params params = chainParams->GetConsensus();
+    params.nMNVersionGateHeight = 205;
+
+    const int32_t legacyVersion = VERSIONBITS_TOP_BITS;
+    const int32_t upgradedVersion = VERSIONBITS_TOP_BITS | Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW;
+
+    std::string rejectReason;
+    std::string debugMessage;
+
+    // Below gate height: legacy version is accepted.
+    BOOST_CHECK(CheckMNVersionGate(legacyVersion, 204, params, &rejectReason, &debugMessage));
+    BOOST_CHECK(rejectReason.empty());
+    BOOST_CHECK(debugMessage.empty());
+
+    // At gate height: legacy version is rejected with bad-version(...).
+    BOOST_CHECK(!CheckMNVersionGate(legacyVersion, 205, params, &rejectReason, &debugMessage));
+    BOOST_CHECK_EQUAL(rejectReason, "bad-version(0x20000000)");
+    BOOST_CHECK(debugMessage.find("height 205") != std::string::npos);
+
+    // Above gate height: legacy version is rejected.
+    rejectReason.clear();
+    debugMessage.clear();
+    BOOST_CHECK(!CheckMNVersionGate(legacyVersion, 300, params, &rejectReason, &debugMessage));
+    BOOST_CHECK_EQUAL(rejectReason, "bad-version(0x20000000)");
+
+    // At and above gate height: upgraded version with bit 24 passes.
+    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, 205, params));
+    BOOST_CHECK(CheckMNVersionGate(upgradedVersion, 300, params));
+}
+
 
 BOOST_AUTO_TEST_SUITE_END()
