@@ -583,6 +583,13 @@ bool UndoReadFromDisk(CBlockUndo &blockundo, const CBlockIndex *pindex);
 
 /** Functions for validating blocks and updating the block tree */
 
+/** Check whether a block version satisfies the masternode version gate at nHeight. */
+bool CheckMNVersionGate(int32_t nVersion,
+                        int nHeight,
+                        const Consensus::Params &consensusParams,
+                        std::string *rejectReason = nullptr,
+                        std::string *debugMessage = nullptr);
+
 /** Context-independent validity checks */
 bool CheckBlock(const CBlock &block,
                 CValidationState &state,
@@ -1124,6 +1131,10 @@ public:
         LOCKS_EXCLUDED(cs_main);
     bool InvalidateBlock(CValidationState &state, const CChainParams &chainparams, CBlockIndex *pindex)
         LOCKS_EXCLUDED(cs_main);
+    bool EnforceMNVersionGate(CValidationState &state,
+                              const CChainParams &chainparams,
+                              bool fAllowRewind,
+                              int &nRewound) LOCKS_EXCLUDED(cs_main);
     void ResetBlockFailureFlags(CBlockIndex *pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     bool ReplayBlocks(const CChainParams &params, CCoinsView *view, CCustomCSView *cache);
@@ -1200,6 +1211,13 @@ bool PreciousBlock(CValidationState &state, const CChainParams &params, CBlockIn
 /** Mark a block as invalid. */
 bool InvalidateBlock(CValidationState &state, const CChainParams &chainparams, CBlockIndex *pindex)
     LOCKS_EXCLUDED(cs_main);
+
+/** Scan block index for blocks violating the masternode version gate, mark non-active-chain
+ *  violators (and their descendants) invalid, and optionally rewind the active chain. */
+bool EnforceMNVersionGate(CValidationState &state,
+                          const CChainParams &chainparams,
+                          bool fAllowRewind,
+                          int &nRewound) LOCKS_EXCLUDED(cs_main);
 
 /** Remove invalidity status from a block and its descendants. */
 void ResetBlockFailureFlags(CBlockIndex *pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);

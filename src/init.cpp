@@ -922,31 +922,17 @@ static void ThreadImport(std::vector<fs::path> vImportFiles)
         }
     }
 
-    // Auto-Reset: Check if active chain contains legacy blocks at/above nBalanceOverflowHeight
-    if (gArgs.GetBoolArg("-autoreset", true)) {
-        const auto& consensus = chainparams.GetConsensus();
-        const auto overflowHeight = consensus.nBalanceOverflowHeight;
-        const auto gateHeight = consensus.nMNVersionGateHeight;
-        CBlockIndex* pindexExploit = nullptr;
-        {
-            LOCK(cs_main);
-            if (overflowHeight > 0 && overflowHeight >= gateHeight && ::ChainActive().Height() >= overflowHeight) {
-                CBlockIndex* pindex = ::ChainActive()[overflowHeight];
-                if (pindex && (pindex->nVersion & Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW) == 0) {
-                    pindexExploit = pindex;
-                }
-            }
-        }
-        if (pindexExploit) {
-            LogPrintf("Auto-Reset: Legacy chain detected at height %d without overflow fix signal (block %s). Automatically invalidating...\n",
-                      overflowHeight, pindexExploit->GetBlockHash().ToString());
-            CValidationState invState;
-            if (!InvalidateBlock(invState, chainparams, pindexExploit)) {
-                LogPrintf("Auto-Reset: InvalidateBlock failed: %s\n", FormatStateMessage(invState));
-            } else {
-                autoResetTriggered = true;
-                LogPrintf("Auto-Reset: Successfully rewound active chain to height %d\n", ::ChainActive().Height());
-            }
+    // Auto-Reset & Version Gate Scan: Mark any stored non-compliant side-branch
+    // headers/blocks at/above nMNVersionGateHeight as invalid, and rewind the
+    // active chain if it contains legacy blocks and -autoreset is enabled.
+    {
+        CValidationState invState;
+        int nRewound = 0;
+        const bool fAllowRewind = gArgs.GetBoolArg("-autoreset", true);
+        if (!EnforceMNVersionGate(invState, chainparams, fAllowRewind, nRewound)) {
+            LogPrintf("Auto-Reset: EnforceMNVersionGate failed: %s\n", FormatStateMessage(invState));
+        } else if (nRewound > 0) {
+            autoResetTriggered = true;
         }
     }
 
