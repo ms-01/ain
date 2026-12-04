@@ -1,6 +1,40 @@
 DeFiChain release notes (unreleased)
 ====================================
 
+Preventing wallet rebroadcast of pre-reset transactions (`walletbroadcast=0`)
+-----------------------------------------------------------------------------
+
+- When `v4.2.7` automatically rewinds the chain back to Mainnet height
+  `6,564,034`, any transactions in a node's wallet that were previously
+  confirmed in legacy blocks `>= 6,564,035` revert to unconfirmed
+  (`0 confirmations`). Because `walletbroadcast` is enabled by default, the
+  wallet will automatically rebroadcast eligible unconfirmed transactions into
+  the local mempool and to peers after startup.
+
+- Operators of nodes or wallets with activity after height `6,564,034` who want
+  to avoid replaying those pre-reset transactions should follow this sequence:
+
+  1. Set `walletbroadcast=0` in `defi.conf` (or pass `-walletbroadcast=0`)
+     **before** starting `v4.2.7` for the first time.
+  2. Wait for the automatic rewind to finish (`Auto-Reset: Successfully rewound
+     active chain to height 6564034` in `debug.log`).
+  3. Inspect unconfirmed wallet transactions with `listtransactions` (entries
+     with `"confirmations": 0`).
+  4. Explicitly drop any unwanted unconfirmed transactions with
+     `abandontransaction "<txid>"`, or restart once with `-zapwallettxes=1`
+     (which implies `-persistmempool=0` and `-rescan=1`).
+  5. Remove `walletbroadcast=0` and restart only after unwanted transactions
+     have been abandoned. Because `persistmempool` is disabled by default
+     (`0`), restarting also clears any transactions re-added to the mempool
+     during the rewind.
+
+- **Scope:** `walletbroadcast=0` prevents *this node's wallet* from
+  rebroadcasting its own unconfirmed transactions, but does not stop third
+  parties from replaying already-signed transactions on the network. To
+  invalidate a previously signed post-`6,564,034` transaction network-wide on
+  `v4.2.7`, spend the affected UTXOs to yourself (DVM) or send a 0-value
+  self-transaction with the same nonce (EVM) on the upgraded chain.
+
 Removal of the libevent dependency
 ----------------------------------
 
