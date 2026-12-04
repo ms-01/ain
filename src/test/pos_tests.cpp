@@ -195,7 +195,9 @@ BOOST_AUTO_TEST_CASE(staker_init_waits_when_headers_ahead_of_blocks)
     std::unique_ptr<CConnman> origConnman = std::move(g_connman);
 
     auto testConnman = std::make_unique<CConnmanTest>(0x1337, 0x1337);
-    CAddress dummyAddr(CService(in_addr{0x0100007f}, 8555), NODE_NETWORK);
+    in_addr loopbackAddr{};
+    loopbackAddr.s_addr = 0x0100007f;
+    CAddress dummyAddr(CService(loopbackAddr, 8555), NODE_NETWORK);
     CNode dummyNode(0, NODE_NETWORK, 0, INVALID_SOCKET, dummyAddr, 0, 0, CAddress(), 0, "");
     testConnman->AddNode(dummyNode);
     CConnmanTest *connmanPtr = testConnman.get();
