@@ -1226,6 +1226,12 @@ namespace pos {
             if (::ChainstateActive().IsDisconnectingTip()) {
                 return Status::stakeWaiting;
             }
+
+            LOCK(cs_main);
+            const CBlockIndex *tip = ::ChainActive().Tip();
+            if (!tip || (pindexBestHeader && pindexBestHeader->nHeight > tip->nHeight)) {
+                return Status::initWaiting;
+            }
         }
         return Status::stakeReady;
     }
