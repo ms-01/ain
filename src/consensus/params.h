@@ -126,6 +126,20 @@ struct Params {
      */
     int nMNVersionGateHeight;
     static constexpr int32_t VERSION_BIT_BALANCE_OVERFLOW = (1 << 24);
+    /**
+     * Masternode Version Gate: earliest block timestamp (Unix seconds, UTC)
+     * that a block at or above nMNVersionGateHeight may carry. 0 disables the
+     * rule.
+     *
+     * Because the gate restarts the chain from an older rollback block, without
+     * a minimum timestamp every timestamp in the gap before the coordinated
+     * restart is consensus-valid. With this rule, blocks at or above
+     * nMNVersionGateHeight dated before nMNVersionGateMinTime are rejected with
+     * time-before-restart.
+     *
+     * This is a consensus constant: it must be identical on every node.
+     */
+    int64_t nMNVersionGateMinTime{0};
 
     /** Foundation share after AMK, normalized to COIN = 100% */
     CAmount foundationShareDFIP1;

@@ -583,8 +583,9 @@ bool UndoReadFromDisk(CBlockUndo &blockundo, const CBlockIndex *pindex);
 
 /** Functions for validating blocks and updating the block tree */
 
-/** Check whether a block version satisfies the masternode version gate at nHeight. */
+/** Check whether a block version and timestamp satisfy the masternode version gate at nHeight. */
 bool CheckMNVersionGate(int32_t nVersion,
+                        int64_t nBlockTime,
                         int nHeight,
                         const Consensus::Params &consensusParams,
                         std::string *rejectReason = nullptr,
