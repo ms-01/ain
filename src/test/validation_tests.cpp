@@ -484,4 +484,104 @@ BOOST_AUTO_TEST_CASE(ibd_maxtipage_bypass_at_autoreset_height)
     }
 }
 
+/**
+ * Verify EnforceMNVersionGate() pre-flight fail-closed checks:
+ *   1. fAllowRewind == false on a violating active chain fails with "gate-rewind-disabled"
+ *      without mutating active chain tip or side-branch block index flags.
+ *   2. Missing BLOCK_HAVE_UNDO or BLOCK_HAVE_DATA in the rewind range fails with
+ *      "gate-rewind-no-data" without mutating active chain tip or side-branch flags.
+ */
+BOOST_AUTO_TEST_CASE(enforce_mn_version_gate_preflight_fail_closed)
+{
+    auto &consensus = const_cast<Consensus::Params &>(Params().GetConsensus());
+    const int origGateHeight = consensus.nMNVersionGateHeight;
+    const int64_t origGateMinTime = consensus.nMNVersionGateMinTime;
+
+    struct RestoreGuard {
+        Consensus::Params &c;
+        int h;
+        int64_t minTime;
+        ~RestoreGuard() {
+            c.nMNVersionGateHeight = h;
+            c.nMNVersionGateMinTime = minTime;
+        }
+    } guard{consensus, origGateHeight, origGateMinTime};
+
+    consensus.nMNVersionGateHeight = 3;
+    consensus.nMNVersionGateMinTime = 0;
+
+    // Build a 5-block active chain (heights 0..4) where heights 3 and 4 lack VERSION_BIT_BALANCE_OVERFLOW,
+    // plus a violating side-branch block at height 3 off height 2.
+    std::vector<uint256> hashes(6);
+    std::vector<CBlockIndex> blocks(6);
+    for (int i = 0; i < 6; ++i) {
+        hashes[i] = uint256S(strprintf("%064x", i + 1));
+        blocks[i].phashBlock = &hashes[i];
+        blocks[i].nVersion = 0x20000000; // legacy version without bit 24
+        blocks[i].nTime = 1700000000 + i * 30;
+        blocks[i].nStatus = BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO;
+    }
+    for (int i = 0; i < 5; ++i) {
+        blocks[i].nHeight = i;
+        blocks[i].pprev = (i > 0) ? &blocks[i - 1] : nullptr;
+    }
+    // Side-branch violator at height 3 attached to height 2.
+    blocks[5].nHeight = 3;
+    blocks[5].pprev = &blocks[2];
+
+    BlockManager blockman;
+    {
+        LOCK(cs_main);
+        for (int i = 0; i < 6; ++i) {
+            blockman.m_block_index.emplace(hashes[i], &blocks[i]);
+        }
+    }
+    CChainState cs(blockman);
+    cs.m_chain.SetTip(&blocks[4]);
+
+    // 1. fAllowRewind == false must fail closed with "gate-rewind-disabled" without mutating state.
+    {
+        CValidationState state;
+        int nRewound = -1;
+        BOOST_CHECK(!cs.EnforceMNVersionGate(state, Params(), /*fAllowRewind=*/false, nRewound));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "gate-rewind-disabled");
+        BOOST_CHECK_EQUAL(nRewound, 0);
+        BOOST_CHECK_EQUAL(cs.m_chain.Height(), 4);
+        BOOST_CHECK_EQUAL(blocks[3].nStatus & BLOCK_FAILED_MASK, 0);
+        BOOST_CHECK_EQUAL(blocks[4].nStatus & BLOCK_FAILED_MASK, 0);
+        BOOST_CHECK_EQUAL(blocks[5].nStatus & BLOCK_FAILED_MASK, 0);
+    }
+
+    // 2. Missing BLOCK_HAVE_UNDO on a block in the rewind range must fail closed with "gate-rewind-no-data".
+    {
+        blocks[3].nStatus &= ~BLOCK_HAVE_UNDO;
+        CValidationState state;
+        int nRewound = -1;
+        BOOST_CHECK(!cs.EnforceMNVersionGate(state, Params(), /*fAllowRewind=*/true, nRewound));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "gate-rewind-no-data");
+        BOOST_CHECK_EQUAL(nRewound, 0);
+        BOOST_CHECK_EQUAL(cs.m_chain.Height(), 4);
+        BOOST_CHECK_EQUAL(blocks[5].nStatus & BLOCK_FAILED_MASK, 0);
+        blocks[3].nStatus |= BLOCK_HAVE_UNDO;
+    }
+
+    // 3. Missing BLOCK_HAVE_DATA on the tip block in the rewind range must also fail closed with "gate-rewind-no-data".
+    {
+        blocks[4].nStatus &= ~BLOCK_HAVE_DATA;
+        CValidationState state;
+        int nRewound = -1;
+        BOOST_CHECK(!cs.EnforceMNVersionGate(state, Params(), /*fAllowRewind=*/true, nRewound));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "gate-rewind-no-data");
+        BOOST_CHECK_EQUAL(nRewound, 0);
+        BOOST_CHECK_EQUAL(cs.m_chain.Height(), 4);
+        BOOST_CHECK_EQUAL(blocks[5].nStatus & BLOCK_FAILED_MASK, 0);
+        blocks[4].nStatus |= BLOCK_HAVE_DATA;
+    }
+
+    {
+        LOCK(cs_main);
+        blockman.m_block_index.clear();
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

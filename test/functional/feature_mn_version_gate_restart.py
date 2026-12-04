@@ -24,7 +24,8 @@ Scenario:
 """
 
 from test_framework.test_framework import DefiTestFramework
-from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.test_node import ErrorMatch
+from test_framework.util import assert_equal, assert_raises_rpc_error, connect_nodes_bi
 
 VERSION_BIT_BALANCE_OVERFLOW = 1 << 24
 LEGACY_BLOCK_VERSION = 0x20000000  # 536870912
@@ -96,6 +97,18 @@ class MasternodeVersionGateRestartTest(DefiTestFramework):
 
         # Restart Node 0 with version gate active at GATE_HEIGHT (205).
         self.stop_node(0)
+
+        # Fail-closed check: starting with -autoreset=0 on a violating active chain must refuse startup.
+        node0.assert_start_raises_init_error(
+            extra_args=[
+                f"-mnversiongateheight={GATE_HEIGHT}",
+                f"-balanceoverflowheight={GATE_HEIGHT}",
+                "-autoreset=0",
+            ],
+            expected_msg="-autoreset=0 forbids the rewind",
+            match=ErrorMatch.PARTIAL_REGEX,
+        )
+
         upgraded_args = [
             f"-mnversiongateheight={GATE_HEIGHT}",
             f"-balanceoverflowheight={GATE_HEIGHT}",
@@ -121,18 +134,45 @@ class MasternodeVersionGateRestartTest(DefiTestFramework):
         assert_equal(node0.getbestblockhash(), hash_pre_gate)
         assert_equal(self._tip_status(node0, main_tip_hash), "invalid")
 
-        # Blocks below GATE_HEIGHT remain valid and mining a new bit-24 block at GATE_HEIGHT succeeds.
+        # Upgrade Node 1 as well (it currently has a 3-block legacy chain 205'..207').
+        # Because auto-reset runs synchronously in AppInitMain before P2P starts,
+        # connecting Node 0 and Node 1 immediately after startup must advertise the
+        # post-rewind height (GATE_HEIGHT - 1) in P2P version messages and propagate
+        # the first upgraded block without requiring a second restart.
+        self.stop_node(1)
+        self.start_node(1, extra_args=upgraded_args)
+        assert_equal(node1.getblockcount(), GATE_HEIGHT - 1)
+        assert_equal(node1.getbestblockhash(), hash_pre_gate)
+
+        connect_nodes_bi(self.nodes, 0, 1)
+        for idx, n in enumerate(self.nodes):
+            peers = n.getpeerinfo()
+            assert len(peers) >= 1, f"Expected connected peers on node {idx}"
+            for peer in peers:
+                assert_equal(peer["startingheight"], GATE_HEIGHT - 1)
+
+        # Blocks below GATE_HEIGHT remain valid; mining the first upgraded bit-24 block
+        # at GATE_HEIGHT on Node 0 must propagate to Node 1 without a second restart.
         new_gate_hash = node0.generate(1)[0]
         assert_equal(node0.getblockcount(), GATE_HEIGHT)
         assert (
             node0.getblock(new_gate_hash)["version"] & VERSION_BIT_BALANCE_OVERFLOW
         ) != 0, "Expected bit 24 set on upgraded block"
+        self.sync_blocks()
+        assert_equal(node1.getblockcount(), GATE_HEIGHT)
+        assert_equal(node1.getbestblockhash(), new_gate_hash)
+
+        # Minting the next block on Node 1 must also propagate back to Node 0.
+        next_hash = node1.generate(1)[0]
+        self.sync_blocks()
+        assert_equal(node0.getblockcount(), GATE_HEIGHT + 1)
+        assert_equal(node0.getbestblockhash(), next_hash)
 
         # Subsequent restart must keep the upgraded chain without rewinding.
         self.stop_node(0)
         self.start_node(0, extra_args=upgraded_args)
-        assert_equal(node0.getblockcount(), GATE_HEIGHT)
-        assert_equal(node0.getbestblockhash(), new_gate_hash)
+        assert_equal(node0.getblockcount(), GATE_HEIGHT + 1)
+        assert_equal(node0.getbestblockhash(), next_hash)
 
 
 if __name__ == "__main__":
