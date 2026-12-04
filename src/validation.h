@@ -1214,7 +1214,10 @@ bool InvalidateBlock(CValidationState &state, const CChainParams &chainparams, C
     LOCKS_EXCLUDED(cs_main);
 
 /** Scan block index for blocks violating the masternode version gate, mark non-active-chain
- *  violators (and their descendants) invalid, and optionally rewind the active chain. */
+ *  violators (and their descendants) invalid, rewind the active chain if permitted, and flush
+ *  state to disk. Fails closed (returning false without mutating block index state) when the
+ *  active chain violates the gate and fAllowRewind is false, or when required block/undo data
+ *  is missing on disk; also returns false if rewinding is interrupted by shutdown or fails. */
 bool EnforceMNVersionGate(CValidationState &state,
                           const CChainParams &chainparams,
                           bool fAllowRewind,

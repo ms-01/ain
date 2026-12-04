@@ -4056,6 +4056,12 @@ bool CChainState::InvalidateBlock(CValidationState &state, const CChainParams &c
             return false;
         }
         assert(invalid_walk_tip->pprev == m_chain.Tip());
+        if (disconnected % 1000 == 0) {
+            LogPrintf("Rewinding the chain: %d blocks undone, now at height %d, target height %d. Do not stop the node.\n",
+                      disconnected,
+                      m_chain.Height(),
+                      pindex->nHeight - 1);
+        }
 
         // We immediately mark the disconnected blocks as invalid.
         // This prevents a case where pruned nodes may fail to invalidateblock
@@ -4149,9 +4155,11 @@ bool CChainState::EnforceMNVersionGate(CValidationState &state,
 
     CBlockIndex *pindexRewind = nullptr;
     size_t markedSideBlocks = 0;
+    int nHeightBefore = 0;
 
     {
         LOCK(cs_main);
+        nHeightBefore = m_chain.Height();
 
         // 1. Collect all non-failed blocks at or above nMNVersionGateHeight that fail the gate.
         std::set<CBlockIndex *> violators;
@@ -4181,10 +4189,39 @@ bool CChainState::EnforceMNVersionGate(CValidationState &state,
             }
         }
 
+        // Pre-flight fail-closed checks BEFORE mutating any block index state.
+        if (pindexRewind != nullptr) {
+            if (!fAllowRewind) {
+                return state.Invalid(
+                    ValidationInvalidReason::CONSENSUS,
+                    false,
+                    "gate-rewind-disabled",
+                    strprintf("The active chain has blocks from height %d that break the masternode version gate, "
+                              "and -autoreset=0 forbids the rewind. Remove -autoreset=0 to rewind to height %d",
+                              pindexRewind->nHeight,
+                              pindexRewind->nHeight - 1));
+            }
+            for (const CBlockIndex *walk = m_chain.Tip();
+                 walk != nullptr && walk->nHeight >= pindexRewind->nHeight;
+                 walk = walk->pprev) {
+                if (!(walk->nStatus & BLOCK_HAVE_DATA) || !(walk->nStatus & BLOCK_HAVE_UNDO)) {
+                    return state.Invalid(
+                        ValidationInvalidReason::CONSENSUS,
+                        false,
+                        "gate-rewind-no-data",
+                        strprintf("Cannot rewind to height %d: the data of block %d is not on disk (pruned node?). "
+                                  "Sync again from an upgraded node, or use a data folder from height %d or below",
+                                  pindexRewind->nHeight - 1,
+                                  walk->nHeight,
+                                  pindexRewind->nHeight - 1));
+                }
+            }
+        }
+
         // 3. Mark all non-active-chain violators as failed.
         // Include m_chain.Contains(violator->pprev) in fRoot so a side-branch violator
         // whose parent is on the active chain always has a BLOCK_FAILED_VALID root even
-        // if fAllowRewind is false or InvalidateBlock() stops early (CheckBlockIndex invariant).
+        // if InvalidateBlock() stops early (CheckBlockIndex invariant).
         std::vector<CBlockIndex *> newFailedRoots;
         for (CBlockIndex *violator : violators) {
             if (m_chain.Contains(violator)) {
@@ -4225,7 +4262,7 @@ bool CChainState::EnforceMNVersionGate(CValidationState &state,
         }
 
         if (markedSideBlocks > 0) {
-            LogPrintf("Auto-Reset: Marked %zu stored non-compliant side-branch block(s) at/above height %d as invalid\n",
+            LogPrintf("Masternode version gate: marked %zu stored non-compliant side-branch block(s) at/above height %d as invalid.\n",
                       markedSideBlocks,
                       consensus.nMNVersionGateHeight);
             if (pindexBestHeader != nullptr && (pindexBestHeader->nStatus & BLOCK_FAILED_MASK) &&
@@ -4235,51 +4272,79 @@ bool CChainState::EnforceMNVersionGate(CValidationState &state,
         }
     }
 
-    // 5. Rewind active chain if it contains a violator and rewind is permitted.
-    if (pindexRewind != nullptr && fAllowRewind) {
-        int nHeightBefore = 0;
-        {
-            LOCK(cs_main);
-            nHeightBefore = m_chain.Height();
-        }
-        LogPrintf("Auto-Reset: Legacy chain detected at height %d without overflow fix signal (block %s). Automatically invalidating...\n",
-                  pindexRewind->nHeight,
-                  pindexRewind->GetBlockHash().ToString());
-        if (!InvalidateBlock(state, chainparams, pindexRewind)) {
-            LogPrintf("Auto-Reset: InvalidateBlock failed: %s\n", FormatStateMessage(state));
-            return false;
-        }
-        int nHeightAfter = 0;
-        {
-            LOCK(cs_main);
-            nHeightAfter = m_chain.Height();
-            nRewound = nHeightBefore - nHeightAfter;
-            // Propagate BLOCK_FAILED_CHILD to any remaining non-active-chain descendants
-            // of pindexRewind (e.g., compliant blocks built on top of the invalidated active chain).
-            bool markedDescendant = false;
-            for (const auto &entry : m_blockman.m_block_index) {
-                CBlockIndex *candidate = entry.second;
-                if (!candidate || (candidate->nStatus & BLOCK_FAILED_MASK) || m_chain.Contains(candidate)) {
-                    continue;
-                }
-                if (candidate->nHeight > pindexRewind->nHeight &&
-                    candidate->GetAncestor(pindexRewind->nHeight) == pindexRewind) {
-                    candidate->nStatus |= BLOCK_FAILED_CHILD;
-                    setDirtyBlockIndex.insert(candidate);
-                    setBlockIndexCandidates.erase(candidate);
-                    markedDescendant = true;
-                }
-            }
-            if (markedDescendant && pindexBestHeader != nullptr &&
-                (pindexBestHeader->nStatus & BLOCK_FAILED_MASK) && m_chain.Tip() != nullptr) {
-                m_blockman.RecomputeBestHeader(m_chain.Tip());
+    if (pindexRewind == nullptr) {
+        if (markedSideBlocks > 0) {
+            if (!FlushStateToDisk(chainparams, state, FlushStateMode::ALWAYS)) {
+                return false;
             }
         }
-        LogPrintf("Auto-Reset: Successfully rewound active chain by %d block(s) to height %d\n",
-                  nRewound,
-                  nHeightAfter);
+        return true;
     }
 
+    // 5. Rewind active chain past the lowest-height violator and flush state to disk.
+    const int nBlocksToRewind = nHeightBefore - pindexRewind->nHeight + 1;
+    LogPrintf("Masternode version gate: rewinding %d block(s) from height %d to height %d (block %s failed the gate). "
+              "This can take a long time. Do not stop the node.\n",
+              nBlocksToRewind,
+              nHeightBefore,
+              pindexRewind->nHeight - 1,
+              pindexRewind->GetBlockHash().ToString());
+
+    const bool fInvalidated = InvalidateBlock(state, chainparams, pindexRewind);
+
+    int nHeightAfter = 0;
+    {
+        LOCK(cs_main);
+        nHeightAfter = m_chain.Height();
+        nRewound = nHeightBefore - nHeightAfter;
+        if (!fInvalidated || m_chain.Contains(pindexRewind)) {
+            if (ShutdownRequested()) {
+                LogPrintf("Masternode version gate: rewind interrupted by shutdown after %d block(s) (now at height %d).\n",
+                          nRewound,
+                          nHeightAfter);
+                return false;
+            }
+            if (state.IsValid()) {
+                state.Invalid(ValidationInvalidReason::CONSENSUS,
+                              false,
+                              "gate-rewind-failed",
+                              strprintf("Failed to rewind active chain past height %d (current height %d)",
+                                        pindexRewind->nHeight,
+                                        nHeightAfter));
+            }
+            LogPrintf("Masternode version gate: InvalidateBlock failed: %s\n", FormatStateMessage(state));
+            return false;
+        }
+
+        // Propagate BLOCK_FAILED_CHILD to any remaining non-active-chain descendants
+        // of pindexRewind (e.g., compliant blocks built on top of the invalidated active chain).
+        bool markedDescendant = false;
+        for (const auto &entry : m_blockman.m_block_index) {
+            CBlockIndex *candidate = entry.second;
+            if (!candidate || (candidate->nStatus & BLOCK_FAILED_MASK) || m_chain.Contains(candidate)) {
+                continue;
+            }
+            if (candidate->nHeight > pindexRewind->nHeight &&
+                candidate->GetAncestor(pindexRewind->nHeight) == pindexRewind) {
+                candidate->nStatus |= BLOCK_FAILED_CHILD;
+                setDirtyBlockIndex.insert(candidate);
+                setBlockIndexCandidates.erase(candidate);
+                markedDescendant = true;
+            }
+        }
+        if (markedDescendant && pindexBestHeader != nullptr &&
+            (pindexBestHeader->nStatus & BLOCK_FAILED_MASK) && m_chain.Tip() != nullptr) {
+            m_blockman.RecomputeBestHeader(m_chain.Tip());
+        }
+    }
+
+    if (!FlushStateToDisk(chainparams, state, FlushStateMode::ALWAYS)) {
+        return false;
+    }
+
+    LogPrintf("Masternode version gate: finished rewinding %d block(s) to height %d and flushed state to disk.\n",
+              nRewound,
+              nHeightAfter);
     return true;
 }
 

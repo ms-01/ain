@@ -491,7 +491,7 @@ void SetupServerArgs()
             "(default: 0 = disable pruning blocks, 1 = allow manual pruning via RPC, >=%u = automatically prune block files to stay under the specified target size in MiB)", MIN_DISK_SPACE_FOR_BLOCK_FILES / 1024 / 1024), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     gArgs.AddArg("-reindex", "Rebuild chain state and block index from the blk*.dat files on disk", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     gArgs.AddArg("-reindex-chainstate", "Rebuild chain state from the currently indexed blocks. When in pruning mode or if blocks on disk might be corrupted, use full -reindex instead.", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    gArgs.AddArg("-autoreset", "Automatically rewind legacy chain state to pre-exploit height (default: 1)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    gArgs.AddArg("-autoreset", "Rewind the chain at start-up if it has blocks that break the masternode version gate (default: 1). With 0 the node refuses to start on such a chain", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #if HAVE_SYSTEM
     gArgs.AddArg("-shutdownnotify=<cmd>", "Execute command immediately before beginning shutdown. The need for shutdown may be urgent, so be careful not to delay it long (if the command doesn't require interaction with the server, consider having it fork into the background).", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #endif
@@ -860,8 +860,6 @@ static void ThreadImport(std::vector<fs::path> vImportFiles)
     util::ThreadRename("loadblk");
     ScheduleBatchPriority();
 
-    bool autoResetTriggered = false;
-
     {
     CImportingNow imp;
 
@@ -923,20 +921,6 @@ static void ThreadImport(std::vector<fs::path> vImportFiles)
         }
     }
 
-    // Auto-Reset & Version Gate Scan: Mark any stored non-compliant side-branch
-    // headers/blocks at/above nMNVersionGateHeight as invalid, and rewind the
-    // active chain if it contains legacy blocks and -autoreset is enabled.
-    {
-        CValidationState invState;
-        int nRewound = 0;
-        const bool fAllowRewind = gArgs.GetBoolArg("-autoreset", true);
-        if (!EnforceMNVersionGate(invState, chainparams, fAllowRewind, nRewound)) {
-            LogPrintf("Auto-Reset: EnforceMNVersionGate failed: %s\n", FormatStateMessage(invState));
-        } else if (nRewound > 0) {
-            autoResetTriggered = true;
-        }
-    }
-
     // scan for better chains in the block chain database, that are not yet connected in the active best chain
     CValidationState state;
     if (!ActivateBestChain(state, chainparams)) {
@@ -952,12 +936,7 @@ static void ThreadImport(std::vector<fs::path> vImportFiles)
     }
     } // End scope of CImportingNow
     if (gArgs.GetArg("-persistmempool", DEFAULT_PERSIST_MEMPOOL)) {
-        if (autoResetTriggered) {
-            LogPrintf("Auto-Reset: Discarding legacy mempool to prevent orphaned transactions.\n");
-            fs::remove(GetDataDir() / "mempool.dat");
-        } else {
-            LoadMempool(::mempool);
-        }
+        LoadMempool(::mempool);
     }
     ::mempool.SetIsLoaded(!ShutdownRequested());
 }
@@ -2500,6 +2479,44 @@ bool AppInitMain(InitInterfaces& interfaces)
     if (!CheckDiskSpace(GetBlocksDir())) {
         InitError(strprintf(_("Error: Disk space is low for %s").translated, fs::quoted(fs::PathToString(GetBlocksDir()))));
         return false;
+    }
+
+    // Enforce the masternode version gate synchronously before starting ThreadImport,
+    // snapshot manager, P2P networking, RPC warmup completion, or the minter thread.
+    // Skipped on -reindex because LoadExternalBlockFile() rebuilds the block index from
+    // blk*.dat and rejects non-compliant blocks in ContextualCheckBlockHeader()/ConnectBlock().
+    if (!fReindex) {
+        uiInterface.InitMessage(_("Checking the masternode version gate...").translated);
+        CValidationState gateState;
+        int nRewound = 0;
+        const bool fAllowRewind = gArgs.GetBoolArg("-autoreset", true);
+        bool fGateOk = false;
+        {
+            CImportingNow imp;
+            fGateOk = EnforceMNVersionGate(gateState, chainparams, fAllowRewind, nRewound);
+        }
+        if (!fGateOk) {
+            if (ShutdownRequested()) {
+                LogPrintf("Shutdown requested. Exiting.\n");
+                return false;
+            }
+            return InitError(strprintf(
+                "The chain could not be brought in line with the masternode version gate: %s. "
+                "The node stops here so that it does not run on the old chain. "
+                "If the error repeats, restart with -reindex",
+                FormatStateMessage(gateState)));
+        }
+        if (nRewound > 0) {
+            {
+                LOCK(cs_main);
+                ::mempool.clear();
+            }
+            const fs::path mempoolPath = GetDataDir() / "mempool.dat";
+            if (fs::exists(mempoolPath)) {
+                fs::remove(mempoolPath);
+            }
+            LogPrintf("Masternode version gate: cleared the mempool after rewinding %d blocks.\n", nRewound);
+        }
     }
 
     // Either install a handler to notify us when genesis activates, or set fHaveGenesis directly.

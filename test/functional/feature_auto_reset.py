@@ -9,12 +9,13 @@ Scenario:
   * Node mines blocks across ACTIVATION_HEIGHT up to height 210.
   * A transaction is placed in the mempool so mempool.dat is populated on shutdown.
   * Node is stopped.
-  * Node is restarted with v4.2.6.1 rules (-balanceoverflowheight=205, -mnversiongateheight=205, -autoreset=1).
-  * On startup, the Auto-Reset hook in ThreadImport detects that the active chain
-    contains a legacy block at ACTIVATION_HEIGHT (height 205) without bit 24.
+  * Node is restarted with v4.2.6.1+ rules (-balanceoverflowheight=205, -mnversiongateheight=205, -autoreset=1, -persistmempool=0).
+  * On startup, the synchronous masternode version gate hook in AppInitMain detects that
+    the active chain contains a legacy block at ACTIVATION_HEIGHT (height 205) without bit 24.
   * Node automatically calls InvalidateBlock on that block, rewinding the active
-    chain to ACTIVATION_HEIGHT - 1 (height 204).
-  * Node automatically purges the legacy mempool.
+    chain to ACTIVATION_HEIGHT - 1 (height 204), flushing state to disk, and clearing both
+    in-memory mempool transactions (re-added from the top 10 disconnected blocks) and
+    mempool.dat on disk regardless of -persistmempool.
   * Node then mines a new block at ACTIVATION_HEIGHT, which now carries bit 24.
   * Node restarts again to verify that the upgraded chain is not rewound.
 """
@@ -41,6 +42,7 @@ class AutoResetTest(DefiTestFramework):
                 "-balanceoverflowheight=1000000",
                 f"-blockversion={LEGACY_BLOCK_VERSION}",
                 "-autoreset=0",
+                "-persistmempool=1",
             ]
         ]
 
@@ -50,37 +52,51 @@ class AutoResetTest(DefiTestFramework):
         # Initial chain starts at height 200 on regtest
         assert_equal(node.getblockcount(), 200)
 
-        # 1. Mine >120 legacy blocks across ACTIVATION_HEIGHT up to height 330
-        # (Blocks 201-330 will have nVersion = 0x20000000 without bit 24,
-        # exceeding the 120-block CheckForkWarningConditions threshold.)
-        node.generate(130)
+        # 1. Mine >120 legacy blocks across ACTIVATION_HEIGHT up to height 325,
+        #    confirm a transaction inside the top 10 legacy blocks (so InvalidateBlock's
+        #    UpdateMempoolForReorg re-adds it to ::mempool during rewind), then mine to 330.
+        #    (Blocks 201-330 have nVersion = 0x20000000 without bit 24, exceeding the
+        #    120-block CheckForkWarningConditions threshold.)
+        node.generate(125)
+        assert_equal(node.getblockcount(), 325)
+        recipient_confirmed = node.getnewaddress()
+        txid_in_top10 = node.sendtoaddress(recipient_confirmed, 1.0)
+        node.generate(5)
         assert_equal(node.getblockcount(), 330)
+        assert txid_in_top10 not in node.getrawmempool()
 
         # Verify block at ACTIVATION_HEIGHT does NOT have bit 24 set
         hash205 = node.getblockhash(ACTIVATION_HEIGHT)
         block205 = node.getblock(hash205)
         assert_equal(block205["version"] & VERSION_BIT_BALANCE_OVERFLOW, 0)
 
-        # 2. Add an unconfirmed transaction to the mempool
+        # 2. Add an unconfirmed transaction to the mempool (persisted to mempool.dat on shutdown)
         recipient = node.getnewaddress()
-        node.sendtoaddress(recipient, 1.0)
+        txid_unconfirmed = node.sendtoaddress(recipient, 1.0)
         mempool_before = node.getrawmempool()
-        assert len(mempool_before) > 0, "Mempool should have unconfirmed transactions"
+        assert txid_unconfirmed in mempool_before, "Mempool should contain unconfirmed transaction"
 
         # 3. Record block 204 timestamp before stopping node 0 (persisting mempool.dat)
         tip204_time = node.getblockheader(node.getblockhash(ACTIVATION_HEIGHT - 1))["time"]
         aged_mocktime = tip204_time + 30 * 24 * 3600  # 30 days after block 204
         self.stop_node(0)
 
-        # 4. Restart node 0 with v4.2.6.1 rules active (-autoreset=1, gate and overflow active at 205)
-        #    and an aged tip (mocktime > nMaxTipAge ahead of block 204) to verify that the
-        #    auto-reset tip bypasses the IBD maxtipage check and allows minting block 205.
+        mempool_dat_path = os.path.join(node.datadir, "regtest", "mempool.dat")
+        assert os.path.exists(mempool_dat_path), "Expected mempool.dat to exist before auto-reset"
+
+        # 4. Restart node 0 with v4.2.6.1+ rules active (-autoreset=1, -persistmempool=0,
+        #    gate and overflow active at 205) and an aged tip (mocktime > nMaxTipAge ahead
+        #    of block 204) to verify that:
+        #      - auto-reset rewinds to 204 and exits IBD,
+        #      - in-memory mempool (including txid_in_top10 re-added by UpdateMempoolForReorg) is cleared,
+        #      - mempool.dat is deleted from disk even with -persistmempool=0.
         self.start_node(
             0,
             extra_args=[
                 f"-mnversiongateheight={ACTIVATION_HEIGHT}",
                 f"-balanceoverflowheight={ACTIVATION_HEIGHT}",
                 "-autoreset=1",
+                "-persistmempool=0",
                 f"-mocktime={aged_mocktime}",
             ],
         )
@@ -91,9 +107,18 @@ class AutoResetTest(DefiTestFramework):
         assert_equal(current_height, ACTIVATION_HEIGHT - 1)
         assert_equal(node.getblockchaininfo()["initialblockdownload"], False)
 
-        # 6. Verify that the legacy mempool was discarded
+        # 6. Verify that both in-memory mempool and on-disk mempool.dat were cleared
         mempool_after = node.getrawmempool()
         assert_equal(mempool_after, [])
+        assert not os.path.exists(mempool_dat_path), "Expected mempool.dat to be removed on auto-reset even with -persistmempool=0"
+
+        debug_log_path = os.path.join(node.datadir, "regtest", "debug.log")
+        with open(debug_log_path, "r", encoding="utf-8") as f:
+            rewind_log = f.read()
+        assert "Masternode version gate: rewinding 126 block(s)" in rewind_log, "Missing rewind start log"
+        assert "This can take a long time. Do not stop the node." in rewind_log, "Missing do-not-stop warning in rewind log"
+        assert "Masternode version gate: finished rewinding 126 block(s) to height 204 and flushed state to disk." in rewind_log, "Missing rewind completion/flush log"
+        assert "Masternode version gate: cleared the mempool after rewinding 126 blocks." in rewind_log, "Missing mempool clear log"
 
         # 7. Mine a new block at ACTIVATION_HEIGHT with the upgraded node
         hash_new = node.generate(1)[0]
