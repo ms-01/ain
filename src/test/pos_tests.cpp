@@ -2,15 +2,29 @@
 #include <consensus/merkle.h>
 #include <dfi/masternodes.h>
 #include <miner.h>
+#include <net.h>
 #include <pos.h>
 #include <pos_kernel.h>
 #include <script/signingprovider.h>
+#include <validation.h>
 
 #include <test/setup_common.h>
 
 #include <boost/test/unit_test.hpp>
 
 static const std::vector<unsigned char> V_OP_TRUE{OP_TRUE};
+
+struct CConnmanTest : public CConnman {
+    using CConnman::CConnman;
+    void AddNode(CNode &node) {
+        LOCK(cs_vNodes);
+        vNodes.push_back(&node);
+    }
+    void ClearNodes() {
+        LOCK(cs_vNodes);
+        vNodes.clear();
+    }
+};
 
 struct RegtestingSetup : public TestingSetup {
     RegtestingSetup() : TestingSetup(CBaseChainParams::REGTEST) {}
@@ -172,5 +186,61 @@ BOOST_AUTO_TEST_CASE(sign_pos_block)
     BOOST_CHECK(!pos::CheckProofOfStake(*(CBlockHeader*)block.get(), ::ChainActive().Tip(), Params().GetConsensus(), pcustomcsview.get()));
 }
 
+BOOST_AUTO_TEST_CASE(staker_init_waits_when_headers_ahead_of_blocks)
+{
+    auto &consensus = const_cast<Consensus::Params &>(Params().GetConsensus());
+    const bool origAllowWithoutPeers = consensus.pos.allowMintingWithoutPeers;
+    const int64_t origMaxTipAge = nMaxTipAge;
+    CBlockIndex *const origBestHeader = pindexBestHeader;
+    std::unique_ptr<CConnman> origConnman = std::move(g_connman);
+
+    auto testConnman = std::make_unique<CConnmanTest>(0x1337, 0x1337);
+    CAddress dummyAddr(CService(in_addr{0x0100007f}, 8555), NODE_NETWORK);
+    CNode dummyNode(0, NODE_NETWORK, 0, INVALID_SOCKET, dummyAddr, 0, 0, CAddress(), 0, "");
+    testConnman->AddNode(dummyNode);
+    CConnmanTest *connmanPtr = testConnman.get();
+    g_connman = std::move(testConnman);
+
+    struct RestoreGuard {
+        Consensus::Params &c;
+        bool allowWithoutPeers;
+        int64_t maxTipAge;
+        CBlockIndex *bestHeader;
+        CConnmanTest *testConn;
+        std::unique_ptr<CConnman> savedConnman;
+        ~RestoreGuard() {
+            c.pos.allowMintingWithoutPeers = allowWithoutPeers;
+            nMaxTipAge = maxTipAge;
+            pindexBestHeader = bestHeader;
+            testConn->ClearNodes();
+            g_connman = std::move(savedConnman);
+        }
+    } guard{consensus, origAllowWithoutPeers, origMaxTipAge, origBestHeader, connmanPtr, std::move(origConnman)};
+
+    consensus.pos.allowMintingWithoutPeers = false;
+    // Ensure IsInitialBlockDownload() returns false for the test tip.
+    nMaxTipAge = std::numeric_limits<int64_t>::max();
+    BOOST_REQUIRE(!::ChainstateActive().IsInitialBlockDownload());
+
+    CBlockIndex *tip = ::ChainActive().Tip();
+    BOOST_REQUIRE(tip != nullptr);
+
+    CBlockIndex aheadHeader;
+    aheadHeader.nHeight = tip->nHeight + 5;
+
+    pos::Staker staker;
+
+    // 1. headers > blocks: staker must wait instead of staking on stale height.
+    pindexBestHeader = &aheadHeader;
+    BOOST_CHECK(staker.init(Params()) == pos::Staker::Status::initWaiting);
+
+    // 2. headers == blocks: staker is ready.
+    pindexBestHeader = tip;
+    BOOST_CHECK(staker.init(Params()) == pos::Staker::Status::stakeReady);
+
+    // 3. No best header recorded yet: staker is ready.
+    pindexBestHeader = nullptr;
+    BOOST_CHECK(staker.init(Params()) == pos::Staker::Status::stakeReady);
+}
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -392,6 +392,7 @@ BOOST_AUTO_TEST_CASE(ibd_maxtipage_bypass_at_autoreset_height)
     const int origOverflowHeight = consensus.nBalanceOverflowHeight;
     const arith_uint256 origMinWork = nMinimumChainWork;
     const int64_t origMaxTipAge = nMaxTipAge;
+    CBlockIndex *const origBestHeader = pindexBestHeader;
 
     // Restore global state even if an assertion fails.
     struct RestoreGuard {
@@ -399,20 +400,23 @@ BOOST_AUTO_TEST_CASE(ibd_maxtipage_bypass_at_autoreset_height)
         int h;
         arith_uint256 w;
         int64_t age;
+        CBlockIndex *bestHeader;
         ~RestoreGuard() {
             c.nBalanceOverflowHeight = h;
             nMinimumChainWork = w;
             nMaxTipAge = age;
+            pindexBestHeader = bestHeader;
         }
-    } guard{consensus, origOverflowHeight, origMinWork, origMaxTipAge};
+    } guard{consensus, origOverflowHeight, origMinWork, origMaxTipAge, origBestHeader};
 
     nMaxTipAge = 3600;
     nMinimumChainWork = arith_uint256(10);
+    pindexBestHeader = nullptr;
     const uint32_t agedTime = static_cast<uint32_t>(GetTime() - nMaxTipAge - 86400);
 
-    // Build a small 4-block chain (heights 0..3) with an aged timestamp.
-    std::vector<CBlockIndex> blocks(4);
-    for (int i = 0; i < 4; ++i) {
+    // Build a small 5-block chain (heights 0..4) with an aged timestamp.
+    std::vector<CBlockIndex> blocks(5);
+    for (int i = 0; i < 5; ++i) {
         blocks[i].nHeight = i;
         blocks[i].nTime = agedTime;
         blocks[i].nChainWork = arith_uint256(10);
@@ -459,6 +463,24 @@ BOOST_AUTO_TEST_CASE(ibd_maxtipage_bypass_at_autoreset_height)
         CChainState cs;
         cs.m_chain.SetTip(&blocks[3]);
         BOOST_CHECK(cs.IsInitialBlockDownload());
+    }
+
+    // 6. Aged tip at nBalanceOverflowHeight - 1 with a higher header known (headers > blocks): must stay in IBD.
+    {
+        consensus.nBalanceOverflowHeight = 4;
+        pindexBestHeader = &blocks[4];
+        CChainState cs;
+        cs.m_chain.SetTip(&blocks[3]);
+        BOOST_CHECK(cs.IsInitialBlockDownload());
+    }
+
+    // 7. Aged tip at nBalanceOverflowHeight - 1 with best header at tip height (headers == blocks): exits IBD.
+    {
+        consensus.nBalanceOverflowHeight = 4;
+        pindexBestHeader = &blocks[3];
+        CChainState cs;
+        cs.m_chain.SetTip(&blocks[3]);
+        BOOST_CHECK(!cs.IsInitialBlockDownload());
     }
 }
 
