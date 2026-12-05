@@ -617,6 +617,7 @@ impl EVMServices {
             block_gas_limit,
             block_base_fee_per_gas,
             block_randomness: None,
+            dvm_block: Some(dvm_block),
             ..Vicinity::default()
         };
 
