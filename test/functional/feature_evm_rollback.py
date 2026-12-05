@@ -267,7 +267,9 @@ class EVMRolllbackTest(DefiTestFramework):
 
         # second block (transfer txs)
         hashes = []
-        counts = [0] * numEvmAddresses
+        counts = [
+            self.nodes[0].w3.eth.get_transaction_count(addr) for addr in evmAddresses
+        ]
         for i in range(numEvmAddresses):
             for j in range(numEvmAddresses):
                 if i == j:

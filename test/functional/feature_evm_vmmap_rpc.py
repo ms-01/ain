@@ -109,7 +109,7 @@ class VMMapTests(DefiTestFramework):
         )
         self.nodes[0].generate(1)
         tx_maps = []
-        nonce = 0
+        nonce = self.nodes[0].w3.eth.get_transaction_count(self.ethAddress)
         for i in range(5):
             # generate 5 txs in the block
             num_txs = 5
@@ -196,8 +196,11 @@ class VMMapTests(DefiTestFramework):
         )
         self.nodes[0].generate(1)
         block_maps = []
+        base_nonce = self.nodes[0].w3.eth.get_transaction_count(self.ethAddress)
         for i in range(5):
-            self.nodes[0].evmtx(self.ethAddress, i, 21, 21000, self.toAddress, 1)
+            self.nodes[0].evmtx(
+                self.ethAddress, base_nonce + i, 21, 21000, self.toAddress, 1
+            )
             self.nodes[0].generate(1)
             dfi_block = self.nodes[0].getblock(self.nodes[0].getbestblockhash())
             eth_block = self.nodes[0].eth_getBlockByNumber("latest", False)
@@ -250,8 +253,11 @@ class VMMapTests(DefiTestFramework):
         )
         self.nodes[0].generate(1)
         block_maps = []
+        base_nonce = self.nodes[0].w3.eth.get_transaction_count(self.ethAddress)
         for i in range(5):
-            self.nodes[0].evmtx(self.ethAddress, i, 21, 21000, self.toAddress, 1)
+            self.nodes[0].evmtx(
+                self.ethAddress, base_nonce + i, 21, 21000, self.toAddress, 1
+            )
             self.nodes[0].generate(1)
             dfi_block = self.nodes[0].getblock(self.nodes[0].getbestblockhash())
             eth_block = self.nodes[0].eth_getBlockByNumber("latest", False)
@@ -333,7 +339,8 @@ class VMMapTests(DefiTestFramework):
         )
         self.nodes[0].generate(1)
         base_block = self.nodes[0].eth_getBlockByNumber("latest", False)["hash"]
-        tx = self.nodes[0].evmtx(self.ethAddress, 0, 21, 21000, self.toAddress, 1)
+        nonce = self.nodes[0].w3.eth.get_transaction_count(self.ethAddress)
+        tx = self.nodes[0].evmtx(self.ethAddress, nonce, 21, 21000, self.toAddress, 1)
         self.nodes[0].generate(1)
         base_block_dvm = self.nodes[0].getbestblockhash()
         new_block = self.nodes[0].eth_getBlockByNumber("latest", False)["hash"]
@@ -369,7 +376,8 @@ class VMMapTests(DefiTestFramework):
             ]
         )
         self.nodes[0].generate(1)
-        tx = self.nodes[0].evmtx(self.ethAddress, 0, 21, 21000, self.toAddress, 1)
+        nonce = self.nodes[0].w3.eth.get_transaction_count(self.ethAddress)
+        tx = self.nodes[0].evmtx(self.ethAddress, nonce, 21, 21000, self.toAddress, 1)
         self.nodes[0].generate(1)
         list_tx = self.nodes[0].logvmmaps(2)
         eth_tx = self.nodes[0].eth_getBlockByNumber("latest", False)["transactions"][0]

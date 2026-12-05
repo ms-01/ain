@@ -442,9 +442,10 @@ class EVMTest(DefiTestFramework):
     def fail_send_large_tx(self):
         self.rollback_to(self.start_height)
 
-        # 65404 bytes in data is the max that will go through with 64k limit
+        # 65401 bytes in data is the max that will go through with 64k limit under DF25
+        # (DF25 offset nonces >= 1_000_000 take 4 bytes in RLP instead of 1 byte, +3 bytes)
         # TODO: Precise calc on the DVM envelope + EVM rest of the TX data to verify
-        max_allowed = 65404
+        max_allowed = 65401
         self.node.w3.eth.send_transaction(
             {
                 "to": "0x0000000000000000000000000000000000000000",

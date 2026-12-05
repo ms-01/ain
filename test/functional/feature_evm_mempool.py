@@ -443,13 +443,14 @@ class EVMTest(DefiTestFramework):
     def pending_out_of_order_nonces(self):
         # Rollback chain
         self.rollback_to(self.start_height)
+        base_nonce = self.nodes[0].w3.eth.get_transaction_count(self.ethAddress)
 
         # Create out-of-order pending nonces
-        self.nodes[0].evmtx(self.ethAddress, 5, 21, 21000, self.toAddress, 1)
-        self.nodes[0].evmtx(self.ethAddress, 3, 21, 21000, self.toAddress, 1)
-        self.nodes[0].evmtx(self.ethAddress, 4, 21, 21000, self.toAddress, 1)
-        self.nodes[0].evmtx(self.ethAddress, 2, 21, 21000, self.toAddress, 1)
-        self.nodes[0].evmtx(self.ethAddress, 1, 21, 21000, self.toAddress, 1)
+        self.nodes[0].evmtx(self.ethAddress, base_nonce + 5, 21, 21000, self.toAddress, 1)
+        self.nodes[0].evmtx(self.ethAddress, base_nonce + 3, 21, 21000, self.toAddress, 1)
+        self.nodes[0].evmtx(self.ethAddress, base_nonce + 4, 21, 21000, self.toAddress, 1)
+        self.nodes[0].evmtx(self.ethAddress, base_nonce + 2, 21, 21000, self.toAddress, 1)
+        self.nodes[0].evmtx(self.ethAddress, base_nonce + 1, 21, 21000, self.toAddress, 1)
 
         # Check number of TXs in mempool
         assert_equal(len(self.nodes[0].getrawmempool()), 5)
@@ -457,11 +458,11 @@ class EVMTest(DefiTestFramework):
         # Generate a block
         self.nodes[0].generate(1)
 
-        # None have been minted due to missing nonce 0
+        # None have been minted due to missing base nonce
         assert_equal(len(self.nodes[0].getrawmempool()), 5)
 
         # Create missing nonce TX
-        self.nodes[0].evmtx(self.ethAddress, 0, 21, 21000, self.toAddress, 1)
+        self.nodes[0].evmtx(self.ethAddress, base_nonce, 21, 21000, self.toAddress, 1)
         self.nodes[0].generate(1)
 
         # All TXs are now minted

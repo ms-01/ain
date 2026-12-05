@@ -1256,7 +1256,10 @@ class EVMTest(DefiTestFramework):
         )
 
         # Move from one EVM address to another
-        self.nodes[0].evmtx(self.eth_address, 0, 21, 21001, self.eth_address1, 100)
+        eth_nonce = self.nodes[0].w3.eth.get_transaction_count(self.eth_address)
+        self.nodes[0].evmtx(
+            self.eth_address, eth_nonce, 21, 21001, self.eth_address1, 100
+        )
         self.nodes[0].generate(1)
         blockHash = self.nodes[0].getblockhash(self.nodes[0].getblockcount())
 
@@ -1375,8 +1378,9 @@ class EVMTest(DefiTestFramework):
         assert_equal(balance, "0x56bc75e2d63100000")  # 100 DFI
         erc55_address = self.nodes[0].getnewaddress("", "erc55")
 
+        eth_nonce = self.nodes[0].w3.eth.get_transaction_count(self.eth_address)
         tx1 = self.nodes[0].evmtx(
-            self.eth_address, 0, 21, 21001, erc55_address, 50
+            self.eth_address, eth_nonce, 21, 21001, erc55_address, 50
         )  # Spend half balance
         self.nodes[0].generate(1)
 
@@ -1525,7 +1529,7 @@ class EVMTest(DefiTestFramework):
 
         assert_raises_rpc_error(
             -32600,
-            "Invalid nonce. Account nonce 1, signed_tx nonce 0",
+            f"Invalid nonce. Account nonce {nonce + 1}, signed_tx nonce {nonce}",
             self.nodes[0].transferdomain,
             [
                 {
