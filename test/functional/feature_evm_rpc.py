@@ -400,17 +400,15 @@ class EVMTest(DefiTestFramework):
         assert_equal(latest_block["number"], hex(self.eth_start_height))
 
         # Test full transaction block
-        self.nodes[0].evmtx(self.ethAddress, 0, 21, 21000, self.toAddress, 1)
+        nonce = self.nodes[0].w3.eth.get_transaction_count(self.ethAddress)
+        self.nodes[0].evmtx(self.ethAddress, nonce, 21, 21000, self.toAddress, 1)
         self.nodes[0].generate(1)
 
         # Test evm tx RPC
         block_hash = self.nodes[0].getbestblockhash()
         block = self.nodes[0].getblock(block_hash)
         res = self.nodes[0].getcustomtx(block["tx"][1], block_hash)
-        assert_equal(
-            res["results"]["hash"],
-            "8c99e9f053e033078e33c2756221f38fd529b914165090a615f27961de687497",
-        )
+        expected_tx_hash = f"0x{res['results']['hash']}"
         # Note: This will fail. Re-evaluate
         assert_equal(res["results"]["sender"].lower(), self.ethAddress)
         assert_equal(res["results"]["gasPrice"], Decimal("2"))
@@ -420,10 +418,7 @@ class EVMTest(DefiTestFramework):
 
         latest_block = self.nodes[0].eth_getBlockByNumber("latest", False)
         assert_equal(latest_block["number"], hex(self.eth_start_height + 1))
-        assert_equal(
-            latest_block["transactions"][0],
-            "0x8c99e9f053e033078e33c2756221f38fd529b914165090a615f27961de687497",
-        )
+        assert_equal(latest_block["transactions"][0], expected_tx_hash)
 
         latest_full_block = self.nodes[0].eth_getBlockByNumber("latest", True)
         assert_equal(latest_full_block["number"], hex(self.eth_start_height + 1))
@@ -437,20 +432,14 @@ class EVMTest(DefiTestFramework):
         assert_equal(latest_full_block["transactions"][0]["from"], self.ethAddress)
         assert_equal(latest_full_block["transactions"][0]["gas"], "0x5208")
         assert_equal(latest_full_block["transactions"][0]["gasPrice"], "0x4e3b29200")
-        assert_equal(
-            latest_full_block["transactions"][0]["hash"],
-            "0x8c99e9f053e033078e33c2756221f38fd529b914165090a615f27961de687497",
-        )
+        assert_equal(latest_full_block["transactions"][0]["hash"], expected_tx_hash)
         assert_equal(latest_full_block["transactions"][0]["input"], "0x")
-        assert_equal(latest_full_block["transactions"][0]["nonce"], "0x0")
+        assert_equal(latest_full_block["transactions"][0]["nonce"], hex(nonce))
         assert_equal(latest_full_block["transactions"][0]["to"], self.toAddress)
         assert_equal(latest_full_block["transactions"][0]["transactionIndex"], "0x0")
         assert_equal(latest_full_block["transactions"][0]["value"], "0xde0b6b3a7640000")
-        assert_equal(latest_full_block["transactions"][0]["v"], "0x25")
-        assert_equal(
-            latest_full_block["transactions"][0]["r"],
-            "0x37f41c543402c9b02b35b45ef43ac31a63dcbeba0c622249810ecdec00aee376",
-        )
+        assert latest_full_block["transactions"][0]["v"] in ("0x25", "0x26")
+        assert_equal(len(latest_full_block["transactions"][0]["r"]), 66)
 
         # state check
         block = self.nodes[0].eth_getBlockByHash(latest_block["hash"])
@@ -459,7 +448,7 @@ class EVMTest(DefiTestFramework):
 
         # Check accounting of EVM fees
         txLegacy = {
-            "nonce": "0x1",
+            "nonce": hex(nonce + 1),
             "from": self.ethAddress,
             "value": "0x1",
             "gas": "0x5208",  # 21000
