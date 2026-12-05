@@ -1689,6 +1689,11 @@ unsigned int GetBlockScriptFlags(const CBlockIndex *pindex, const Consensus::Par
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
+    // Start enforcing DF25 DVM SIGHASH_FORKID (0x40) with DF25_FORK_ID domain separation
+    if (Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensusparams)) {
+        flags |= SCRIPT_VERIFY_DF25_FORKID;
+    }
+
     return flags;
 }
 

@@ -3,8 +3,11 @@
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
+#include <dfi/masternodes.h>
 #include <mempool_accept.h>
+#include <miner.h>
 #include <policy/policy.h>
+#include <pos_kernel.h>
 #include <script/script.h>
 #include <timedata.h>
 #include <txmempool.h>
@@ -1071,6 +1074,154 @@ BOOST_AUTO_TEST_CASE(MempoolAncestorDescendantLimitEdgeCases)
     errString.clear();
     BOOST_CHECK(!pool.CalculateMemPoolAncestors(entry4, ancestors, 10, 1, 10, 100000, errString));
     BOOST_CHECK(!errString.empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(MempoolDF25ForkIdBoundaryAndEvictionTests, TestChain100Setup)
+{
+    auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+    const int oldDf25Height = consensus.DF25Height;
+    struct DF25Guard {
+        Consensus::Params& c;
+        int prev;
+        ~DF25Guard() { c.DF25Height = prev; }
+    } df25Guard{consensus, oldDf25Height};
+
+    const uint256 masternodeID = testMasternodeKeys.begin()->first;
+    const CScript& coinbaseScript = m_coinbase_txns[0]->vout[0].scriptPubKey;
+
+    // Mine 3 extra blocks so m_coinbase_txns[0..2] are all mature.
+    CreateAndProcessBlock({}, coinbaseScript, masternodeID);
+    CreateAndProcessBlock({}, coinbaseScript, masternodeID);
+    CreateAndProcessBlock({}, coinbaseScript, masternodeID);
+
+    int tipHeight = 0;
+    {
+        LOCK(cs_main);
+        tipHeight = ::ChainActive().Height();
+    }
+    // Schedule DF25Height two blocks ahead of the current tip:
+    //   tip == DF25Height - 2 -> nextHeight == DF25Height - 1 (pre-DF25)
+    //   tip == DF25Height - 1 -> nextHeight == DF25Height     (DF25 active)
+    const int df25Height = tipHeight + 2;
+    consensus.DF25Height = df25Height;
+
+    // Verify GetStandardScriptVerifyFlags() flips exactly at DF25Height.
+    BOOST_CHECK((GetStandardScriptVerifyFlags(static_cast<uint32_t>(df25Height - 1), consensus) & SCRIPT_VERIFY_DF25_FORKID) == 0);
+    BOOST_CHECK((GetStandardScriptVerifyFlags(static_cast<uint32_t>(df25Height), consensus) & SCRIPT_VERIFY_DF25_FORKID) != 0);
+
+    auto makeSignedSpend = [&](const CTransaction& prevTx, CAmount outAmount, int hashType) {
+        CMutableTransaction mtx;
+        mtx.nVersion = prevTx.nVersion;
+        mtx.vin.resize(1);
+        mtx.vin[0].prevout = COutPoint(prevTx.GetHash(), 0);
+        mtx.vout.resize(1);
+        mtx.vout[0] = CTxOut(outAmount, coinbaseScript);
+        const uint256 sighash = SignatureHash(coinbaseScript, mtx, 0, hashType, 0, SigVersion::BASE);
+        std::vector<unsigned char> vchSig;
+        BOOST_REQUIRE(coinbaseKey.Sign(sighash, vchSig));
+        vchSig.push_back(static_cast<unsigned char>(hashType));
+        mtx.vin[0].scriptSig << vchSig;
+        return mtx;
+    };
+
+    const CAmount baseVal = m_coinbase_txns[0]->vout[0].nValue;
+    const CMutableTransaction txLegacy = makeSignedSpend(*m_coinbase_txns[0], baseVal - 10000, SIGHASH_ALL);
+    const CMutableTransaction txLegacyChild = makeSignedSpend(CTransaction(txLegacy), baseVal - 20000, SIGHASH_ALL);
+    const CMutableTransaction txForkId = makeSignedSpend(*m_coinbase_txns[1], baseVal - 10000, SIGHASH_ALL | SIGHASH_FORKID);
+    const CMutableTransaction txForkId2 = makeSignedSpend(*m_coinbase_txns[2], baseVal - 10000, SIGHASH_ALL | SIGHASH_FORKID);
+
+    // 1. Pre-DF25 (nextHeight == DF25Height - 1): legacy parent + child accepted, FORKID tx rejected.
+    {
+        LOCK(cs_main);
+        mempool.clear();
+
+        CValidationState state;
+        BOOST_CHECK(AcceptToMemoryPool(mempool, state, MakeTransactionRef(txLegacy), nullptr, nullptr, true, 0));
+        BOOST_CHECK(AcceptToMemoryPool(mempool, state, MakeTransactionRef(txLegacyChild), nullptr, nullptr, true, 0));
+        BOOST_CHECK(mempool.exists(txLegacy.GetHash()));
+        BOOST_CHECK(mempool.exists(txLegacyChild.GetHash()));
+
+        CValidationState forkState;
+        BOOST_CHECK(!AcceptToMemoryPool(mempool, forkState, MakeTransactionRef(txForkId), nullptr, nullptr, true, 0));
+        BOOST_CHECK(forkState.IsInvalid());
+        BOOST_CHECK(!mempool.exists(txForkId.GetHash()));
+    }
+
+    // 2. Connect an empty block at height DF25Height - 1 -> prospective nextHeight == DF25Height:
+    //    removeForBlock() crosses DF25Height and evicts txLegacy and its descendant txLegacyChild.
+    //    (Reset the coinbase output to the block subsidy alone since we strip mempool txs from block.vtx.)
+    {
+        const CChainParams& chainparams = Params();
+        auto res = BlockAssembler(chainparams).CreateNewBlock(coinbaseScript);
+        BOOST_REQUIRE(res);
+        CBlock block = (*res)->block;
+        const CKey& minterKey = testMasternodeKeys.at(masternodeID).operatorKey;
+        uint32_t mintedBlocks = 0;
+        {
+            LOCK(cs_main);
+            CBlockIndex* tip = ::ChainActive().Tip();
+            auto nodePtr = pcustomcsview->GetMasternode(masternodeID);
+            BOOST_REQUIRE(nodePtr);
+            mintedBlocks = nodePtr->mintedBlocks;
+            block.deprecatedHeight = tip->nHeight + 1;
+            block.mintedBlocks = mintedBlocks + 1;
+            block.stakeModifier = pos::ComputeStakeModifier(tip->stakeModifier, minterKey.GetPubKey().GetID());
+            CMutableTransaction coinbaseTx(*block.vtx[0]);
+            coinbaseTx.vout[0].nValue = GetBlockSubsidy(tip->nHeight + 1, consensus);
+            block.vtx.resize(1);
+            block.vtx[0] = MakeTransactionRef(std::move(coinbaseTx));
+            unsigned int extraNonce = 0;
+            IncrementExtraNonce(&block, tip, extraNonce);
+        }
+        BOOST_REQUIRE(minterKey.SignCompact(block.GetHashToSign(), block.sig));
+        BOOST_REQUIRE(ProcessNewBlock(chainparams, std::make_shared<const CBlock>(block), true, nullptr));
+    }
+    {
+        LOCK2(cs_main, mempool.cs);
+        BOOST_REQUIRE_EQUAL(::ChainActive().Height(), df25Height - 1);
+        BOOST_CHECK(!mempool.exists(txLegacy.GetHash()));
+        BOOST_CHECK(!mempool.exists(txLegacyChild.GetHash()));
+        BOOST_CHECK_EQUAL(mempool.size(), 0UL);
+    }
+
+    // 3. Boundary tip == DF25Height - 1 (nextHeight == DF25Height):
+    //    PolicyScriptChecks and ConsensusScriptChecks align on nextHeight:
+    //    legacy tx is rejected cleanly; FORKID tx is accepted cleanly without triggering
+    //    the mempool_accept.cpp:921 policy/consensus mismatch error.
+    {
+        LOCK(cs_main);
+        CValidationState legacyState;
+        BOOST_CHECK(!AcceptToMemoryPool(mempool, legacyState, MakeTransactionRef(txLegacy), nullptr, nullptr, true, 0));
+        BOOST_CHECK(legacyState.IsInvalid());
+        BOOST_CHECK(!mempool.exists(txLegacy.GetHash()));
+
+        CValidationState forkState;
+        BOOST_CHECK(AcceptToMemoryPool(mempool, forkState, MakeTransactionRef(txForkId), nullptr, nullptr, true, 0));
+        BOOST_CHECK(mempool.exists(txForkId.GetHash()));
+    }
+
+    // 4. Mine txForkId in block DF25Height (verifies GetBlockScriptFlags() enables SCRIPT_VERIFY_DF25_FORKID).
+    const CBlock df25Block = CreateAndProcessBlock({txForkId}, coinbaseScript, masternodeID);
+    BOOST_REQUIRE_EQUAL(df25Block.vtx.size(), 2UL);
+    {
+        LOCK2(cs_main, mempool.cs);
+        BOOST_REQUIRE_EQUAL(::ChainActive().Height(), df25Height);
+        BOOST_CHECK(!mempool.exists(txForkId.GetHash()));
+    }
+
+    // 5. Downward DF25 boundary transition (simulated reorg below DF25Height):
+    //    A post-DF25 FORKID tx queued at tip == DF25Height is evicted when removeForBlock()
+    //    rebuilds the accounts view for a prospective height < DF25Height.
+    {
+        LOCK2(cs_main, mempool.cs);
+        CValidationState forkState2;
+        BOOST_CHECK(AcceptToMemoryPool(mempool, forkState2, MakeTransactionRef(txForkId2), nullptr, nullptr, true, 0));
+        BOOST_REQUIRE(mempool.exists(txForkId2.GetHash()));
+
+        mempool.removeForBlock({}, static_cast<unsigned int>(df25Height - 2));
+        BOOST_CHECK(!mempool.exists(txForkId2.GetHash()));
+        BOOST_CHECK_EQUAL(mempool.size(), 0UL);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

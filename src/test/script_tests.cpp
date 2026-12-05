@@ -1662,4 +1662,178 @@ BOOST_AUTO_TEST_CASE(deficonsensus_verify_script_invalid_flags)
 }
 
 #endif
+
+BOOST_AUTO_TEST_CASE(script_df25_forkid_encoding_and_sighash)
+{
+    // Verify constants and bit assignments.
+    BOOST_CHECK_EQUAL(static_cast<unsigned int>(SIGHASH_FORKID), 0x40U);
+    BOOST_CHECK_EQUAL(DF25_FORK_ID, 0x004446U);
+    BOOST_CHECK_EQUAL(static_cast<unsigned int>(SCRIPT_VERIFY_DF25_FORKID), (1U << 17));
+
+    // Create a valid low-S DER signature body.
+    CKey key;
+    key.MakeNewKey(true);
+    std::vector<unsigned char> baseDerSig;
+    BOOST_REQUIRE(key.Sign(uint256S("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), baseDerSig));
+
+    const std::vector<int> baseTypes = {
+        SIGHASH_ALL,
+        SIGHASH_NONE,
+        SIGHASH_SINGLE,
+        SIGHASH_ALL | SIGHASH_ANYONECANPAY,
+        SIGHASH_NONE | SIGHASH_ANYONECANPAY,
+        SIGHASH_SINGLE | SIGHASH_ANYONECANPAY,
+    };
+
+    // Empty signature is always allowed by CheckSignatureEncoding regardless of DF25_FORKID.
+    {
+        ScriptError err = SCRIPT_ERR_UNKNOWN_ERROR;
+        BOOST_CHECK(CheckSignatureEncoding({}, SCRIPT_VERIFY_DF25_FORKID, &err));
+        BOOST_CHECK(CheckSignatureEncoding({}, SCRIPT_VERIFY_DF25_FORKID | SCRIPT_VERIFY_STRICTENC, &err));
+    }
+
+    // Matrix of CheckSignatureEncoding across all 6 base sighash variants x FORKID on/off x DF25_FORKID on/off x STRICTENC on/off.
+    for (int baseType : baseTypes) {
+        for (bool withForkId : {false, true}) {
+            std::vector<unsigned char> sig = baseDerSig;
+            sig.push_back(static_cast<unsigned char>(withForkId ? (baseType | SIGHASH_FORKID) : baseType));
+
+            for (bool verifyForkId : {false, true}) {
+                for (bool verifyStrictEnc : {false, true}) {
+                    unsigned int flags = SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S;
+                    if (verifyForkId) flags |= SCRIPT_VERIFY_DF25_FORKID;
+                    if (verifyStrictEnc) flags |= SCRIPT_VERIFY_STRICTENC;
+
+                    ScriptError err = SCRIPT_ERR_OK;
+                    const bool ok = CheckSignatureEncoding(sig, flags, &err);
+                    const bool expectedOk = (withForkId == verifyForkId);
+                    BOOST_CHECK_EQUAL(ok, expectedOk);
+                    if (!expectedOk) {
+                        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+                    }
+                }
+            }
+        }
+    }
+
+    // Invalid sighash bytes (including 0x40, 0x44, 0x61, 0xC0, 0xFF) must be rejected with SCRIPT_ERR_SIG_HASHTYPE
+    // when SCRIPT_VERIFY_DF25_FORKID is set (even without SCRIPT_VERIFY_STRICTENC), and any byte with 0x40 set
+    // must also be rejected when SCRIPT_VERIFY_DF25_FORKID is clear (even without SCRIPT_VERIFY_STRICTENC).
+    const std::vector<unsigned char> invalidBytes = {0x00, 0x04, 0x40, 0x44, 0x61, 0x80, 0x84, 0xC0, 0xFF};
+    for (unsigned char badByte : invalidBytes) {
+        std::vector<unsigned char> sig = baseDerSig;
+        sig.push_back(badByte);
+
+        for (bool verifyStrictEnc : {false, true}) {
+            const unsigned int strictFlag = verifyStrictEnc ? SCRIPT_VERIFY_STRICTENC : 0;
+
+            // With SCRIPT_VERIFY_DF25_FORKID set: always rejected.
+            {
+                ScriptError err = SCRIPT_ERR_OK;
+                BOOST_CHECK(!CheckSignatureEncoding(sig, SCRIPT_VERIFY_DF25_FORKID | strictFlag, &err));
+                BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+            }
+
+            // With SCRIPT_VERIFY_DF25_FORKID clear: rejected whenever bit 0x40 is set OR STRICTENC is set.
+            {
+                ScriptError err = SCRIPT_ERR_OK;
+                const bool ok = CheckSignatureEncoding(sig, strictFlag, &err);
+                const bool expectReject = ((badByte & SIGHASH_FORKID) != 0) || verifyStrictEnc;
+                BOOST_CHECK_EQUAL(ok, !expectReject);
+                if (expectReject) {
+                    BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+                }
+            }
+        }
+    }
+
+    // Verify SignatureHash() mixes (DF25_FORK_ID << 8) into the serialized 32-bit sighash
+    // across BASE, WITNESS_V0, and WITNESS_V16 for all 6 sighash variants.
+    CMutableTransaction tx;
+    tx.nVersion = CTransaction::TX_VERSION_2;
+    tx.nLockTime = 42;
+    tx.vin.resize(2);
+    tx.vin[0].prevout = COutPoint(uint256S("1111111111111111111111111111111111111111111111111111111111111111"), 0);
+    tx.vin[0].nSequence = 0xfffffffe;
+    tx.vin[0].scriptWitness.stack.push_back({0x01}); // Ensure HasWitness() so PrecomputedTransactionData populates hashes
+    tx.vin[1].prevout = COutPoint(uint256S("2222222222222222222222222222222222222222222222222222222222222222"), 1);
+    tx.vin[1].nSequence = 0xffffffff;
+    tx.vout.resize(2);
+    tx.vout[0] = CTxOut(1 * COIN, CScript() << OP_DUP << OP_HASH160 << ToByteVector(key.GetPubKey().GetID()) << OP_EQUALVERIFY << OP_CHECKSIG);
+    tx.vout[1] = CTxOut(2 * COIN, CScript() << OP_TRUE);
+
+    const CScript scriptCode = tx.vout[0].scriptPubKey;
+    const CAmount amount = 5 * COIN;
+    const PrecomputedTransactionData txdata(tx);
+
+    for (SigVersion sigversion : {SigVersion::BASE, SigVersion::WITNESS_V0, SigVersion::WITNESS_V16}) {
+        for (int baseType : baseTypes) {
+            const uint256 hashLegacy = SignatureHash(scriptCode, tx, 0, baseType, amount, sigversion, &txdata);
+            const uint256 hashForkId = SignatureHash(scriptCode, tx, 0, baseType | SIGHASH_FORKID, amount, sigversion, &txdata);
+            BOOST_CHECK(hashLegacy != hashForkId);
+
+            // Recompute explicitly with (DF25_FORK_ID << 8) mixed in (and compare with zero fork ID).
+            const uint32_t expectedSerialized = static_cast<uint32_t>(baseType | SIGHASH_FORKID) | (DF25_FORK_ID << 8);
+            const uint32_t zeroForkIdSerialized = static_cast<uint32_t>(baseType | SIGHASH_FORKID);
+
+            if (sigversion == SigVersion::WITNESS_V0 || sigversion == SigVersion::WITNESS_V16) {
+                uint256 hashPrevouts;
+                uint256 hashSequence;
+                uint256 hashOutputs;
+                if (!(baseType & SIGHASH_ANYONECANPAY)) {
+                    hashPrevouts = txdata.hashPrevouts;
+                }
+                if (!(baseType & SIGHASH_ANYONECANPAY) && (baseType & 0x1f) != SIGHASH_SINGLE && (baseType & 0x1f) != SIGHASH_NONE) {
+                    hashSequence = txdata.hashSequence;
+                }
+                if ((baseType & 0x1f) != SIGHASH_SINGLE && (baseType & 0x1f) != SIGHASH_NONE) {
+                    hashOutputs = txdata.hashOutputs;
+                } else if ((baseType & 0x1f) == SIGHASH_SINGLE) {
+                    CHashWriter ssOut(SER_GETHASH, tx.nVersion < CTransaction::TOKENS_MIN_VERSION ? SERIALIZE_TRANSACTION_NO_TOKENS : 0);
+                    ssOut << tx.vout[0];
+                    hashOutputs = ssOut.GetHash();
+                }
+
+                auto computeBip143 = [&](uint32_t hashTypeField) {
+                    CHashWriter ss(SER_GETHASH, 0);
+                    ss << tx.nVersion << hashPrevouts << hashSequence
+                       << tx.vin[0].prevout << scriptCode << amount << tx.vin[0].nSequence
+                       << hashOutputs << tx.nLockTime << hashTypeField;
+                    return ss.GetHash();
+                };
+                BOOST_CHECK_EQUAL(hashForkId, computeBip143(expectedSerialized));
+                BOOST_CHECK(hashForkId != computeBip143(zeroForkIdSerialized));
+            } else {
+                // For BASE, passing an unmasked 32-bit int without SIGHASH_FORKID bit won't trigger
+                // DF25_FORK_ID mixing, while passing expectedSerialized directly does. Verify hashForkId
+                // equals SignatureHash with expectedSerialized and differs from zero-fork-id hash.
+                BOOST_CHECK_EQUAL(hashForkId, SignatureHash(scriptCode, tx, 0, static_cast<int>(expectedSerialized), amount, sigversion, &txdata));
+                // Also confirm bit 0x40 alone without DF25_FORK_ID produces a different digest.
+                CMutableTransaction txCopy(tx);
+                for (auto& in : txCopy.vin) in.scriptSig = CScript();
+                txCopy.vin[0].scriptSig = scriptCode;
+                if ((baseType & 0x1f) == SIGHASH_NONE) {
+                    txCopy.vout.clear();
+                    txCopy.vin[1].nSequence = 0;
+                } else if ((baseType & 0x1f) == SIGHASH_SINGLE) {
+                    txCopy.vout.resize(1);
+                    txCopy.vin[1].nSequence = 0;
+                }
+                if (baseType & SIGHASH_ANYONECANPAY) {
+                    txCopy.vin.resize(1);
+                }
+                const int baseSerFlags = SERIALIZE_TRANSACTION_NO_WITNESS |
+                    (tx.nVersion < CTransaction::TOKENS_MIN_VERSION ? SERIALIZE_TRANSACTION_NO_TOKENS : 0);
+                CHashWriter ssZero(SER_GETHASH, baseSerFlags);
+                ssZero << txCopy << zeroForkIdSerialized;
+                BOOST_CHECK(hashForkId != ssZero.GetHash());
+
+                CHashWriter ssExpected(SER_GETHASH, baseSerFlags);
+                ssExpected << txCopy << expectedSerialized;
+                BOOST_CHECK_EQUAL(hashForkId, ssExpected.GetHash());
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

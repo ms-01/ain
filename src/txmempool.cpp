@@ -642,14 +642,17 @@ void CTxMemPool::resetAccountsView() {
  * transactions that were accepted under the legacy rules are not valid under
  * the strict rules anymore.
  *
- * The DF25 rules include both execution gas changes (EVM modexp gas cost and
- * EIP-2929 access cost for the first access to a precompile address) and the
- * lazy EVM EOA nonce offset (DF25_EVM_NONCE_OFFSET = 1_000_000). While the
- * gas-cost changes only affect execution gas, the DF25 nonce offset does
- * invalidate pre-DF25 EVM and TransferDomain transactions with nonce < 1_000_000.
- * Keeping HeightCrossed(consensus.DF25Height, fromHeight, toHeight) ensures
- * rebuildAccountsView() re-validates and evicts queued pre-DF25 EVM
- * transactions across the DF25Height boundary.
+ * The DF25 rules include execution gas changes (EVM modexp gas cost and
+ * EIP-2929 access cost for the first access to a precompile address), the
+ * lazy EVM EOA nonce offset (DF25_EVM_NONCE_OFFSET = 1_000_000), and mandatory
+ * DVM SIGHASH_FORKID (0x40) with DF25_FORK_ID domain separation. While the
+ * gas-cost changes only affect execution gas, the DF25 nonce offset invalidates
+ * pre-DF25 EVM and TransferDomain transactions with nonce < 1_000_000, and
+ * SCRIPT_VERIFY_DF25_FORKID invalidates pre-DF25 DVM UTXO/DfTx signatures
+ * (and post-DF25 signatures on a reorg below DF25Height). Checking whether DF25
+ * activation status differs between fromHeight and toHeight ensures
+ * rebuildAccountsView() re-validates and evicts incompatible queued
+ * transactions across the DF25Height boundary in either direction.
  */
 static bool HeightCrossed(int activation, int fromHeight, int toHeight) {
     if (activation == std::numeric_limits<int>::max()) {
@@ -660,8 +663,10 @@ static bool HeightCrossed(int activation, int fromHeight, int toHeight) {
 
 static bool MempoolRulesChangedBetween(int fromHeight, int toHeight) {
     const auto &consensus = Params().GetConsensus();
+    const uint32_t fromH = static_cast<uint32_t>(std::max(0, fromHeight));
+    const uint32_t toH = static_cast<uint32_t>(std::max(0, toHeight));
     return HeightCrossed(consensus.nBalanceOverflowHeight, fromHeight, toHeight) ||
-           HeightCrossed(consensus.DF25Height, fromHeight, toHeight);
+           Consensus::IsDF25Active(fromH, consensus) != Consensus::IsDF25Active(toH, consensus);
 }
 
 /**
@@ -1379,6 +1384,14 @@ void CTxMemPool::rebuildAccountsView(int height, const CCoinsViewCache &coinsCac
 
         const auto isEVMEnabledForBlock = IsEVMEnabled(viewDuplicate);
 
+        const auto &consensus = Params().GetConsensus();
+        const uint32_t prevViewHeight = static_cast<uint32_t>(std::max(0, accountsViewHeight));
+        const uint32_t targetHeight = static_cast<uint32_t>(std::max(0, height));
+        const bool scriptRulesChanged =
+            Consensus::IsDF25Active(prevViewHeight, consensus) != Consensus::IsDF25Active(targetHeight, consensus);
+        const unsigned int scriptVerifyFlags =
+            scriptRulesChanged ? GetStandardScriptVerifyFlags(targetHeight, consensus) : 0;
+
         // Check custom TX consensus types are now not in conflict with account layer
         auto &txsByEntryTime = mapTx.get<entry_time>();
         for (auto it = txsByEntryTime.begin(); it != txsByEntryTime.end(); ++it) {
@@ -1400,6 +1413,13 @@ void CTxMemPool::rebuildAccountsView(int height, const CCoinsViewCache &coinsCac
             if (!Consensus::CheckTxInputs(tx, state, coinsCache, viewDuplicate, height, txfee, Params())) {
                 removeTxBackToStage(mapTx, staged, vtx, tx);
                 continue;
+            }
+            if (scriptRulesChanged && it->GetCustomTxType() != CustomTxType::EvmTx) {
+                PrecomputedTransactionData txdata(tx);
+                if (!CheckInputs(tx, state, coinsCache, true, scriptVerifyFlags, true, false, txdata)) {
+                    removeTxBackToStage(mapTx, staged, vtx, tx);
+                    continue;
+                }
             }
             auto blockCtx = BlockContext{
                 static_cast<uint32_t>(height),

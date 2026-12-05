@@ -19,6 +19,17 @@
 
 BOOST_AUTO_TEST_SUITE(txospenderindex_tests)
 
+static int GetSpendHashType()
+{
+    LOCK(cs_main);
+    const uint32_t nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
+    int hashType = SIGHASH_ALL;
+    if (Consensus::IsDF25Active(nextHeight, Params().GetConsensus())) {
+        hashType |= SIGHASH_FORKID;
+    }
+    return hashType;
+}
+
 BOOST_FIXTURE_TEST_CASE(txospenderindex_initial_sync, TestChain100Setup)
 {
     const uint256 masternodeID = testMasternodeKeys.begin()->first;
@@ -38,9 +49,10 @@ BOOST_FIXTURE_TEST_CASE(txospenderindex_initial_sync, TestChain100Setup)
 
     // Sign the input (the coinbase script is a pay-to-public-key script).
     std::vector<unsigned char> vchSig;
-    const uint256 hash = SignatureHash(coinbase_script, spend, 0, SIGHASH_ALL, 0, SigVersion::BASE);
+    const int hashType = GetSpendHashType();
+    const uint256 hash = SignatureHash(coinbase_script, spend, 0, hashType, 0, SigVersion::BASE);
     BOOST_REQUIRE(coinbaseKey.Sign(hash, vchSig));
-    vchSig.push_back((unsigned char)SIGHASH_ALL);
+    vchSig.push_back(static_cast<unsigned char>(hashType));
     spend.vin[0].scriptSig << vchSig;
 
     // Include the spending transaction in a block.
@@ -101,9 +113,10 @@ BOOST_FIXTURE_TEST_CASE(txospenderindex_disconnect, TestChain100Setup)
 
     // Sign the input (the coinbase script is a pay-to-public-key script).
     std::vector<unsigned char> vchSig;
-    const uint256 hash = SignatureHash(coinbase_script, spend, 0, SIGHASH_ALL, 0, SigVersion::BASE);
+    const int hashType = GetSpendHashType();
+    const uint256 hash = SignatureHash(coinbase_script, spend, 0, hashType, 0, SigVersion::BASE);
     BOOST_REQUIRE(coinbaseKey.Sign(hash, vchSig));
-    vchSig.push_back((unsigned char)SIGHASH_ALL);
+    vchSig.push_back(static_cast<unsigned char>(hashType));
     spend.vin[0].scriptSig << vchSig;
 
     // Include the spending transaction in a block.
@@ -197,9 +210,10 @@ BOOST_FIXTURE_TEST_CASE(txospenderindex_offline_reorg, TestChain100Setup)
 
     // Sign the input (the coinbase script is a pay-to-public-key script).
     std::vector<unsigned char> vchSig;
-    const uint256 hash = SignatureHash(coinbase_script, spend, 0, SIGHASH_ALL, 0, SigVersion::BASE);
+    const int hashType = GetSpendHashType();
+    const uint256 hash = SignatureHash(coinbase_script, spend, 0, hashType, 0, SigVersion::BASE);
     BOOST_REQUIRE(coinbaseKey.Sign(hash, vchSig));
-    vchSig.push_back((unsigned char)SIGHASH_ALL);
+    vchSig.push_back(static_cast<unsigned char>(hashType));
     spend.vin[0].scriptSig << vchSig;
 
     // Include the spending transaction in a block.

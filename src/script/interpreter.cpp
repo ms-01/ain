@@ -186,13 +186,28 @@ bool static IsLowDERSignature(const valtype &vchSig, ScriptError* serror) {
     return true;
 }
 
-bool static IsDefinedHashtypeSignature(const valtype &vchSig) {
+bool static IsDefinedHashtypeSignature(const valtype &vchSig, unsigned int flags) {
     if (vchSig.size() == 0) {
         return false;
     }
-    unsigned char nHashType = vchSig[vchSig.size() - 1] & (~(SIGHASH_ANYONECANPAY));
-    if (nHashType < SIGHASH_ALL || nHashType > SIGHASH_SINGLE)
+    const unsigned char hashTypeByte = vchSig[vchSig.size() - 1];
+    if ((flags & SCRIPT_VERIFY_DF25_FORKID) != 0) {
+        if ((hashTypeByte & SIGHASH_FORKID) == 0) {
+            return false;
+        }
+        const unsigned char nHashType = hashTypeByte & ~(SIGHASH_ANYONECANPAY | SIGHASH_FORKID);
+        if (nHashType < SIGHASH_ALL || nHashType > SIGHASH_SINGLE) {
+            return false;
+        }
+        return true;
+    }
+    if ((hashTypeByte & SIGHASH_FORKID) != 0) {
         return false;
+    }
+    const unsigned char nHashType = hashTypeByte & (~(SIGHASH_ANYONECANPAY));
+    if (nHashType < SIGHASH_ALL || nHashType > SIGHASH_SINGLE) {
+        return false;
+    }
 
     return true;
 }
@@ -208,7 +223,13 @@ bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned i
     } else if ((flags & SCRIPT_VERIFY_LOW_S) != 0 && !IsLowDERSignature(vchSig, serror)) {
         // serror is set
         return false;
-    } else if ((flags & SCRIPT_VERIFY_STRICTENC) != 0 && !IsDefinedHashtypeSignature(vchSig)) {
+    } else if ((flags & SCRIPT_VERIFY_DF25_FORKID) != 0) {
+        if (!IsDefinedHashtypeSignature(vchSig, flags)) {
+            return set_error(serror, SCRIPT_ERR_SIG_HASHTYPE);
+        }
+    } else if ((vchSig.back() & SIGHASH_FORKID) != 0) {
+        return set_error(serror, SCRIPT_ERR_SIG_HASHTYPE);
+    } else if ((flags & SCRIPT_VERIFY_STRICTENC) != 0 && !IsDefinedHashtypeSignature(vchSig, flags)) {
         return set_error(serror, SCRIPT_ERR_SIG_HASHTYPE);
     }
     return true;
@@ -1244,6 +1265,11 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
 {
     assert(nIn < txTo.vin.size());
 
+    uint32_t serializedHashType = static_cast<uint32_t>(nHashType);
+    if (nHashType & SIGHASH_FORKID) {
+        serializedHashType |= (DF25_FORK_ID << 8);
+    }
+
     if (sigversion == SigVersion::WITNESS_V0 || sigversion == SigVersion::WITNESS_V16) {
         uint256 hashPrevouts;
         uint256 hashSequence;
@@ -1284,8 +1310,8 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
         ss << hashOutputs;
         // Locktime
         ss << txTo.nLockTime;
-        // Sighash type
-        ss << nHashType;
+        // Sighash type (with 24-bit DF25_FORK_ID when SIGHASH_FORKID is set)
+        ss << serializedHashType;
 
         return ss.GetHash();
     }
@@ -1305,7 +1331,7 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
 
     // Serialize and hash
     CHashWriter ss(SER_GETHASH, txTo.nVersion < CTransaction::TOKENS_MIN_VERSION ? SERIALIZE_TRANSACTION_NO_TOKENS : 0);
-    ss << txTmp << nHashType;
+    ss << txTmp << serializedHashType;
     return ss.GetHash();
 }
 
