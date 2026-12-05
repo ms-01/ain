@@ -250,6 +250,7 @@ BASE_SCRIPTS = [
     "rpc_blockchain.py",
     "rpc_coinstats.py",
     "rpc_gettxspendingprevout.py",
+    "rpc_signinginfo.py",
     "rpc_deprecated.py",
     "wallet_disable.py",
     "wallet_lock_timer.py",
