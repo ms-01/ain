@@ -574,12 +574,6 @@ class ListCoinsTestingSetup : public TestChain100Setup
 public:
     ListCoinsTestingSetup()
     {
-        // Wallet transaction signing defaults to pre-DF25 SIGHASH_ALL until
-        // wallet/RPC DF25 FORKID signing is enabled.
-        auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
-        m_old_df25_height = consensus.DF25Height;
-        consensus.DF25Height = std::numeric_limits<int>::max();
-
         uint256 masternodesID = testMasternodeKeys.begin()->first;
         CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()), masternodesID);
         wallet = std::make_unique<CWallet>(m_chain.get(), WalletLocation(), WalletDatabase::CreateMock());
@@ -599,7 +593,6 @@ public:
     {
         wallet->NotifyUnload();
         wallet.reset();
-        const_cast<Consensus::Params&>(Params().GetConsensus()).DF25Height = m_old_df25_height;
     }
 
     void AddTx(CRecipient recipient)
@@ -634,7 +627,6 @@ public:
 
     std::unique_ptr<interfaces::Chain> m_chain = interfaces::MakeChain();
     std::unique_ptr<CWallet> wallet;
-    int m_old_df25_height{0};
 };
 
 BOOST_FIXTURE_TEST_CASE(ListCoins, ListCoinsTestingSetup)
@@ -760,17 +752,6 @@ BOOST_FIXTURE_TEST_CASE(dummy_input_size_test, TestChain100Setup)
 
 BOOST_FIXTURE_TEST_CASE(ZapSelectTx, TestChain100Setup)
 {
-    // SignTransaction() defaults to pre-DF25 SIGHASH_ALL until wallet/RPC
-    // DF25 FORKID signing is enabled.
-    auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
-    const int old_df25_height = consensus.DF25Height;
-    struct DF25Guard {
-        Consensus::Params& c;
-        int prev;
-        ~DF25Guard() { c.DF25Height = prev; }
-    } df25_guard{consensus, old_df25_height};
-    consensus.DF25Height = std::numeric_limits<int>::max();
-
     auto chain = interfaces::MakeChain();
     auto wallet = std::make_shared<CWallet>(chain.get(), WalletLocation(), WalletDatabase::CreateMock());
     bool firstRun;
@@ -801,6 +782,136 @@ BOOST_FIXTURE_TEST_CASE(ZapSelectTx, TestChain100Setup)
     }
 
     wallet->NotifyUnload();
+}
+
+BOOST_FIXTURE_TEST_CASE(df25_wallet_and_rawtx_signing, TestChain100Setup)
+{
+    auto extract_first_sig_sighash = [](const CScript& scriptSig) -> unsigned char {
+        CScript::const_iterator pc = scriptSig.begin();
+        opcodetype opcode;
+        std::vector<unsigned char> vch;
+        BOOST_REQUIRE(scriptSig.GetOp(pc, opcode, vch));
+        BOOST_REQUIRE(!vch.empty());
+        return vch.back();
+    };
+
+    // Mine one extra block so the first coinbase UTXO reaches maturity (100 confirmations).
+    const uint256 masternodesID = testMasternodeKeys.begin()->first;
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()), masternodesID);
+
+    auto chain = interfaces::MakeChain();
+    auto wallet = std::make_shared<CWallet>(chain.get(), WalletLocation(), WalletDatabase::CreateMock());
+    struct WalletUnloadGuard {
+        std::shared_ptr<CWallet>& w;
+        ~WalletUnloadGuard() { if (w) w->NotifyUnload(); }
+    } wallet_guard{wallet};
+    bool firstRun;
+    wallet->LoadWallet(firstRun);
+    AddKey(*wallet, coinbaseKey);
+    {
+        WalletRescanReserver reserver(wallet.get());
+        reserver.reserve();
+        wallet->ScanForWalletTransactions(::ChainActive().Genesis()->GetBlockHash(), {}, reserver, false);
+    }
+
+    const CScript dest = GetScriptForRawPubKey(coinbaseKey.GetPubKey());
+    const auto& consensus = Params().GetConsensus();
+    const uint32_t nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
+    BOOST_REQUIRE(Consensus::IsDF25Active(nextHeight, consensus));
+
+    // 1. Post-DF25: CWallet::CreateTransaction signs with SIGHASH_ALL | SIGHASH_FORKID
+    {
+        CTransactionRef tx;
+        CAmount fee;
+        int changePos = -1;
+        std::string error;
+        CCoinControl cc;
+        auto locked_chain = chain->lock();
+        BOOST_REQUIRE(wallet->CreateTransaction(*locked_chain, {{dest, 1 * COIN, DCT_ID{0}, false}}, tx, fee, changePos, error, cc));
+        BOOST_REQUIRE_EQUAL(tx->vin.size(), 1U);
+        BOOST_CHECK_EQUAL(extract_first_sig_sighash(tx->vin[0].scriptSig), SIGHASH_ALL | SIGHASH_FORKID);
+    }
+
+    // 2. Post-DF25: CWallet::SignTransaction signs with SIGHASH_ALL | SIGHASH_FORKID
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(m_coinbase_txns[0]->GetHash(), 0);
+        mtx.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - DEFAULT_TRANSACTION_MINFEE, dest);
+        {
+            LOCK(wallet->cs_wallet);
+            BOOST_REQUIRE(wallet->SignTransaction(mtx));
+        }
+        BOOST_CHECK_EQUAL(extract_first_sig_sighash(mtx.vin[0].scriptSig), SIGHASH_ALL | SIGHASH_FORKID);
+        const CTransaction txConst(mtx);
+        BOOST_CHECK(VerifyScript(mtx.vin[0].scriptSig, m_coinbase_txns[0]->vout[0].scriptPubKey, &mtx.vin[0].scriptWitness,
+            GetStandardScriptVerifyFlags(nextHeight, consensus), TransactionSignatureChecker(&txConst, 0, m_coinbase_txns[0]->vout[0].nValue)));
+    }
+
+    // 3. Post-DF25: SignTransaction RPC helper defaults to ALL|FORKID, rejects explicit ALL, handles SINGLE|FORKID
+    {
+        FillableSigningProvider keystore;
+        keystore.AddKey(coinbaseKey);
+        std::map<COutPoint, Coin> coins;
+        coins[COutPoint(m_coinbase_txns[0]->GetHash(), 0)].out = m_coinbase_txns[0]->vout[0];
+        coins[COutPoint(m_coinbase_txns[1]->GetHash(), 0)].out = m_coinbase_txns[1]->vout[0];
+
+        CMutableTransaction mtx_default;
+        mtx_default.vin.emplace_back(m_coinbase_txns[0]->GetHash(), 0);
+        mtx_default.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - DEFAULT_TRANSACTION_MINFEE, dest);
+        UniValue res_default = SignTransaction(mtx_default, {}, &keystore, coins, true, NullUniValue);
+        BOOST_CHECK(res_default["complete"].isTrue());
+        BOOST_CHECK_EQUAL(extract_first_sig_sighash(mtx_default.vin[0].scriptSig), SIGHASH_ALL | SIGHASH_FORKID);
+
+        CMutableTransaction mtx_legacy;
+        mtx_legacy.vin.emplace_back(m_coinbase_txns[0]->GetHash(), 0);
+        mtx_legacy.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - DEFAULT_TRANSACTION_MINFEE, dest);
+        UniValue res_legacy = SignTransaction(mtx_legacy, {}, &keystore, coins, true, UniValue("ALL"));
+        BOOST_CHECK(res_legacy["complete"].isFalse());
+        BOOST_CHECK_EQUAL(extract_first_sig_sighash(mtx_legacy.vin[0].scriptSig), SIGHASH_ALL);
+
+        // SINGLE|FORKID with 2 inputs and 1 output signs input 0 and skips input 1
+        CMutableTransaction mtx_single;
+        mtx_single.vin.emplace_back(m_coinbase_txns[0]->GetHash(), 0);
+        mtx_single.vin.emplace_back(m_coinbase_txns[1]->GetHash(), 0);
+        mtx_single.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - DEFAULT_TRANSACTION_MINFEE, dest);
+        UniValue res_single = SignTransaction(mtx_single, {}, &keystore, coins, true, UniValue("SINGLE|FORKID"));
+        BOOST_CHECK(res_single["complete"].isFalse());
+        BOOST_CHECK_EQUAL(extract_first_sig_sighash(mtx_single.vin[0].scriptSig), SIGHASH_SINGLE | SIGHASH_FORKID);
+        BOOST_CHECK(mtx_single.vin[1].scriptSig.empty());
+    }
+
+    // 4. Pre-DF25: wallet and rawtransaction default back to SIGHASH_ALL
+    {
+        auto& mutable_consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+        const int old_df25_height = mutable_consensus.DF25Height;
+        struct DF25Guard {
+            Consensus::Params& c;
+            int prev;
+            ~DF25Guard() { c.DF25Height = prev; }
+        } guard{mutable_consensus, old_df25_height};
+        mutable_consensus.DF25Height = static_cast<int>(nextHeight) + 100;
+
+        CMutableTransaction mtx_pre;
+        mtx_pre.vin.emplace_back(m_coinbase_txns[0]->GetHash(), 0);
+        mtx_pre.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - DEFAULT_TRANSACTION_MINFEE, dest);
+        {
+            LOCK(wallet->cs_wallet);
+            BOOST_REQUIRE(wallet->SignTransaction(mtx_pre));
+        }
+        BOOST_CHECK_EQUAL(extract_first_sig_sighash(mtx_pre.vin[0].scriptSig), SIGHASH_ALL);
+
+        FillableSigningProvider keystore;
+        keystore.AddKey(coinbaseKey);
+        std::map<COutPoint, Coin> coins;
+        coins[COutPoint(m_coinbase_txns[0]->GetHash(), 0)].out = m_coinbase_txns[0]->vout[0];
+
+        CMutableTransaction mtx_forkid_pre;
+        mtx_forkid_pre.vin.emplace_back(m_coinbase_txns[0]->GetHash(), 0);
+        mtx_forkid_pre.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - DEFAULT_TRANSACTION_MINFEE, dest);
+        UniValue res_forkid_pre = SignTransaction(mtx_forkid_pre, {}, &keystore, coins, true, UniValue("ALL|FORKID"));
+        BOOST_CHECK(res_forkid_pre["complete"].isFalse());
+        BOOST_CHECK_EQUAL(extract_first_sig_sighash(mtx_forkid_pre.vin[0].scriptSig), SIGHASH_ALL | SIGHASH_FORKID);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

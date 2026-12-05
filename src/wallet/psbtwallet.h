@@ -27,7 +27,7 @@
 NODISCARD TransactionError FillPSBT(const CWallet* pwallet,
               PartiallySignedTransaction& psbtx,
               bool& complete,
-              int sighash_type = 1 /* SIGHASH_ALL */,
+              int sighash_type = 0 /* chain-tip default */,
               bool sign = true,
               bool bip32derivs = false);
 

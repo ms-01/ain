@@ -7,6 +7,7 @@
 
 #include <amount.h>
 #include <attributes.h>
+#include <script/interpreter.h>
 
 #include <string>
 #include <vector>
@@ -38,7 +39,7 @@ bool DecodeHexBlockHeader(CBlockHeader&, const std::string& hex_header);
  */
 bool ParseHashStr(const std::string& strHex, uint256& result);
 std::vector<unsigned char> ParseHexUV(const UniValue& v, const std::string& strName);
-int ParseSighashString(const UniValue& sighash);
+int ParseSighashString(const UniValue& sighash, int default_sighash = SIGHASH_ALL);
 
 // core_write.cpp
 UniValue ValueFromUint(uint64_t amount);

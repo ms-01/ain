@@ -10,7 +10,7 @@
 
 #include <numeric>
 
-PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx)
+PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx, std::optional<unsigned int> script_verify_flags)
 {
     // Go through each input and build status
     PSBTAnalysis result;
@@ -53,7 +53,7 @@ PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx)
 
             // Figure out what is missing
             SignatureData outdata;
-            bool complete = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, 1, &outdata);
+            bool complete = SignPSBTInput(DUMMY_SIGNING_PROVIDER, psbtx, i, 1, &outdata, false, script_verify_flags);
 
             // Things are missing
             if (!complete) {
