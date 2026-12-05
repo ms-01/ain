@@ -1257,6 +1257,26 @@ extern VersionBitsCache versionbitscache;
  */
 int32_t ComputeBlockVersion(const CBlockIndex *pindexPrev, const Consensus::Params &params);
 
+/**
+ * Threshold condition checker that triggers when unknown versionbits are seen on the network.
+ */
+class WarningBitsConditionChecker : public AbstractThresholdConditionChecker {
+private:
+    int bit;
+    int period;
+    int threshold;
+
+public:
+    WarningBitsConditionChecker(const CChainParams &chainParams, int bitIn);
+
+    int BeginHeight(const Consensus::Params &params) const override { return params.MinBIP9WarningHeight; }
+    int64_t BeginTime(const Consensus::Params &params) const override { return 0; }
+    int64_t EndTime(const Consensus::Params &params) const override { return std::numeric_limits<int64_t>::max(); }
+    int Period(const Consensus::Params &params) const override { return period; }
+    int Threshold(const Consensus::Params &params) const override { return threshold; }
+    bool Condition(const CBlockIndex *pindex, const Consensus::Params &params) const override;
+};
+
 /** Get block file info entry for one block file */
 CBlockFileInfo *GetBlockFileInfo(size_t n);
 

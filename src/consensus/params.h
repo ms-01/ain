@@ -205,6 +205,12 @@ struct Params {
     uint32_t nRuleChangeActivationThreshold;
     uint32_t nMinerConfirmationWindow;
     BIP9Deployment vDeployments[MAX_VERSION_BITS_DEPLOYMENTS];
+    /**
+     * Non-consensus lower bound height for unknown-versionbit warnings in
+     * WarningBitsConditionChecker. Blocks below this height are skipped so
+     * post-IBD UpdateTip() does not walk back to genesis.
+     */
+    int MinBIP9WarningHeight{0};
 
     uint256 nMinimumChainWork;
     //! Block hash whose ancestors are assumed to have valid scripts without

@@ -179,6 +179,7 @@ public:
         consensus.SegwitHeight = 0; // 0000000000000000001c8018d9cb3b742ef25114f27563e3fc4a1902167f9893
         consensus.nRuleChangeActivationThreshold = 9; //1916; // 95% of 2016
         consensus.nMinerConfirmationWindow = 10; //2016; // nTargetTimespan / nTargetSpacing
+        consensus.MinBIP9WarningHeight = 6564035; // DF25 / v4.2.7 baseline
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 1199145601; // January 1, 2008
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 1230767999; // December 31, 2008
@@ -492,6 +493,7 @@ public:
         consensus.SegwitHeight = 0; // 00000000002b980fcd729daaa248fd9316a5200e9b367f4ff2c42453e84201ca
         consensus.nRuleChangeActivationThreshold = 8; //1512; // 75% for testchains
         consensus.nMinerConfirmationWindow = 10; //2016; // nTargetTimespan / nTargetSpacing
+        consensus.MinBIP9WarningHeight = 1810800; // DF24 baseline
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 1199145601; // January 1, 2008
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 1230767999; // December 31, 2008
@@ -720,6 +722,7 @@ public:
         consensus.SegwitHeight = 0;
         consensus.nRuleChangeActivationThreshold = 8; //1512; // 75% for testchains
         consensus.nMinerConfirmationWindow = 10; //2016; // nTargetTimespan / nTargetSpacing
+        consensus.MinBIP9WarningHeight = 2241000; // DF24 baseline
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 1199145601; // January 1, 2008
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 1230767999; // December 31, 2008
@@ -942,6 +945,7 @@ public:
         consensus.SegwitHeight = 0;
         consensus.nRuleChangeActivationThreshold = 8; //1512; // 75% for testchains
         consensus.nMinerConfirmationWindow = 10; //2016; // nTargetTimespan / nTargetSpacing
+        consensus.MinBIP9WarningHeight = 0;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 1199145601; // January 1, 2008
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = 1230767999; // December 31, 2008
@@ -1172,6 +1176,7 @@ public:
         consensus.SegwitHeight = 0; // SEGWIT is always activated on regtest unless overridden
         consensus.nRuleChangeActivationThreshold = 108; // 75% for testchains
         consensus.nMinerConfirmationWindow = 144; // Faster than normal for regtest (144 instead of 2016)
+        consensus.MinBIP9WarningHeight = 0;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = 0;
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;

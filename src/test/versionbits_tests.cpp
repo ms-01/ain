@@ -445,5 +445,130 @@ BOOST_AUTO_TEST_CASE(check_mn_version_gate)
     BOOST_CHECK(CheckMNVersionGate(upgradedVersion, minTime + 30, 300, params));
 }
 
+BOOST_AUTO_TEST_CASE(warningbits_network_params)
+{
+    const auto mainParams = CreateChainParams(CBaseChainParams::MAIN);
+    const auto testParams = CreateChainParams(CBaseChainParams::TESTNET);
+    const auto changiParams = CreateChainParams(CBaseChainParams::CHANGI);
+    const auto devParams = CreateChainParams(CBaseChainParams::DEVNET);
+    const auto regtestParams = CreateChainParams(CBaseChainParams::REGTEST);
+
+    const WarningBitsConditionChecker mainChecker(*mainParams, 5);
+    BOOST_CHECK_EQUAL(mainChecker.Period(mainParams->GetConsensus()), 2016);
+    BOOST_CHECK_EQUAL(mainChecker.Threshold(mainParams->GetConsensus()), 1815);
+    BOOST_CHECK_EQUAL(mainChecker.BeginHeight(mainParams->GetConsensus()), 6564035);
+
+    const WarningBitsConditionChecker testChecker(*testParams, 5);
+    BOOST_CHECK_EQUAL(testChecker.Period(testParams->GetConsensus()), 2016);
+    BOOST_CHECK_EQUAL(testChecker.Threshold(testParams->GetConsensus()), 1815);
+    BOOST_CHECK_EQUAL(testChecker.BeginHeight(testParams->GetConsensus()), 1810800);
+
+    const WarningBitsConditionChecker changiChecker(*changiParams, 5);
+    BOOST_CHECK_EQUAL(changiChecker.Period(changiParams->GetConsensus()), 2016);
+    BOOST_CHECK_EQUAL(changiChecker.Threshold(changiParams->GetConsensus()), 1815);
+    BOOST_CHECK_EQUAL(changiChecker.BeginHeight(changiParams->GetConsensus()), 2241000);
+
+    const WarningBitsConditionChecker devChecker(*devParams, 5);
+    BOOST_CHECK_EQUAL(devChecker.Period(devParams->GetConsensus()), 2016);
+    BOOST_CHECK_EQUAL(devChecker.Threshold(devParams->GetConsensus()), 1815);
+    BOOST_CHECK_EQUAL(devChecker.BeginHeight(devParams->GetConsensus()), 0);
+
+    const WarningBitsConditionChecker regtestChecker(*regtestParams, 5);
+    BOOST_CHECK_EQUAL(regtestChecker.Period(regtestParams->GetConsensus()),
+                      static_cast<int>(regtestParams->GetConsensus().nMinerConfirmationWindow));
+    BOOST_CHECK_EQUAL(regtestChecker.Threshold(regtestParams->GetConsensus()),
+                      static_cast<int>(regtestParams->GetConsensus().nRuleChangeActivationThreshold));
+    BOOST_CHECK_EQUAL(regtestChecker.BeginHeight(regtestParams->GetConsensus()), 0);
+}
+
+BOOST_AUTO_TEST_CASE(warningbits_bounded_scan_and_activation)
+{
+    const auto regtestParams = CreateChainParams(CBaseChainParams::REGTEST);
+    Consensus::Params params = regtestParams->GetConsensus();
+    const int period = static_cast<int>(params.nMinerConfirmationWindow); // 144
+    const int minHeight = period * 10;                                    // 1440
+    params.MinBIP9WarningHeight = minHeight;
+
+    constexpr int unknownBit = 5;
+    const int32_t signalingVersion = VERSIONBITS_TOP_BITS | (1 << unknownBit);
+    const WarningBitsConditionChecker checker(*regtestParams, unknownBit);
+
+    VersionBitsTester chain;
+    // Mine 10 full periods below MinBIP9WarningHeight (heights 0..1439) plus block 1440,
+    // all signaling the unknown bit.
+    CBlockIndex *tip = chain.Mine(minHeight + 1, 1000, signalingVersion).Tip();
+    BOOST_REQUIRE(tip != nullptr);
+    BOOST_CHECK_EQUAL(tip->nHeight, minHeight);
+
+    // First GetStateFor() at tip == MinBIP9WarningHeight must stop immediately at period
+    // boundary 1439 (< 1440) without walking back to genesis.
+    ThresholdConditionCache cache;
+    BOOST_CHECK(checker.GetStateFor(tip, params, cache) == ThresholdState::DEFINED);
+    BOOST_CHECK_EQUAL(cache.size(), 1U);
+
+    // Complete the period [1440..1583] (tip height 1583): transitions DEFINED -> STARTED.
+    tip = chain.Mine(minHeight + period, 2000, signalingVersion).Tip();
+    BOOST_CHECK_EQUAL(tip->nHeight, minHeight + period - 1);
+    BOOST_CHECK(checker.GetStateFor(tip, params, cache) == ThresholdState::STARTED);
+    BOOST_CHECK_EQUAL(cache.size(), 2U);
+
+    // Complete the next period [1584..1727] (tip height 1727) with all blocks signaling:
+    // transitions STARTED -> LOCKED_IN.
+    tip = chain.Mine(minHeight + period * 2, 3000, signalingVersion).Tip();
+    BOOST_CHECK_EQUAL(tip->nHeight, minHeight + period * 2 - 1);
+    BOOST_CHECK(checker.GetStateFor(tip, params, cache) == ThresholdState::LOCKED_IN);
+    BOOST_CHECK_EQUAL(cache.size(), 3U);
+
+    // Cold-cache GetStateFor() at height 1727 must stay bounded to O((tip - MinBIP9WarningHeight) / period).
+    ThresholdConditionCache coldCache;
+    BOOST_CHECK(checker.GetStateFor(tip, params, coldCache) == ThresholdState::LOCKED_IN);
+    BOOST_CHECK_LE(coldCache.size(), static_cast<size_t>((tip->nHeight - minHeight) / period + 2));
+
+    // Complete one more period [1728..1871] (tip height 1871): transitions LOCKED_IN -> ACTIVE.
+    tip = chain.Mine(minHeight + period * 3, 4000, VERSIONBITS_TOP_BITS).Tip();
+    BOOST_CHECK_EQUAL(tip->nHeight, minHeight + period * 3 - 1);
+    BOOST_CHECK(checker.GetStateFor(tip, params, cache) == ThresholdState::ACTIVE);
+    BOOST_CHECK_EQUAL(cache.size(), 4U);
+
+    // Straddling period: Condition() must ignore signaling blocks below MinBIP9WarningHeight.
+    Consensus::Params straddleParams = regtestParams->GetConsensus();
+    // Period boundary 1439 is >= 1400 (so STARTED begins at 1440), while Condition() requires
+    // height >= 1500, leaving only 84 blocks in [1500..1583] (< threshold 108).
+    straddleParams.MinBIP9WarningHeight = minHeight - 40; // 1400
+    VersionBitsTester straddleChain;
+    CBlockIndex *straddleTip = straddleChain.Mine(minHeight, 1000, signalingVersion).Tip();
+    BOOST_CHECK_EQUAL(straddleTip->nHeight, minHeight - 1); // 1439
+    ThresholdConditionCache straddleCache;
+    BOOST_CHECK(checker.GetStateFor(straddleTip, straddleParams, straddleCache) == ThresholdState::STARTED);
+
+    // Raise MinBIP9WarningHeight to 1500 for Condition() check inside period [1440..1583].
+    // Only blocks [1500..1583] (84 blocks < threshold 108) are eligible to count.
+    straddleParams.MinBIP9WarningHeight = minHeight + 60; // 1500
+    straddleTip = straddleChain.Mine(minHeight + period, 2000, signalingVersion).Tip();
+    BOOST_CHECK_EQUAL(straddleTip->nHeight, minHeight + period - 1); // 1583
+    BOOST_CHECK(checker.GetStateFor(straddleTip, straddleParams, straddleCache) == ThresholdState::STARTED);
+}
+
+BOOST_AUTO_TEST_CASE(warningbits_ignores_expected_bit24)
+{
+    const auto regtestParams = CreateChainParams(CBaseChainParams::REGTEST);
+    Consensus::Params params = regtestParams->GetConsensus();
+    params.nMNVersionGateHeight = 10;
+    params.MinBIP9WarningHeight = 0;
+
+    constexpr int bit24 = 24;
+    const WarningBitsConditionChecker checker(*regtestParams, bit24);
+    const int32_t upgradedVersion = VERSIONBITS_TOP_BITS | Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW;
+
+    VersionBitsTester chain;
+    // Blocks 0..9 use base version, blocks 10..(period*3 - 1) set expected bit 24.
+    chain.Mine(10, 1000, VERSIONBITS_TOP_BITS);
+    CBlockIndex *tip = chain.Mine(params.nMinerConfirmationWindow * 3, 2000, upgradedVersion).Tip();
+    BOOST_REQUIRE(tip != nullptr);
+
+    ThresholdConditionCache cache;
+    BOOST_CHECK(checker.GetStateFor(tip, params, cache) == ThresholdState::STARTED);
+}
+
 
 BOOST_AUTO_TEST_SUITE_END()
