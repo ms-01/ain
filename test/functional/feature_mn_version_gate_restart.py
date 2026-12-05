@@ -98,15 +98,16 @@ class MasternodeVersionGateRestartTest(DefiTestFramework):
         # Restart Node 0 with version gate active at GATE_HEIGHT (205).
         self.stop_node(0)
 
-        # Fail-closed check: starting with -autoreset=0 on a violating active chain must refuse startup.
+        # Fail-closed check: starting with -autoreset=0 on a violating active chain must refuse startup
+        # without suggesting -reindex.
         node0.assert_start_raises_init_error(
             extra_args=[
                 f"-mnversiongateheight={GATE_HEIGHT}",
                 f"-balanceoverflowheight={GATE_HEIGHT}",
                 "-autoreset=0",
             ],
-            expected_msg="-autoreset=0 forbids the rewind",
-            match=ErrorMatch.PARTIAL_REGEX,
+            expected_msg=r"(?s)^(?!.*-reindex).*gate-rewind-disabled.*-autoreset=0 forbids the rewind.*Remove -autoreset=0.*$",
+            match=ErrorMatch.FULL_REGEX,
         )
 
         upgraded_args = [

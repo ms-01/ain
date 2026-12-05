@@ -1223,6 +1223,11 @@ bool EnforceMNVersionGate(CValidationState &state,
                           bool fAllowRewind,
                           int &nRewound) LOCKS_EXCLUDED(cs_main);
 
+/** Format the InitError message for a failed EnforceMNVersionGate() call.
+ *  Omits the generic -reindex hint for intentional operator-actionable pre-flight
+ *  refusals ("gate-rewind-disabled" and "gate-rewind-no-data"). */
+std::string FormatMNVersionGateInitError(const CValidationState &state);
+
 /** Remove invalidity status from a block and its descendants. */
 void ResetBlockFailureFlags(CBlockIndex *pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
