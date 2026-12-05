@@ -115,7 +115,7 @@ class TxnMallTest(DefiTestFramework):
         # Use a different signature hash type to sign.  This creates an equivalent but malleated clone.
         # Don't send the clone anywhere yet
         tx1_clone = self.nodes[0].signrawtransactionwithwallet(
-            clone_tx.serialize().hex(), None, "ALL|ANYONECANPAY"
+            clone_tx.serialize().hex(), None, "ALL|FORKID|ANYONECANPAY"
         )
         assert_equal(tx1_clone["complete"], True)
 

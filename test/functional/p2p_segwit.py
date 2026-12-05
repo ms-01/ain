@@ -71,6 +71,7 @@ from test_framework.script import (
     OP_TRUE,
     SIGHASH_ALL,
     SIGHASH_ANYONECANPAY,
+    SIGHASH_FORKID,
     SIGHASH_NONE,
     SIGHASH_SINGLE,
     SegwitVersion1SignatureHash,
@@ -122,8 +123,9 @@ def get_p2pkh_script(pubkeyhash):
 
 def sign_p2pk_witness_input(script, tx_to, in_idx, hashtype, value, key):
     """Add signature for a P2PK witness program."""
+    hashtype |= SIGHASH_FORKID
     tx_hash = SegwitVersion1SignatureHash(script, tx_to, in_idx, hashtype, value)
-    signature = key.sign_ecdsa(tx_hash) + chr(hashtype).encode("latin-1")
+    signature = key.sign_ecdsa(tx_hash) + bytes([hashtype])
     tx_to.wit.vtxinwit[in_idx].scriptWitness.stack = [signature, script]
     tx_to.rehash()
 
@@ -1733,9 +1735,9 @@ class SegWitTest(DefiTestFramework):
         tx2.vout.append(CTxOut(tx.vout[0].nValue - 1000, script_wsh))
         script = get_p2pkh_script(pubkeyhash)
         sig_hash = SegwitVersion1SignatureHash(
-            script, tx2, 0, SIGHASH_ALL, tx.vout[0].nValue
+            script, tx2, 0, SIGHASH_ALL | SIGHASH_FORKID, tx.vout[0].nValue
         )
-        signature = key.sign_ecdsa(sig_hash) + b"\x01"  # 0x1 is SIGHASH_ALL
+        signature = key.sign_ecdsa(sig_hash) + bytes([SIGHASH_ALL | SIGHASH_FORKID])
         tx2.wit.vtxinwit.append(CTxInWitness())
         tx2.wit.vtxinwit[0].scriptWitness.stack = [signature, pubkey]
         tx2.rehash()
@@ -1813,8 +1815,10 @@ class SegWitTest(DefiTestFramework):
         tx5 = CTransaction()
         tx5.vin.append(CTxIn(COutPoint(tx4.sha256, 0), b""))
         tx5.vout.append(CTxOut(tx4.vout[0].nValue - 1000, CScript([OP_TRUE])))
-        (sig_hash, err) = SignatureHash(script_pubkey, tx5, 0, SIGHASH_ALL)
-        signature = key.sign_ecdsa(sig_hash) + b"\x01"  # 0x1 is SIGHASH_ALL
+        (sig_hash, err) = SignatureHash(
+            script_pubkey, tx5, 0, SIGHASH_ALL | SIGHASH_FORKID
+        )
+        signature = key.sign_ecdsa(sig_hash) + bytes([SIGHASH_ALL | SIGHASH_FORKID])
         tx5.vin[0].scriptSig = CScript([signature, pubkey])
         tx5.rehash()
         # Should pass policy and consensus.
@@ -1981,9 +1985,9 @@ class SegWitTest(DefiTestFramework):
 
         script = get_p2pkh_script(pubkeyhash)
         sig_hash = SegwitVersion1SignatureHash(
-            script, tx2, 0, SIGHASH_ALL, tx.vout[0].nValue
+            script, tx2, 0, SIGHASH_ALL | SIGHASH_FORKID, tx.vout[0].nValue
         )
-        signature = key.sign_ecdsa(sig_hash) + b"\x01"  # 0x1 is SIGHASH_ALL
+        signature = key.sign_ecdsa(sig_hash) + bytes([SIGHASH_ALL | SIGHASH_FORKID])
 
         # Check that we can't have a scriptSig
         tx2.vin[0].scriptSig = CScript([signature, pubkey])
