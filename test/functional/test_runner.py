@@ -110,6 +110,7 @@ BASE_SCRIPTS = [
     "p2p_timeouts.py",
     "p2p_timeoffsets.py",
     "feature_df25_time.py",
+    "feature_dvm_replay_protection_df25.py",
     "feature_miner_timeoffset.py",
     "p2p_tx_download.py",
     "wallet_dump.py",

@@ -482,6 +482,10 @@ class PSBTTest(DefiTestFramework):
             created_tx = self.nodes[0].createpsbt(creator["inputs"], creator["outputs"])
             assert_equal(created_tx, creator["result"])
 
+        # Static upstream BIP 174 signer/finalizer/extractor vectors use pre-DF25 SIGHASH_ALL (0x01).
+        # Temporarily run nodes[2] with DF25 disabled for the static JSON vectors, then restore default.
+        self.restart_node(2, extra_args=["-txnotokens=1", "-df25height=-1"])
+
         # Signer tests
         for i, signer in enumerate(signers):
             self.nodes[2].createwallet("wallet{}".format(i))
@@ -514,6 +518,12 @@ class PSBTTest(DefiTestFramework):
         # Unload extra wallets
         for i, signer in enumerate(signers):
             self.nodes[2].unloadwallet("wallet{}".format(i))
+
+        # Restore nodes[2] to default regtest DF25Height and reconnect before subsequent live PSBT tests
+        self.restart_node(2, extra_args=["-txnotokens=1"])
+        connect_nodes_bi(self.nodes, 0, 2)
+        connect_nodes_bi(self.nodes, 1, 2)
+        self.sync_all()
 
         self.test_utxo_conversion()
 
@@ -639,7 +649,9 @@ class PSBTTest(DefiTestFramework):
         )
 
         # After update with wallet, only needs signing
-        updated = self.nodes[1].walletprocesspsbt(psbt, False, "ALL", True)["psbt"]
+        updated = self.nodes[1].walletprocesspsbt(psbt, False, "ALL|FORKID", True)[
+            "psbt"
+        ]
         analyzed = self.nodes[0].analyzepsbt(updated)
         assert (
             analyzed["inputs"][0]["has_utxo"]

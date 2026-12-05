@@ -615,7 +615,15 @@ class CScript(bytes):
 SIGHASH_ALL = 1
 SIGHASH_NONE = 2
 SIGHASH_SINGLE = 3
+SIGHASH_FORKID = 0x40
 SIGHASH_ANYONECANPAY = 0x80
+DF25_FORK_ID = 0x004446
+
+
+def _serialize_hashtype(hashtype):
+    if hashtype & SIGHASH_FORKID:
+        return hashtype | (DF25_FORK_ID << 8)
+    return hashtype
 
 
 def FindAndDelete(script, sig):
@@ -680,7 +688,7 @@ def SignatureHash(script, txTo, inIdx, hashtype):
         txtmp.vin.append(tmp)
 
     s = txtmp.serialize_without_witness()
-    s += struct.pack(b"<I", hashtype)
+    s += struct.pack(b"<I", _serialize_hashtype(hashtype))
 
     hash = hash256(s)
 
@@ -731,6 +739,6 @@ def SegwitVersion1SignatureHash(script, txTo, inIdx, hashtype, amount):
     ss += struct.pack("<I", txTo.vin[inIdx].nSequence)
     ss += ser_uint256(hashOutputs)
     ss += struct.pack("<i", txTo.nLockTime)
-    ss += struct.pack("<I", hashtype)
+    ss += struct.pack("<I", _serialize_hashtype(hashtype))
 
     return hash256(ss)
