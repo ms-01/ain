@@ -24,7 +24,19 @@ use crate::{
 
 type Hasher = Blake2Hasher;
 
-fn is_empty_account(account: &Account) -> bool {
+pub const DF25_EVM_NONCE_OFFSET: u64 = 1_000_000;
+
+pub(crate) fn effective_nonce_for_account(account: Option<&Account>, df25_active: bool) -> U256 {
+    let raw = account.map(|a| a.nonce).unwrap_or_default();
+    let is_eoa = account.map(|a| a.code_hash.is_zero()).unwrap_or(true);
+    if is_eoa && df25_active && raw < U256::from(DF25_EVM_NONCE_OFFSET) {
+        raw + U256::from(DF25_EVM_NONCE_OFFSET)
+    } else {
+        raw
+    }
+}
+
+pub(crate) fn is_empty_account(account: &Account) -> bool {
     account.balance.is_zero() && account.nonce.is_zero() && account.code_hash.is_zero()
 }
 
@@ -388,10 +400,33 @@ impl EVMBackend {
         })
     }
 
+    pub(crate) fn is_df25_active(&self) -> bool {
+        if self.vicinity.dvm_block.is_none() {
+            return false;
+        }
+        crate::executor::is_df25_active(self.vicinity.dvm_block, ain_cpp_imports::get_df25_height())
+    }
+
+    pub(crate) fn get_nonce_with_df25(&self, address: &H160, df25_active: bool) -> U256 {
+        let account = self.get_account(address);
+        effective_nonce_for_account(account.as_ref(), df25_active)
+    }
+
+    pub(crate) fn basic_with_df25(&self, address: H160, df25_active: bool) -> Basic {
+        let account = self.get_account(&address);
+        let balance = account.as_ref().map(|a| a.balance).unwrap_or_default();
+        let apply_offset =
+            df25_active && address == self.vicinity.origin && !self.vicinity.origin.is_zero();
+        let nonce = if apply_offset {
+            effective_nonce_for_account(account.as_ref(), true)
+        } else {
+            account.as_ref().map(|a| a.nonce).unwrap_or_default()
+        };
+        Basic { balance, nonce }
+    }
+
     pub fn get_nonce(&self, address: &H160) -> U256 {
-        self.get_account(address)
-            .map(|acc| acc.nonce)
-            .unwrap_or_default()
+        self.get_nonce_with_df25(address, self.is_df25_active())
     }
 
     pub fn get_balance(&self, address: &H160) -> U256 {
@@ -481,12 +516,10 @@ impl Backend for EVMBackend {
 
     fn basic(&self, address: H160) -> Basic {
         trace!(target: "backend", "[EVMBackend] basic for address {:x?}", address);
-        self.get_account(&address)
-            .map(|account| Basic {
-                balance: account.balance,
-                nonce: account.nonce,
-            })
-            .unwrap_or_default()
+        let df25_active = !self.vicinity.origin.is_zero()
+            && address == self.vicinity.origin
+            && self.is_df25_active();
+        self.basic_with_df25(address, df25_active)
     }
 
     fn code(&self, address: H160) -> Vec<u8> {
@@ -573,14 +606,15 @@ impl ApplyBackend for EVMBackend {
 
 impl EVMBackend {
     pub fn add_balance(&mut self, address: H160, amount: U256) -> Result<()> {
-        let basic = self.basic(address);
+        let account = self.get_account(&address);
+        let balance = account.as_ref().map(|a| a.balance).unwrap_or_default();
+        let nonce = account.as_ref().map(|a| a.nonce).unwrap_or_default();
 
         let new_basic = Basic {
-            balance: basic
-                .balance
+            balance: balance
                 .checked_add(amount)
                 .ok_or_else(|| format_err!("Balance overflow"))?,
-            ..basic
+            nonce,
         };
 
         self.apply(address, Some(new_basic), None, Vec::new(), false)?;

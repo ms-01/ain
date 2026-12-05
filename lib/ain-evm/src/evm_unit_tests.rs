@@ -11,8 +11,8 @@ use ain_contracts::{
     get_dst20_v3_contract,
 };
 use ethereum::{
-    Block, Header, LegacyTransaction, PartialHeader, TransactionAction, TransactionSignature,
-    TransactionV2,
+    Account, Block, Header, LegacyTransaction, PartialHeader, TransactionAction,
+    TransactionSignature, TransactionV2,
 };
 use ethereum_types::{Bloom, H160, H256, U256};
 use evm::{
@@ -23,7 +23,10 @@ use once_cell::sync::OnceCell;
 use vsdb_core::vsdb_set_base_dir;
 
 use crate::{
-    backend::{BackendError, EVMBackend, InsufficientBalance, Overlay, Vicinity},
+    backend::{
+        effective_nonce_for_account, is_empty_account, BackendError, EVMBackend,
+        InsufficientBalance, Overlay, Vicinity, DF25_EVM_NONCE_OFFSET,
+    },
     bytes::Bytes,
     contract::dst20::{
         bridge_dst20_in, bridge_dst20_out, dst20_allowance, dst20_deploy_contract_tx,
@@ -741,6 +744,268 @@ fn core_service_state_queries_nonces_and_call() {
     assert!(core.store_account_nonce(addr, U256::from(2)));
     assert!(core.store_account_nonce(addr, U256::from(3)));
     core.clear_account_nonce();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_df25_effective_nonce_for_account_eoa_and_contracts() {
+    let offset = U256::from(DF25_EVM_NONCE_OFFSET);
+    assert_eq!(DF25_EVM_NONCE_OFFSET, 1_000_000);
+
+    // Non-existent EOA (None)
+    assert_eq!(effective_nonce_for_account(None, false), U256::zero());
+    assert_eq!(effective_nonce_for_account(None, true), offset);
+
+    // Existing EOAs (code_hash == H256::zero()) across boundary values
+    let eoa_cases: &[(u64, u64, u64)] = &[
+        (0, 0, 1_000_000),
+        (5, 5, 1_000_005),
+        (203_776, 203_776, 1_203_776),
+        (999_999, 999_999, 1_999_999),
+        (1_000_000, 1_000_000, 1_000_000),
+        (1_000_005, 1_000_005, 1_000_005),
+    ];
+    for &(stored, expected_pre, expected_post) in eoa_cases {
+        let acc = Account {
+            nonce: U256::from(stored),
+            balance: U256::from(100),
+            storage_root: H256::zero(),
+            code_hash: H256::zero(),
+        };
+        assert_eq!(
+            effective_nonce_for_account(Some(&acc), false),
+            U256::from(expected_pre),
+            "pre-DF25 EOA nonce mismatch for stored={stored}"
+        );
+        assert_eq!(
+            effective_nonce_for_account(Some(&acc), true),
+            U256::from(expected_post),
+            "post-DF25 EOA nonce mismatch for stored={stored}"
+        );
+    }
+
+    // Contract accounts (code_hash != H256::zero()) must never be offset
+    let contract_code_hash = H256::from_low_u64_be(0xdeadbeef);
+    for &stored in &[0u64, 1, 42, 999_999, 1_000_000] {
+        let contract = Account {
+            nonce: U256::from(stored),
+            balance: U256::zero(),
+            storage_root: H256::zero(),
+            code_hash: contract_code_hash,
+        };
+        assert_eq!(
+            effective_nonce_for_account(Some(&contract), false),
+            U256::from(stored)
+        );
+        assert_eq!(
+            effective_nonce_for_account(Some(&contract), true),
+            U256::from(stored)
+        );
+    }
+
+    // EIP-161 empty account check inspects raw trie fields only
+    let empty_acc = Account {
+        nonce: U256::zero(),
+        balance: U256::zero(),
+        storage_root: H256::zero(),
+        code_hash: H256::zero(),
+    };
+    assert!(is_empty_account(&empty_acc));
+    assert_eq!(effective_nonce_for_account(Some(&empty_acc), true), offset);
+
+    let non_empty_acc = Account {
+        nonce: U256::from(1),
+        ..empty_acc
+    };
+    assert!(!is_empty_account(&non_empty_acc));
+}
+
+#[test]
+fn test_df25_backend_nonce_offset_origin_scoping_and_no_double_offset() {
+    let origin = H160::from_low_u64_be(0x1001);
+    let other_eoa = H160::from_low_u64_be(0x1002);
+    let new_contract_target = H160::from_low_u64_be(0x1003);
+    let existing_contract = H160::from_low_u64_be(0x1004);
+
+    let vicinity = Vicinity {
+        origin,
+        ..Vicinity::default()
+    };
+    let (_guard, mut backend, trie_store, storage, dir) = new_backend(vicinity.clone());
+
+    // Pre-seed: origin with nonce 5, other_eoa with nonce 203_776, existing_contract with bytecode
+    backend
+        .apply(
+            origin,
+            Some(Basic {
+                balance: U256::from(10_000),
+                nonce: U256::from(5),
+            }),
+            None,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+    backend
+        .apply(
+            other_eoa,
+            Some(Basic {
+                balance: U256::from(20_000),
+                nonce: U256::from(203_776),
+            }),
+            None,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+    backend
+        .deploy_contract(&existing_contract, vec![0x60, 0x00, 0x00], Vec::new())
+        .unwrap();
+
+    // Pre-DF25: raw nonces everywhere
+    assert_eq!(backend.get_nonce_with_df25(&origin, false), U256::from(5));
+    assert_eq!(backend.basic_with_df25(origin, false).nonce, U256::from(5));
+    assert_eq!(
+        backend.get_nonce_with_df25(&other_eoa, false),
+        U256::from(203_776)
+    );
+    assert_eq!(
+        backend.get_nonce_with_df25(&new_contract_target, false),
+        U256::zero()
+    );
+    assert_eq!(
+        backend.basic_with_df25(new_contract_target, false).nonce,
+        U256::zero()
+    );
+
+    // Post-DF25:
+    // - get_nonce_with_df25 offsets all EOAs (including non-origin and non-existent)
+    assert_eq!(
+        backend.get_nonce_with_df25(&origin, true),
+        U256::from(1_000_005)
+    );
+    assert_eq!(
+        backend.get_nonce_with_df25(&other_eoa, true),
+        U256::from(1_203_776)
+    );
+    assert_eq!(
+        backend.get_nonce_with_df25(&new_contract_target, true),
+        U256::from(1_000_000)
+    );
+    assert_eq!(
+        backend.get_nonce_with_df25(&existing_contract, true),
+        U256::zero()
+    );
+
+    // - basic_with_df25 offsets ONLY vicinity.origin (EOA); non-origin & CREATE/CREATE2 targets stay raw
+    assert_eq!(
+        backend.basic_with_df25(origin, true).nonce,
+        U256::from(1_000_005)
+    );
+    assert_eq!(
+        backend.basic_with_df25(other_eoa, true).nonce,
+        U256::from(203_776)
+    );
+    assert_eq!(
+        backend.basic_with_df25(new_contract_target, true).nonce,
+        U256::zero()
+    );
+    assert_eq!(
+        backend.basic_with_df25(existing_contract, true).nonce,
+        U256::zero()
+    );
+
+    // Verify no double-offset after apply() + commit() + restore from trie root:
+    // Simulate post-DF25 tx from `origin` (effective nonce 1_000_005 -> persisted 1_000_006)
+    // and from a fresh EOA `fresh_sender` (effective nonce 1_000_000 -> persisted 1_000_001).
+    let fresh_sender = H160::from_low_u64_be(0x1005);
+    let next_origin_nonce = backend.get_nonce_with_df25(&origin, true) + U256::one();
+    let next_fresh_nonce = backend.get_nonce_with_df25(&fresh_sender, true) + U256::one();
+    assert_eq!(next_origin_nonce, U256::from(1_000_006));
+    assert_eq!(next_fresh_nonce, U256::from(1_000_001));
+
+    backend
+        .apply(
+            origin,
+            Some(Basic {
+                balance: U256::from(9_000),
+                nonce: next_origin_nonce,
+            }),
+            None,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+    backend
+        .apply(
+            fresh_sender,
+            Some(Basic {
+                balance: U256::from(500),
+                nonce: next_fresh_nonce,
+            }),
+            None,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+
+    // add_balance on an untouched account must preserve raw nonce == 0 in the trie
+    let funded_only = H160::from_low_u64_be(0x1006);
+    backend.add_balance(funded_only, U256::from(777)).unwrap();
+    assert_eq!(
+        backend.get_account(&funded_only).unwrap().nonce,
+        U256::zero()
+    );
+
+    let root = backend.commit(false).unwrap();
+    let restored = EVMBackend::from_root(
+        root,
+        Arc::clone(&trie_store),
+        Arc::clone(&storage),
+        vicinity,
+        None,
+    )
+    .unwrap();
+
+    // Restored accounts >= 1_000_000 must not be double-offset
+    assert_eq!(
+        restored.get_nonce_with_df25(&origin, true),
+        U256::from(1_000_006)
+    );
+    assert_eq!(
+        restored.basic_with_df25(origin, true).nonce,
+        U256::from(1_000_006)
+    );
+    assert_eq!(
+        restored.get_nonce_with_df25(&fresh_sender, true),
+        U256::from(1_000_001)
+    );
+    assert_eq!(
+        restored.get_account(&funded_only).unwrap().nonce,
+        U256::zero()
+    );
+    assert_eq!(
+        restored.get_nonce_with_df25(&funded_only, true),
+        U256::from(1_000_000)
+    );
+
+    // Zero origin under Vicinity::default() must never apply an offset to H160::zero()
+    let zero_origin_backend = EVMBackend::from_root(
+        root,
+        Arc::clone(&trie_store),
+        Arc::clone(&storage),
+        Vicinity::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        zero_origin_backend
+            .basic_with_df25(H160::zero(), true)
+            .nonce,
+        U256::zero()
+    );
+    assert!(!zero_origin_backend.is_df25_active());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

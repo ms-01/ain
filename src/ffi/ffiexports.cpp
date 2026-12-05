@@ -608,6 +608,15 @@ uint64_t getDF25Height() {
     return height < 0 ? 0 : static_cast<uint64_t>(height);
 }
 
+bool isDF25ActiveForNextBlock() {
+    LOCK(cs_main);
+    const int next_height = ::ChainActive().Height() + 1;
+    if (next_height < 0) {
+        return false;
+    }
+    return Consensus::IsDF25Active(static_cast<uint32_t>(next_height), Params().GetConsensus());
+}
+
 uint64_t getBalanceOverflowHeight() {
     // nBalanceOverflowHeight is an int and may be INT_MAX (disabled).
     // A negative value must not be wrapped around to a huge uint64_t,

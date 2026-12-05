@@ -267,6 +267,8 @@ struct Params {
     uint64_t evmChainId;
 };
 
+static constexpr uint64_t DF25_EVM_NONCE_OFFSET = 1'000'000;
+
 inline bool IsDF25Active(const uint32_t height, const Params &consensus) {
     return consensus.DF25Height != std::numeric_limits<int>::max() &&
            height >= static_cast<uint32_t>(consensus.DF25Height);

@@ -230,6 +230,9 @@ mod ffi {
     pub fn getDF25Height() -> u64 {
         unimplemented!("{}", UNIMPL_MSG)
     }
+    pub fn isDF25ActiveForNextBlock() -> bool {
+        unimplemented!("{}", UNIMPL_MSG)
+    }
     pub fn getBalanceOverflowHeight() -> u64 {
         unimplemented!("{}", UNIMPL_MSG)
     }
@@ -488,6 +491,11 @@ pub fn get_df24_height() -> u64 {
 /// Gets the DF25 height
 pub fn get_df25_height() -> u64 {
     ffi::getDF25Height()
+}
+
+/// Returns whether DF25 is active for the next block (`tip + 1`).
+pub fn is_df25_active_for_next_block() -> bool {
+    ffi::isDF25ActiveForNextBlock()
 }
 
 /// Gets the height from which on an overflowing sum of transfer amounts is
