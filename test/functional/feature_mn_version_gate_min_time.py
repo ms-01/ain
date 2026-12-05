@@ -22,6 +22,8 @@ Scenario:
       - Restarting Node 0 preserves the post-restart chain without rewinding.
 """
 
+import os
+
 from test_framework.test_framework import DefiTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -127,6 +129,24 @@ class MasternodeVersionGateMinTimeTest(DefiTestFramework):
         assert_equal(node1.getblockcount(), GATE_HEIGHT - 1)
         assert_equal(node1.getbestblockhash(), hash_pre_gate)
         assert_equal(self._tip_status(node1, early_tip_hash), "invalid")
+
+        debug_log_path = os.path.join(node1.datadir, "regtest", "debug.log")
+        with open(debug_log_path, "r", encoding="utf-8") as f:
+            rewind_lines = [
+                line for line in f
+                if "Masternode version gate: rewinding 2 block(s)" in line
+            ]
+        assert rewind_lines, "Missing startup rewind log line in Node 1 debug.log"
+        rewind_line = rewind_lines[-1]
+        assert "time-before-restart" in rewind_line, (
+            f"Expected time-before-restart in rewind log line, got: {rewind_line}"
+        )
+        assert "dated before the restart time" in rewind_line, (
+            f"Expected dated before the restart time in rewind log line, got: {rewind_line}"
+        )
+        assert "bad-version" not in rewind_line, (
+            f"Unexpected bad-version in min-time rewind log line: {rewind_line}"
+        )
 
         assert_raises_rpc_error(
             -20, "time-before-restart", node1.reconsiderblock, early_gate_hash

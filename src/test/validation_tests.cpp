@@ -552,6 +552,9 @@ BOOST_AUTO_TEST_CASE(enforce_mn_version_gate_preflight_fail_closed)
         BOOST_CHECK_EQUAL(blocks[5].nStatus & BLOCK_FAILED_MASK, 0);
         const std::string initErr = FormatMNVersionGateInitError(state);
         BOOST_CHECK(initErr.find("gate-rewind-disabled") != std::string::npos);
+        BOOST_CHECK(initErr.find("bad-version(0x20000000)") != std::string::npos);
+        BOOST_CHECK(initErr.find("missing overflow fix signal") != std::string::npos);
+        BOOST_CHECK(initErr.find("time-before-restart") == std::string::npos);
         BOOST_CHECK(initErr.find("Remove -autoreset=0") != std::string::npos);
         BOOST_CHECK(initErr.find("-reindex") == std::string::npos);
     }
@@ -587,6 +590,31 @@ BOOST_AUTO_TEST_CASE(enforce_mn_version_gate_preflight_fail_closed)
         BOOST_CHECK(initErr.find("gate-rewind-no-data") != std::string::npos);
         BOOST_CHECK(initErr.find("-reindex") == std::string::npos);
         blocks[4].nStatus |= BLOCK_HAVE_DATA;
+    }
+
+    // 4. Bit-24 block dated before nMNVersionGateMinTime must report "time-before-restart"
+    //    and include the block/min timestamps in the refusal message.
+    {
+        for (int i = 3; i < 6; ++i) {
+            blocks[i].nVersion = 0x20000000 | Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW;
+        }
+        const int64_t minTime = blocks[3].nTime + 60;
+        consensus.nMNVersionGateMinTime = minTime;
+
+        CValidationState state;
+        int nRewound = -1;
+        BOOST_CHECK(!cs.EnforceMNVersionGate(state, Params(), /*fAllowRewind=*/false, nRewound));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "gate-rewind-disabled");
+        BOOST_CHECK_EQUAL(nRewound, 0);
+        const std::string debugMsg = state.GetDebugMessage();
+        BOOST_CHECK(debugMsg.find("time-before-restart") != std::string::npos);
+        BOOST_CHECK(debugMsg.find(strprintf("Block time: %d Min time: %d", blocks[3].nTime, minTime)) != std::string::npos);
+        BOOST_CHECK(debugMsg.find("bad-version") == std::string::npos);
+        const std::string initErr = FormatMNVersionGateInitError(state);
+        BOOST_CHECK(initErr.find("gate-rewind-disabled") != std::string::npos);
+        BOOST_CHECK(initErr.find("time-before-restart") != std::string::npos);
+        BOOST_CHECK(initErr.find("Remove -autoreset=0") != std::string::npos);
+        BOOST_CHECK(initErr.find("-reindex") == std::string::npos);
     }
 
     {

@@ -4155,6 +4155,7 @@ bool CChainState::EnforceMNVersionGate(CValidationState &state,
     CBlockIndex *pindexRewind = nullptr;
     size_t markedSideBlocks = 0;
     int nHeightBefore = 0;
+    std::string rewindReasonDetail;
 
     {
         LOCK(cs_main);
@@ -4190,14 +4191,33 @@ bool CChainState::EnforceMNVersionGate(CValidationState &state,
 
         // Pre-flight fail-closed checks BEFORE mutating any block index state.
         if (pindexRewind != nullptr) {
+            std::string rewindRejectReason;
+            std::string rewindDebugMessage;
+            CheckMNVersionGate(pindexRewind->nVersion,
+                               pindexRewind->GetBlockTime(),
+                               pindexRewind->nHeight,
+                               consensus,
+                               &rewindRejectReason,
+                               &rewindDebugMessage);
+            if (!rewindRejectReason.empty() && !rewindDebugMessage.empty()) {
+                rewindReasonDetail = strprintf("%s: %s", rewindRejectReason, rewindDebugMessage);
+            } else if (!rewindRejectReason.empty()) {
+                rewindReasonDetail = rewindRejectReason;
+            } else if (!rewindDebugMessage.empty()) {
+                rewindReasonDetail = rewindDebugMessage;
+            } else {
+                rewindReasonDetail = "unknown";
+            }
+
             if (!fAllowRewind) {
                 return state.Invalid(
                     ValidationInvalidReason::CONSENSUS,
                     false,
                     "gate-rewind-disabled",
-                    strprintf("The active chain has blocks from height %d that break the masternode version gate, "
+                    strprintf("The active chain has blocks from height %d that break the masternode version gate (%s), "
                               "and -autoreset=0 forbids the rewind. Remove -autoreset=0 to rewind to height %d",
                               pindexRewind->nHeight,
+                              rewindReasonDetail,
                               pindexRewind->nHeight - 1));
             }
             for (const CBlockIndex *walk = m_chain.Tip();
@@ -4282,12 +4302,14 @@ bool CChainState::EnforceMNVersionGate(CValidationState &state,
 
     // 5. Rewind active chain past the lowest-height violator and flush state to disk.
     const int nBlocksToRewind = nHeightBefore - pindexRewind->nHeight + 1;
-    LogPrintf("Masternode version gate: rewinding %d block(s) from height %d to height %d (block %s failed the gate). "
+    LogPrintf("Masternode version gate: rewinding %d block(s) from height %d to height %d "
+              "(block %s failed the gate: %s). "
               "This can take a long time. Do not stop the node.\n",
               nBlocksToRewind,
               nHeightBefore,
               pindexRewind->nHeight - 1,
-              pindexRewind->GetBlockHash().ToString());
+              pindexRewind->GetBlockHash().ToString(),
+              rewindReasonDetail);
 
     const bool fInvalidated = InvalidateBlock(state, chainparams, pindexRewind);
 

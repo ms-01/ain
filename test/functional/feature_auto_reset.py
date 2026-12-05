@@ -115,8 +115,19 @@ class AutoResetTest(DefiTestFramework):
         debug_log_path = os.path.join(node.datadir, "regtest", "debug.log")
         with open(debug_log_path, "r", encoding="utf-8") as f:
             rewind_log = f.read()
-        assert "Masternode version gate: rewinding 126 block(s)" in rewind_log, "Missing rewind start log"
-        assert "This can take a long time. Do not stop the node." in rewind_log, "Missing do-not-stop warning in rewind log"
+        rewind_lines = [
+            line for line in rewind_log.splitlines()
+            if "Masternode version gate: rewinding 126 block(s)" in line
+        ]
+        assert rewind_lines, "Missing rewind start log"
+        rewind_line = rewind_lines[-1]
+        assert "bad-version(0x20000000)" in rewind_line, (
+            f"Expected bad-version(0x20000000) in rewind log line, got: {rewind_line}"
+        )
+        assert "missing overflow fix signal" in rewind_line, (
+            f"Expected missing overflow fix signal in rewind log line, got: {rewind_line}"
+        )
+        assert "This can take a long time. Do not stop the node." in rewind_line, "Missing do-not-stop warning in rewind log"
         assert "Masternode version gate: finished rewinding 126 block(s) to height 204 and flushed state to disk." in rewind_log, "Missing rewind completion/flush log"
         assert "Masternode version gate: cleared the mempool after rewinding 126 blocks." in rewind_log, "Missing mempool clear log"
 
