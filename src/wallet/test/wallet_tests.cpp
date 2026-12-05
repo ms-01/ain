@@ -574,6 +574,12 @@ class ListCoinsTestingSetup : public TestChain100Setup
 public:
     ListCoinsTestingSetup()
     {
+        // Wallet transaction signing defaults to pre-DF25 SIGHASH_ALL until
+        // wallet/RPC DF25 FORKID signing is enabled.
+        auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+        m_old_df25_height = consensus.DF25Height;
+        consensus.DF25Height = std::numeric_limits<int>::max();
+
         uint256 masternodesID = testMasternodeKeys.begin()->first;
         CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()), masternodesID);
         wallet = std::make_unique<CWallet>(m_chain.get(), WalletLocation(), WalletDatabase::CreateMock());
@@ -593,6 +599,7 @@ public:
     {
         wallet->NotifyUnload();
         wallet.reset();
+        const_cast<Consensus::Params&>(Params().GetConsensus()).DF25Height = m_old_df25_height;
     }
 
     void AddTx(CRecipient recipient)
@@ -627,6 +634,7 @@ public:
 
     std::unique_ptr<interfaces::Chain> m_chain = interfaces::MakeChain();
     std::unique_ptr<CWallet> wallet;
+    int m_old_df25_height{0};
 };
 
 BOOST_FIXTURE_TEST_CASE(ListCoins, ListCoinsTestingSetup)
@@ -752,6 +760,17 @@ BOOST_FIXTURE_TEST_CASE(dummy_input_size_test, TestChain100Setup)
 
 BOOST_FIXTURE_TEST_CASE(ZapSelectTx, TestChain100Setup)
 {
+    // SignTransaction() defaults to pre-DF25 SIGHASH_ALL until wallet/RPC
+    // DF25 FORKID signing is enabled.
+    auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+    const int old_df25_height = consensus.DF25Height;
+    struct DF25Guard {
+        Consensus::Params& c;
+        int prev;
+        ~DF25Guard() { c.DF25Height = prev; }
+    } df25_guard{consensus, old_df25_height};
+    consensus.DF25Height = std::numeric_limits<int>::max();
+
     auto chain = interfaces::MakeChain();
     auto wallet = std::make_shared<CWallet>(chain.get(), WalletLocation(), WalletDatabase::CreateMock());
     bool firstRun;

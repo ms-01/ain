@@ -24,8 +24,13 @@ enum
     SIGHASH_ALL = 1,
     SIGHASH_NONE = 2,
     SIGHASH_SINGLE = 3,
+    SIGHASH_FORKID = 0x40,
     SIGHASH_ANYONECANPAY = 0x80,
 };
+
+/** 24-bit fork identifier mixed into SignatureHash() when SIGHASH_FORKID is set (DF25). */
+static constexpr uint32_t DF25_FORK_ID = 0x004446;
+static_assert(DF25_FORK_ID <= 0xFFFFFFU, "DF25_FORK_ID must fit in 24 bits");
 
 /** Script verification flags.
  *
@@ -115,6 +120,10 @@ enum
     // Making OP_CODESEPARATOR and FindAndDelete fail any non-segwit scripts
     //
     SCRIPT_VERIFY_CONST_SCRIPTCODE = (1U << 16),
+
+    // Enforce DVM SIGHASH_FORKID (0x40) with DF25_FORK_ID domain separation (DF25)
+    //
+    SCRIPT_VERIFY_DF25_FORKID = (1U << 17),
 };
 
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned int flags, ScriptError* serror);

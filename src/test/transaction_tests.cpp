@@ -57,6 +57,7 @@ static std::map<std::string, unsigned int> mapFlagNames = {
     {std::string("DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM"), (unsigned int)SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM},
     {std::string("WITNESS_PUBKEYTYPE"), (unsigned int)SCRIPT_VERIFY_WITNESS_PUBKEYTYPE},
     {std::string("CONST_SCRIPTCODE"), (unsigned int)SCRIPT_VERIFY_CONST_SCRIPTCODE},
+    {std::string("DF25_FORKID"), (unsigned int)SCRIPT_VERIFY_DF25_FORKID},
 };
 
 unsigned int ParseScriptFlags(std::string strFlags)
@@ -796,6 +797,186 @@ BOOST_AUTO_TEST_CASE(test_CreateEthTx) {
     std::string transaction(HexStr(replyVector.begin(), replyVector.end()));
     const auto rawBytes = ParseHex(transaction);
     BOOST_CHECK_EQUAL(transaction, "f86b8085688a7c4a008252089434c1ca09a2dc717d89baef2f30ff6a6b2975e17e872386f26fc10000802ea0faaabaa535de3859c7ee5f924545fcaa071a3516ce7ef1e6dc91faceef9b7c7fa053d23409fc611d228c818111aa75d04e3701ea7944f8e2d7fd8cd695c21399f5");
+}
+
+BOOST_AUTO_TEST_CASE(tx_df25_forkid_matrix)
+{
+    // Verify SCRIPT_VERIFY_DF25_FORKID end-to-end across all 6 sighash variants
+    // x FORKID on/off x DF25_FORKID flag on/off x STRICTENC on/off across:
+    //   - BASE: P2PKH, P2SH(P2PKH)
+    //   - WITNESS_V0: P2WPKH, P2WSH(single-key), P2WSH(2-of-2 multisig)
+    //   - WITNESS_V16: ERC55 (uncompressed pubkey)
+    CKey key1, key2, ethKey;
+    key1.MakeNewKey(true);
+    key2.MakeNewKey(true);
+    ethKey.MakeNewKey(false); // WITNESS_V16 (ERC55) requires uncompressed pubkey
+
+    const CPubKey pub1 = key1.GetPubKey();
+    const CPubKey pub2 = key2.GetPubKey();
+    const CPubKey ethPub = ethKey.GetPubKey();
+    BOOST_REQUIRE(!ethPub.IsCompressed());
+
+    const CAmount inputAmount = 5 * COIN;
+    const std::vector<int> baseTypes = {
+        SIGHASH_ALL,
+        SIGHASH_NONE,
+        SIGHASH_SINGLE,
+        SIGHASH_ALL | SIGHASH_ANYONECANPAY,
+        SIGHASH_NONE | SIGHASH_ANYONECANPAY,
+        SIGHASH_SINGLE | SIGHASH_ANYONECANPAY,
+    };
+
+    auto makeTx = [&]() {
+        CMutableTransaction mtx;
+        mtx.nVersion = CTransaction::TX_VERSION_2;
+        mtx.vin.resize(2);
+        mtx.vin[0].prevout = COutPoint(uint256S("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0);
+        mtx.vin[1].prevout = COutPoint(uint256S("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), 1);
+        mtx.vout.resize(2);
+        mtx.vout[0] = CTxOut(2 * COIN, GetScriptForDestination(PKHash(pub1)));
+        mtx.vout[1] = CTxOut(2 * COIN, GetScriptForDestination(PKHash(pub2)));
+        return mtx;
+    };
+
+    auto signInput = [&](const CKey& k, const CScript& scriptCode, const CMutableTransaction& mtx, int hashType, SigVersion sigver) {
+        const uint256 sighash = SignatureHash(scriptCode, mtx, 0, hashType, inputAmount, sigver);
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(k.Sign(sighash, sig));
+        sig.push_back(static_cast<unsigned char>(hashType));
+        return sig;
+    };
+
+    auto checkMatrix = [&](const CScript& scriptPubKey,
+                           const std::function<void(CMutableTransaction&, int)>& populateSig,
+                           unsigned int baseVerifyFlags) {
+        for (int baseType : baseTypes) {
+            for (bool withForkId : {false, true}) {
+                CMutableTransaction mtx = makeTx();
+                const int hashType = withForkId ? (baseType | SIGHASH_FORKID) : baseType;
+                populateSig(mtx, hashType);
+
+                const CTransaction tx(mtx);
+                const PrecomputedTransactionData txdata(tx);
+
+                for (bool verifyForkId : {false, true}) {
+                    for (bool verifyStrictEnc : {false, true}) {
+                        unsigned int flags = baseVerifyFlags;
+                        if (verifyForkId) flags |= SCRIPT_VERIFY_DF25_FORKID;
+                        if (verifyStrictEnc) flags |= SCRIPT_VERIFY_STRICTENC;
+
+                        ScriptError err = SCRIPT_ERR_UNKNOWN_ERROR;
+                        const bool ok = VerifyScript(tx.vin[0].scriptSig,
+                                                     scriptPubKey,
+                                                     &tx.vin[0].scriptWitness,
+                                                     flags,
+                                                     TransactionSignatureChecker(&tx, 0, inputAmount, txdata),
+                                                     &err);
+                        const bool expectedOk = (withForkId == verifyForkId);
+                        BOOST_CHECK_EQUAL(ok, expectedOk);
+                        if (expectedOk) {
+                            BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+                        } else {
+                            BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const unsigned int commonFlags = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS |
+                                     SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_LOW_S |
+                                     SCRIPT_VERIFY_NULLDUMMY | SCRIPT_VERIFY_WITNESS_PUBKEYTYPE;
+
+    // 1. BASE: P2PKH
+    {
+        const CScript scriptPubKey = GetScriptForDestination(PKHash(pub1));
+        checkMatrix(scriptPubKey, [&](CMutableTransaction& mtx, int hashType) {
+            mtx.vin[0].scriptSig = CScript() << signInput(key1, scriptPubKey, mtx, hashType, SigVersion::BASE)
+                                             << ToByteVector(pub1);
+        }, commonFlags);
+    }
+
+    // 2. BASE: P2SH(P2PKH)
+    {
+        const CScript redeemScript = GetScriptForDestination(PKHash(pub1));
+        const CScript scriptPubKey = GetScriptForDestination(ScriptHash(redeemScript));
+        checkMatrix(scriptPubKey, [&](CMutableTransaction& mtx, int hashType) {
+            mtx.vin[0].scriptSig = CScript() << signInput(key1, redeemScript, mtx, hashType, SigVersion::BASE)
+                                             << ToByteVector(pub1)
+                                             << ToByteVector(redeemScript);
+        }, commonFlags);
+    }
+
+    // 3. WITNESS_V0: P2WPKH
+    {
+        const CScript scriptPubKey = GetScriptForDestination(WitnessV0KeyHash(pub1));
+        const CScript scriptCode = GetScriptForDestination(PKHash(pub1));
+        checkMatrix(scriptPubKey, [&](CMutableTransaction& mtx, int hashType) {
+            mtx.vin[0].scriptWitness.stack = {
+                signInput(key1, scriptCode, mtx, hashType, SigVersion::WITNESS_V0),
+                ToByteVector(pub1),
+            };
+        }, commonFlags);
+    }
+
+    // 4. WITNESS_V0: P2WSH (single-key)
+    {
+        const CScript witnessScript = GetScriptForDestination(PKHash(pub1));
+        const CScript scriptPubKey = GetScriptForDestination(WitnessV0ScriptHash(witnessScript));
+        checkMatrix(scriptPubKey, [&](CMutableTransaction& mtx, int hashType) {
+            mtx.vin[0].scriptWitness.stack = {
+                signInput(key1, witnessScript, mtx, hashType, SigVersion::WITNESS_V0),
+                ToByteVector(pub1),
+                ToByteVector(witnessScript),
+            };
+        }, commonFlags);
+    }
+
+    // 5. WITNESS_V0: P2WSH (2-of-2 multisig)
+    {
+        const CScript witnessScript = GetScriptForMultisig(2, {pub1, pub2});
+        const CScript scriptPubKey = GetScriptForDestination(WitnessV0ScriptHash(witnessScript));
+        checkMatrix(scriptPubKey, [&](CMutableTransaction& mtx, int hashType) {
+            mtx.vin[0].scriptWitness.stack = {
+                {}, // OP_CHECKMULTISIG dummy
+                signInput(key1, witnessScript, mtx, hashType, SigVersion::WITNESS_V0),
+                signInput(key2, witnessScript, mtx, hashType, SigVersion::WITNESS_V0),
+                ToByteVector(witnessScript),
+            };
+        }, commonFlags);
+
+        // Mixed FORKID + legacy signatures in 2-of-2 multisig must fail both pre-DF25 and post-DF25.
+        CMutableTransaction mtx = makeTx();
+        mtx.vin[0].scriptWitness.stack = {
+            {},
+            signInput(key1, witnessScript, mtx, SIGHASH_ALL | SIGHASH_FORKID, SigVersion::WITNESS_V0),
+            signInput(key2, witnessScript, mtx, SIGHASH_ALL, SigVersion::WITNESS_V0),
+            ToByteVector(witnessScript),
+        };
+        const CTransaction tx(mtx);
+        const PrecomputedTransactionData txdata(tx);
+        for (bool verifyForkId : {false, true}) {
+            ScriptError err = SCRIPT_ERR_OK;
+            const unsigned int flags = commonFlags | (verifyForkId ? SCRIPT_VERIFY_DF25_FORKID : 0);
+            BOOST_CHECK(!VerifyScript(tx.vin[0].scriptSig, scriptPubKey, &tx.vin[0].scriptWitness, flags,
+                                      TransactionSignatureChecker(&tx, 0, inputAmount, txdata), &err));
+            BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+        }
+    }
+
+    // 6. WITNESS_V16: ERC55 (OP_16 <20-byte Keccak/EthHash>, uncompressed pubkey)
+    {
+        const WitnessV16EthHash ethHash(ethPub);
+        const CScript scriptPubKey = GetScriptForDestination(ethHash);
+        const CScript scriptCode = CScript() << OP_DUP << OP_KECCAK << ToByteVector(ethHash) << OP_EQUALVERIFY << OP_CHECKSIG;
+        checkMatrix(scriptPubKey, [&](CMutableTransaction& mtx, int hashType) {
+            mtx.vin[0].scriptWitness.stack = {
+                signInput(ethKey, scriptCode, mtx, hashType, SigVersion::WITNESS_V16),
+                ToByteVector(ethPub),
+            };
+        }, commonFlags);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

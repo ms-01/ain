@@ -852,7 +852,8 @@ bool MemPoolAccept::PolicyScriptChecks(ATMPArgs &args, Workspace &ws, Precompute
     const CTransaction &tx = *ws.ptx;
     CValidationState &state = args.state;
 
-    constexpr unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    const uint32_t nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
+    const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, args.chainparams.GetConsensus());
 
     // Check against previous transactions
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -907,7 +908,13 @@ bool MemPoolAccept::ConsensusScriptChecks(ATMPArgs &args, Workspace &ws, Precomp
     // There is a similar check in CreateNewBlock () to prevent creating
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
+    const uint32_t nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
     unsigned int currentBlockScriptVerifyFlags = GetBlockScriptFlags(::ChainActive().Tip(), consensus);
+    if (Consensus::IsDF25Active(nextHeight, consensus)) {
+        currentBlockScriptVerifyFlags |= SCRIPT_VERIFY_DF25_FORKID;
+    } else {
+        currentBlockScriptVerifyFlags &= ~SCRIPT_VERIFY_DF25_FORKID;
+    }
 
     // TODO: We do multiple guess and parses. Streamline this later.
     // We also have IsEvmTx,  but we need the metadata here.

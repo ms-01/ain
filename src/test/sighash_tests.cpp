@@ -79,8 +79,12 @@ uint256 static SignatureHashOld(CScript scriptCode, const CTransaction& txTo, un
     }
 
     // Serialize and hash
+    uint32_t serializedHashType = static_cast<uint32_t>(nHashType);
+    if (nHashType & SIGHASH_FORKID) {
+        serializedHashType |= (DF25_FORK_ID << 8);
+    }
     CHashWriter ss(SER_GETHASH, SERIALIZE_TRANSACTION_NO_WITNESS);
-    ss << txTmp << nHashType;
+    ss << txTmp << serializedHashType;
     return ss.GetHash();
 }
 
@@ -205,7 +209,12 @@ BOOST_AUTO_TEST_CASE(sighash_from_data)
         }
 
         sh = SignatureHash(scriptCode, *tx, nIn, nHashType, 0, SigVersion::BASE);
-        BOOST_CHECK_MESSAGE(sh.GetHex() == sigHashHex, strTest);
+        if (nHashType & SIGHASH_FORKID) {
+            // Rows with bit 0x40 set include (DF25_FORK_ID << 8) domain separation.
+            BOOST_CHECK_MESSAGE(sh == SignatureHashOld(scriptCode, *tx, nIn, nHashType), strTest);
+        } else {
+            BOOST_CHECK_MESSAGE(sh.GetHex() == sigHashHex, strTest);
+        }
     }
 }
 BOOST_AUTO_TEST_SUITE_END()

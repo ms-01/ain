@@ -7,6 +7,7 @@
 #define DEFI_POLICY_POLICY_H
 
 #include <consensus/consensus.h>
+#include <consensus/params.h>
 #include <policy/feerate.h>
 #include <script/interpreter.h>
 #include <script/standard.h>
@@ -72,6 +73,18 @@ static constexpr unsigned int STANDARD_SCRIPT_VERIFY_FLAGS = MANDATORY_SCRIPT_VE
 
 /** For convenience, standard but not mandatory verify flags. */
 static constexpr unsigned int STANDARD_NOT_MANDATORY_VERIFY_FLAGS = STANDARD_SCRIPT_VERIFY_FLAGS & ~MANDATORY_SCRIPT_VERIFY_FLAGS;
+
+/**
+ * Height-aware standard script verification flags for mempool acceptance and
+ * boundary re-validation (adds SCRIPT_VERIFY_DF25_FORKID at and above DF25Height).
+ */
+inline unsigned int GetStandardScriptVerifyFlags(uint32_t height, const Consensus::Params &consensus) {
+    unsigned int flags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    if (Consensus::IsDF25Active(height, consensus)) {
+        flags |= SCRIPT_VERIFY_DF25_FORKID;
+    }
+    return flags;
+}
 
 /** Used as the flags parameter to sequence and nLocktime checks in non-consensus code. */
 static constexpr unsigned int STANDARD_LOCKTIME_VERIFY_FLAGS = LOCKTIME_VERIFY_SEQUENCE |
