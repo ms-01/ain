@@ -3439,13 +3439,19 @@ UniValue signrawtransactionwithwallet(const JSONRPCRequest& request)
                             },
                         },
                     },
-                    {"sighashtype", RPCArg::Type::STR, /* default */ "ALL", "The signature hash type. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, /* default */ "ALL (or ALL|FORKID at/after DF25)", "The signature hash type. Must be one of\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
             "       \"SINGLE\"\n"
             "       \"ALL|ANYONECANPAY\"\n"
             "       \"NONE|ANYONECANPAY\"\n"
-            "       \"SINGLE|ANYONECANPAY\""},
+            "       \"SINGLE|ANYONECANPAY\"\n"
+            "       \"ALL|FORKID\"\n"
+            "       \"NONE|FORKID\"\n"
+            "       \"SINGLE|FORKID\"\n"
+            "       \"ALL|FORKID|ANYONECANPAY\"\n"
+            "       \"NONE|FORKID|ANYONECANPAY\"\n"
+            "       \"SINGLE|FORKID|ANYONECANPAY\""},
                 },
                 RPCResult{
             "{\n"
@@ -3681,7 +3687,7 @@ static UniValue bumpfee_helper(const std::string& method_name, const JSONRPCRequ
         // external signer can complete and broadcast it.
         PartiallySignedTransaction psbtx(mtx, psbt_version);
         bool complete = false;
-        const TransactionError err = FillPSBT(pwallet, psbtx, complete, /*sighash_type=*/1, /*sign=*/false, /*bip32derivs=*/true);
+        const TransactionError err = FillPSBT(pwallet, psbtx, complete, /*sighash_type=*/0, /*sign=*/false, /*bip32derivs=*/true);
         if (err != TransactionError::OK) {
             throw JSONRPCTransactionError(err);
         }
@@ -4269,13 +4275,19 @@ UniValue walletprocesspsbt(const JSONRPCRequest& request)
                 {
                     {"psbt", RPCArg::Type::STR, RPCArg::Optional::NO, "The transaction base64 string"},
                     {"sign", RPCArg::Type::BOOL, /* default */ "true", "Also sign the transaction when updating"},
-                    {"sighashtype", RPCArg::Type::STR, /* default */ "ALL", "The signature hash type to sign with if not specified by the PSBT. Must be one of\n"
+                    {"sighashtype", RPCArg::Type::STR, /* default */ "ALL (or ALL|FORKID at/after DF25)", "The signature hash type to sign with if not specified by the PSBT. Must be one of\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
             "       \"SINGLE\"\n"
             "       \"ALL|ANYONECANPAY\"\n"
             "       \"NONE|ANYONECANPAY\"\n"
-            "       \"SINGLE|ANYONECANPAY\""},
+            "       \"SINGLE|ANYONECANPAY\"\n"
+            "       \"ALL|FORKID\"\n"
+            "       \"NONE|FORKID\"\n"
+            "       \"SINGLE|FORKID\"\n"
+            "       \"ALL|FORKID|ANYONECANPAY\"\n"
+            "       \"NONE|FORKID|ANYONECANPAY\"\n"
+            "       \"SINGLE|FORKID|ANYONECANPAY\""},
                     {"bip32derivs", RPCArg::Type::BOOL, /* default */ "false", "If true, includes the BIP 32 derivation paths for public keys if we know them"},
                 },
                 RPCResult{
@@ -4300,7 +4312,13 @@ UniValue walletprocesspsbt(const JSONRPCRequest& request)
     }
 
     // Get the sighash type
-    int nHashType = ParseSighashString(request.params[2]);
+    uint32_t nextHeight;
+    {
+        auto locked_chain = pwallet->chain().lock();
+        LOCK(locked_chain->mutex());
+        nextHeight = static_cast<uint32_t>(locked_chain->getHeight().value_or(-1) + 1);
+    }
+    int nHashType = ParseSighashString(request.params[2], GetDefaultSighashType(nextHeight, Params().GetConsensus()));
 
     // Fill transaction with our data and also sign
     bool sign = request.params[1].isNull() ? true : request.params[1].get_bool();
@@ -4433,7 +4451,7 @@ UniValue walletcreatefundedpsbt(const JSONRPCRequest& request)
     // Fill transaction with out data but don't sign
     bool bip32derivs = request.params[4].isNull() ? false : request.params[4].get_bool();
     bool complete = true;
-    const TransactionError err = FillPSBT(pwallet, psbtx, complete, 1, false, bip32derivs);
+    const TransactionError err = FillPSBT(pwallet, psbtx, complete, /*sighash_type=*/0, false, bip32derivs);
     if (err != TransactionError::OK) {
         throw JSONRPCTransactionError(err);
     }
@@ -4741,17 +4759,25 @@ static UniValue FinishTransaction(CWallet* const pwallet, const UniValue& option
     // First fill the transaction with our data without signing, so that
     // external signers are not asked to sign more than once.
     bool complete{false};
-    const TransactionError err{FillPSBT(pwallet, psbtx, complete, SIGHASH_ALL, /*sign=*/false, /*bip32derivs=*/true)};
+    const TransactionError err{FillPSBT(pwallet, psbtx, complete, /*sighash_type=*/0, /*sign=*/false, /*bip32derivs=*/true)};
     if (err != TransactionError::OK) {
         throw JSONRPCTransactionError(err);
     }
-    const TransactionError sign_err{FillPSBT(pwallet, psbtx, complete, SIGHASH_ALL, /*sign=*/true, /*bip32derivs=*/true)};
+    const TransactionError sign_err{FillPSBT(pwallet, psbtx, complete, /*sighash_type=*/0, /*sign=*/true, /*bip32derivs=*/true)};
     if (sign_err != TransactionError::OK) {
         throw JSONRPCTransactionError(sign_err);
     }
 
+    uint32_t nextHeight;
+    {
+        auto locked_chain = pwallet->chain().lock();
+        LOCK(locked_chain->mutex());
+        nextHeight = static_cast<uint32_t>(locked_chain->getHeight().value_or(-1) + 1);
+    }
+    const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, Params().GetConsensus());
+
     CMutableTransaction mtx;
-    complete = FinalizeAndExtractPSBT(psbtx, mtx);
+    complete = FinalizeAndExtractPSBT(psbtx, mtx, scriptVerifyFlags);
 
     UniValue result(UniValue::VOBJ);
 

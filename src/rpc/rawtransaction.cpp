@@ -4,6 +4,7 @@
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
+#include <policy/policy.h>
 #include <chain.h>
 #include <coins.h>
 #include <compat/byteswap.h>
@@ -631,8 +632,10 @@ static UniValue combinerawtransaction(const JSONRPCRequest& request)
     // Fetch previous transactions (inputs):
     CCoinsViewEmpty viewDummy;
     CCoinsViewCache view(&viewDummy);
+    uint32_t nextHeight;
     {
         LOCK2(cs_main, mempool.cs);
+        nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
         CCoinsViewCache &viewChain = ::ChainstateActive().CoinsTip();
         CCoinsViewMemPool viewMempool(&viewChain, mempool);
         view.SetBackend(viewMempool); // temporarily switch cache backend to db+mempool view
@@ -643,6 +646,9 @@ static UniValue combinerawtransaction(const JSONRPCRequest& request)
 
         view.SetBackend(viewDummy); // switch back to avoid locking mempool for too long
     }
+    const auto& consensus = Params().GetConsensus();
+    const int defaultHashType = GetDefaultSighashType(nextHeight, consensus);
+    const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, consensus);
 
     // Use CTransaction for the constant parts of the
     // transaction to avoid rehashing.
@@ -659,10 +665,10 @@ static UniValue combinerawtransaction(const JSONRPCRequest& request)
         // ... and merge in other signatures:
         for (const CMutableTransaction& txv : txVariants) {
             if (txv.vin.size() > i) {
-                sigdata.MergeSignatureData(DataFromTransaction(txv, i, coin.out));
+                sigdata.MergeSignatureData(DataFromTransaction(txv, i, coin.out, scriptVerifyFlags));
             }
         }
-        ProduceSignature(DUMMY_SIGNING_PROVIDER, MutableTransactionSignatureCreator(&mergedTx, i, coin.out.nValue, 1), coin.out.scriptPubKey, sigdata);
+        ProduceSignature(DUMMY_SIGNING_PROVIDER, MutableTransactionSignatureCreator(&mergedTx, i, coin.out.nValue, defaultHashType), coin.out.scriptPubKey, sigdata, scriptVerifyFlags);
 
         UpdateInput(txin, sigdata);
     }
@@ -699,13 +705,19 @@ static UniValue signrawtransactionwithkey(const JSONRPCRequest& request)
                                 },
                         },
                         },
-                    {"sighashtype", RPCArg::Type::STR, /* default */ "ALL", "The signature hash type. Must be one of:\n"
+                    {"sighashtype", RPCArg::Type::STR, /* default */ "ALL (or ALL|FORKID at/after DF25)", "The signature hash type. Must be one of:\n"
             "       \"ALL\"\n"
             "       \"NONE\"\n"
             "       \"SINGLE\"\n"
             "       \"ALL|ANYONECANPAY\"\n"
             "       \"NONE|ANYONECANPAY\"\n"
             "       \"SINGLE|ANYONECANPAY\"\n"
+            "       \"ALL|FORKID\"\n"
+            "       \"NONE|FORKID\"\n"
+            "       \"SINGLE|FORKID\"\n"
+            "       \"ALL|FORKID|ANYONECANPAY\"\n"
+            "       \"NONE|FORKID|ANYONECANPAY\"\n"
+            "       \"SINGLE|FORKID|ANYONECANPAY\"\n"
                     },
                 },
                 RPCResult{
@@ -1365,8 +1377,15 @@ UniValue finalizepsbt(const JSONRPCRequest& request)
 
     bool extract = request.params[1].isNull() || (!request.params[1].isNull() && request.params[1].get_bool());
 
+    uint32_t nextHeight;
+    {
+        LOCK(cs_main);
+        nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
+    }
+    const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, Params().GetConsensus());
+
     CMutableTransaction mtx;
-    bool complete = FinalizeAndExtractPSBT(psbtx, mtx);
+    bool complete = FinalizeAndExtractPSBT(psbtx, mtx, scriptVerifyFlags);
 
     UniValue result(UniValue::VOBJ);
     CDataStream ssTx(SER_NETWORK, PROTOCOL_VERSION);
@@ -1580,8 +1599,10 @@ UniValue utxoupdatepsbt(const JSONRPCRequest& request)
     // Fetch previous transactions (inputs):
     CCoinsViewEmpty viewDummy;
     CCoinsViewCache view(&viewDummy);
+    uint32_t nextHeight;
     {
         LOCK2(cs_main, mempool.cs);
+        nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
         CCoinsViewCache &viewChain = ::ChainstateActive().CoinsTip();
         CCoinsViewMemPool viewMempool(&viewChain, mempool);
         view.SetBackend(viewMempool); // temporarily switch cache backend to db+mempool view
@@ -1592,6 +1613,9 @@ UniValue utxoupdatepsbt(const JSONRPCRequest& request)
 
         view.SetBackend(viewDummy); // switch back to avoid locking mempool for too long
     }
+    const auto& consensus = Params().GetConsensus();
+    const int defaultHashType = GetDefaultSighashType(nextHeight, consensus);
+    const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, consensus);
 
     // Fill the inputs
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
@@ -1610,7 +1634,7 @@ UniValue utxoupdatepsbt(const JSONRPCRequest& request)
         // Update script/keypath information using descriptor data.
         // Note that SignPSBTInput does a lot more than just constructing ECDSA signatures
         // we don't actually care about those here, in fact.
-        SignPSBTInput(public_provider, psbtx, i, /* sighash_type */ 1);
+        SignPSBTInput(public_provider, psbtx, i, defaultHashType, nullptr, false, scriptVerifyFlags);
     }
 
     // Update script/keypath information using descriptor data.
@@ -1755,7 +1779,14 @@ UniValue analyzepsbt(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
     }
 
-    PSBTAnalysis psbta = AnalyzePSBT(psbtx);
+    uint32_t nextHeight;
+    {
+        LOCK(cs_main);
+        nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
+    }
+    const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, Params().GetConsensus());
+
+    PSBTAnalysis psbta = AnalyzePSBT(psbtx, scriptVerifyFlags);
 
     UniValue result(UniValue::VOBJ);
     UniValue inputs_result(UniValue::VARR);

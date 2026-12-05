@@ -4,12 +4,20 @@
 
 #include <wallet/psbtwallet.h>
 
+#include <chainparams.h>
+#include <policy/policy.h>
+
 TransactionError FillPSBT(const CWallet* pwallet, PartiallySignedTransaction& psbtx, bool& complete, int sighash_type, bool sign, bool bip32derivs)
 {
-    LOCK(pwallet->cs_wallet);
+    auto locked_chain = pwallet->chain().lock();
+    LOCK2(pwallet->cs_wallet, locked_chain->mutex());
     if (!psbtx.tx) {
         return TransactionError::INVALID_PSBT;
     }
+    const uint32_t nextHeight = static_cast<uint32_t>(locked_chain->getHeight().value_or(-1) + 1);
+    const auto& consensus = Params().GetConsensus();
+    const int effective_sighash = (sighash_type == 0) ? GetDefaultSighashType(nextHeight, consensus) : sighash_type;
+    const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, consensus);
     // Get all of the previous transactions
     complete = true;
     for (unsigned int i = 0; i < psbtx.inputs.size(); ++i) {
@@ -41,11 +49,11 @@ TransactionError FillPSBT(const CWallet* pwallet, PartiallySignedTransaction& ps
         }
 
         // Get the Sighash type
-        if (sign && input.sighash_type > 0 && input.sighash_type != sighash_type) {
+        if (sign && input.sighash_type > 0 && input.sighash_type != effective_sighash) {
             return TransactionError::SIGHASH_MISMATCH;
         }
 
-        complete &= SignPSBTInput(HidingSigningProvider(pwallet, !sign, !bip32derivs), psbtx, i, sighash_type);
+        complete &= SignPSBTInput(HidingSigningProvider(pwallet, !sign, !bip32derivs), psbtx, i, effective_sighash, nullptr, false, scriptVerifyFlags);
     }
 
     // Fill in the bip32 keypaths and redeemscripts for the outputs so that hardware wallets can identify change

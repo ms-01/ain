@@ -2,9 +2,13 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
+#include <chainparams.h>
 #include <key_io.h>
+#include <node/psbt.h>
+#include <policy/policy.h>
 #include <util/bip32.h>
 #include <util/strencodings.h>
+#include <validation.h>
 #include <wallet/psbtwallet.h>
 #include <wallet/wallet.h>
 
@@ -141,6 +145,95 @@ BOOST_AUTO_TEST_CASE(parse_hd_keypath)
 
     BOOST_CHECK(ParseHDKeypath("m/4294967295", keypath)); // 4294967295 == 0xFFFFFFFF (uint32_t max)
     BOOST_CHECK(!ParseHDKeypath("m/4294967296", keypath)); // 4294967296 == 0xFFFFFFFF (uint32_t max) + 1
+}
+
+BOOST_FIXTURE_TEST_CASE(psbt_df25_forkid_signing, TestChain100Setup)
+{
+    auto chain = interfaces::MakeChain();
+    auto wallet = std::make_shared<CWallet>(chain.get(), WalletLocation(), WalletDatabase::CreateMock());
+    bool firstRun;
+    wallet->LoadWallet(firstRun);
+    {
+        LOCK(wallet->cs_wallet);
+        wallet->AddKeyPair(coinbaseKey, coinbaseKey.GetPubKey());
+    }
+    {
+        WalletRescanReserver reserver(wallet.get());
+        reserver.reserve();
+        wallet->ScanForWalletTransactions(::ChainActive().Genesis()->GetBlockHash(), {}, reserver, false);
+    }
+
+    const CScript dest = GetScriptForRawPubKey(coinbaseKey.GetPubKey());
+    const uint32_t nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
+    const auto& consensus = Params().GetConsensus();
+    BOOST_REQUIRE(Consensus::IsDF25Active(nextHeight, consensus));
+
+    auto make_psbt = [&]() {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(m_coinbase_txns[0]->GetHash(), 0);
+        mtx.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - DEFAULT_TRANSACTION_MINFEE, dest);
+        return PartiallySignedTransaction(mtx);
+    };
+
+    auto extract_sig_sighash = [](const CScript& scriptSig) -> unsigned char {
+        CScript::const_iterator pc = scriptSig.begin();
+        opcodetype opcode;
+        std::vector<unsigned char> vch;
+        BOOST_REQUIRE(scriptSig.GetOp(pc, opcode, vch));
+        BOOST_REQUIRE(!vch.empty());
+        return vch.back();
+    };
+
+    // 1. Post-DF25: FillPSBT default (sighash_type=0) signs with ALL|FORKID, AnalyzePSBT and FinalizeAndExtractPSBT succeed
+    {
+        PartiallySignedTransaction psbtx = make_psbt();
+        bool complete = false;
+        BOOST_REQUIRE_EQUAL(FillPSBT(wallet.get(), psbtx, complete, /*sighash_type=*/0, /*sign=*/true, /*bip32derivs=*/false), TransactionError::OK);
+        BOOST_CHECK(complete);
+
+        const unsigned int post_flags = GetStandardScriptVerifyFlags(nextHeight, consensus);
+        PSBTAnalysis analysis = AnalyzePSBT(psbtx, post_flags);
+        BOOST_CHECK(analysis.next == PSBTRole::EXTRACTOR);
+
+        CMutableTransaction extracted;
+        BOOST_REQUIRE(FinalizeAndExtractPSBT(psbtx, extracted, post_flags));
+        BOOST_CHECK_EQUAL(extract_sig_sighash(extracted.vin[0].scriptSig), SIGHASH_ALL | SIGHASH_FORKID);
+    }
+
+    // 2. Post-DF25: BIP 174 sighash mismatch if input requires SIGHASH_ALL while FillPSBT defaults to ALL|FORKID
+    {
+        PartiallySignedTransaction psbtx = make_psbt();
+        psbtx.inputs[0].sighash_type = SIGHASH_ALL;
+        bool complete = false;
+        BOOST_CHECK_EQUAL(FillPSBT(wallet.get(), psbtx, complete, /*sighash_type=*/0, /*sign=*/true, /*bip32derivs=*/false), TransactionError::SIGHASH_MISMATCH);
+    }
+
+    // 3. Pre-DF25: FillPSBT default (sighash_type=0) signs with SIGHASH_ALL
+    {
+        auto& mutable_consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+        const int old_df25_height = mutable_consensus.DF25Height;
+        struct DF25Guard {
+            Consensus::Params& c;
+            int prev;
+            ~DF25Guard() { c.DF25Height = prev; }
+        } guard{mutable_consensus, old_df25_height};
+        mutable_consensus.DF25Height = static_cast<int>(nextHeight) + 100;
+
+        PartiallySignedTransaction psbtx = make_psbt();
+        bool complete = false;
+        BOOST_REQUIRE_EQUAL(FillPSBT(wallet.get(), psbtx, complete, /*sighash_type=*/0, /*sign=*/true, /*bip32derivs=*/false), TransactionError::OK);
+        BOOST_CHECK(complete);
+
+        const unsigned int pre_flags = GetStandardScriptVerifyFlags(nextHeight, mutable_consensus);
+        PSBTAnalysis analysis = AnalyzePSBT(psbtx, pre_flags);
+        BOOST_CHECK(analysis.next == PSBTRole::EXTRACTOR);
+
+        CMutableTransaction extracted;
+        BOOST_REQUIRE(FinalizeAndExtractPSBT(psbtx, extracted, pre_flags));
+        BOOST_CHECK_EQUAL(extract_sig_sighash(extracted.vin[0].scriptSig), SIGHASH_ALL);
+    }
+
+    wallet->NotifyUnload();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -6,6 +6,7 @@
 
 #include <core_io.h>
 #include <key.h>
+#include <policy/policy.h>
 #include <script/script.h>
 #include <script/script_error.h>
 #include <script/sign.h>
@@ -1361,6 +1362,16 @@ BOOST_AUTO_TEST_CASE(script_GetScriptAsm)
     BOOST_CHECK_EQUAL(derSig + "[ALL|ANYONECANPAY] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "81")) << vchPubKey, true));
     BOOST_CHECK_EQUAL(derSig + "[NONE|ANYONECANPAY] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "82")) << vchPubKey, true));
     BOOST_CHECK_EQUAL(derSig + "[SINGLE|ANYONECANPAY] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "83")) << vchPubKey, true));
+    BOOST_CHECK_EQUAL(derSig + "[ALL|FORKID] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "41")) << vchPubKey, true));
+    BOOST_CHECK_EQUAL(derSig + "[NONE|FORKID] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "42")) << vchPubKey, true));
+    BOOST_CHECK_EQUAL(derSig + "[SINGLE|FORKID] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "43")) << vchPubKey, true));
+    BOOST_CHECK_EQUAL(derSig + "[ALL|FORKID|ANYONECANPAY] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "c1")) << vchPubKey, true));
+    BOOST_CHECK_EQUAL(derSig + "[NONE|FORKID|ANYONECANPAY] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "c2")) << vchPubKey, true));
+    BOOST_CHECK_EQUAL(derSig + "[SINGLE|FORKID|ANYONECANPAY] " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "c3")) << vchPubKey, true));
+    // Undefined FORKID sighash bytes must not be decoded
+    BOOST_CHECK_EQUAL(derSig + "40 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "40")) << vchPubKey, true));
+    BOOST_CHECK_EQUAL(derSig + "44 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "44")) << vchPubKey, true));
+    BOOST_CHECK_EQUAL(derSig + "c0 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "c0")) << vchPubKey, true));
 
     BOOST_CHECK_EQUAL(derSig + "00 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "00")) << vchPubKey));
     BOOST_CHECK_EQUAL(derSig + "80 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "80")) << vchPubKey));
@@ -1370,6 +1381,8 @@ BOOST_AUTO_TEST_CASE(script_GetScriptAsm)
     BOOST_CHECK_EQUAL(derSig + "81 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "81")) << vchPubKey));
     BOOST_CHECK_EQUAL(derSig + "82 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "82")) << vchPubKey));
     BOOST_CHECK_EQUAL(derSig + "83 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "83")) << vchPubKey));
+    BOOST_CHECK_EQUAL(derSig + "41 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "41")) << vchPubKey));
+    BOOST_CHECK_EQUAL(derSig + "c3 " + pubKey, ScriptToAsmStr(CScript() << ToByteVector(ParseHex(derSig + "c3")) << vchPubKey));
 }
 
 static CScript
@@ -1833,6 +1846,79 @@ BOOST_AUTO_TEST_CASE(script_df25_forkid_encoding_and_sighash)
                 BOOST_CHECK_EQUAL(hashForkId, ssExpected.GetHash());
             }
         }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(df25_sighash_codecs_and_signing)
+{
+    // ParseSighashString defaults and FORKID variants
+    BOOST_CHECK_EQUAL(ParseSighashString(NullUniValue), SIGHASH_ALL);
+    BOOST_CHECK_EQUAL(ParseSighashString(NullUniValue, SIGHASH_ALL | SIGHASH_FORKID), SIGHASH_ALL | SIGHASH_FORKID);
+    BOOST_CHECK_EQUAL(ParseSighashString(UniValue("ALL|FORKID")), SIGHASH_ALL | SIGHASH_FORKID);
+    BOOST_CHECK_EQUAL(ParseSighashString(UniValue("ALL|FORKID|ANYONECANPAY")), SIGHASH_ALL | SIGHASH_FORKID | SIGHASH_ANYONECANPAY);
+    BOOST_CHECK_EQUAL(ParseSighashString(UniValue("NONE|FORKID")), SIGHASH_NONE | SIGHASH_FORKID);
+    BOOST_CHECK_EQUAL(ParseSighashString(UniValue("NONE|FORKID|ANYONECANPAY")), SIGHASH_NONE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY);
+    BOOST_CHECK_EQUAL(ParseSighashString(UniValue("SINGLE|FORKID")), SIGHASH_SINGLE | SIGHASH_FORKID);
+    BOOST_CHECK_EQUAL(ParseSighashString(UniValue("SINGLE|FORKID|ANYONECANPAY")), SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY);
+    BOOST_CHECK_THROW(ParseSighashString(UniValue("FORKID")), std::runtime_error);
+    BOOST_CHECK_THROW(ParseSighashString(UniValue("ALL|ANYONECANPAY|FORKID")), std::runtime_error);
+
+    // SighashToStr FORKID variants and invalid bytes
+    BOOST_CHECK_EQUAL(SighashToStr(SIGHASH_ALL | SIGHASH_FORKID), "ALL|FORKID");
+    BOOST_CHECK_EQUAL(SighashToStr(SIGHASH_ALL | SIGHASH_FORKID | SIGHASH_ANYONECANPAY), "ALL|FORKID|ANYONECANPAY");
+    BOOST_CHECK_EQUAL(SighashToStr(SIGHASH_NONE | SIGHASH_FORKID), "NONE|FORKID");
+    BOOST_CHECK_EQUAL(SighashToStr(SIGHASH_NONE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY), "NONE|FORKID|ANYONECANPAY");
+    BOOST_CHECK_EQUAL(SighashToStr(SIGHASH_SINGLE | SIGHASH_FORKID), "SINGLE|FORKID");
+    BOOST_CHECK_EQUAL(SighashToStr(SIGHASH_SINGLE | SIGHASH_FORKID | SIGHASH_ANYONECANPAY), "SINGLE|FORKID|ANYONECANPAY");
+    BOOST_CHECK_EQUAL(SighashToStr(0x40), "");
+    BOOST_CHECK_EQUAL(SighashToStr(0x44), "");
+    BOOST_CHECK_EQUAL(SighashToStr(0xc0), "");
+
+    // ProduceSignature / DataFromTransaction / SignSignature / IsSolvable with DF25 flags
+    CKey key;
+    key.MakeNewKey(true);
+    FillableSigningProvider keystore;
+    keystore.AddKey(key);
+
+    const std::vector<CScript> scripts = {
+        GetScriptForDestination(PKHash(key.GetPubKey())),
+        GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey())),
+    };
+    const unsigned int df25_flags = STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_DF25_FORKID;
+
+    for (const CScript& scriptPubKey : scripts) {
+        BOOST_CHECK(IsSolvable(keystore, scriptPubKey));
+
+        CMutableTransaction txFrom;
+        txFrom.vout.emplace_back(1000, scriptPubKey);
+        const CTransaction txFromConst(txFrom);
+
+        CMutableTransaction txTo;
+        txTo.vin.emplace_back(txFromConst.GetHash(), 0);
+        txTo.vout.emplace_back(900, scriptPubKey);
+
+        // ProduceSignature with SIGHASH_FORKID fails under pre-DF25 flags, succeeds under DF25 flags
+        SignatureData sig_pre;
+        BOOST_CHECK(!ProduceSignature(keystore, MutableTransactionSignatureCreator(&txTo, 0, 1000, SIGHASH_ALL | SIGHASH_FORKID), scriptPubKey, sig_pre, STANDARD_SCRIPT_VERIFY_FLAGS));
+        BOOST_CHECK(!sig_pre.complete);
+
+        SignatureData sig_post;
+        BOOST_CHECK(ProduceSignature(keystore, MutableTransactionSignatureCreator(&txTo, 0, 1000, SIGHASH_ALL | SIGHASH_FORKID), scriptPubKey, sig_post, df25_flags));
+        BOOST_CHECK(sig_post.complete);
+        UpdateInput(txTo.vin[0], sig_post);
+
+        // DataFromTransaction respects explicit script_verify_flags
+        SignatureData extracted_pre = DataFromTransaction(txTo, 0, txFrom.vout[0], STANDARD_SCRIPT_VERIFY_FLAGS);
+        BOOST_CHECK(!extracted_pre.complete);
+        SignatureData extracted_post = DataFromTransaction(txTo, 0, txFrom.vout[0], df25_flags);
+        BOOST_CHECK(extracted_post.complete);
+
+        // SignSignature derives SCRIPT_VERIFY_DF25_FORKID when nHashType includes SIGHASH_FORKID
+        txTo.vin[0].scriptSig.clear();
+        txTo.vin[0].scriptWitness.SetNull();
+        BOOST_CHECK(SignSignature(keystore, txFromConst, txTo, 0, SIGHASH_ALL | SIGHASH_FORKID));
+        BOOST_CHECK(!SignSignature(keystore, txFromConst, txTo, 0, SIGHASH_ALL | SIGHASH_FORKID, STANDARD_SCRIPT_VERIFY_FLAGS));
+        BOOST_CHECK(SignSignature(keystore, txFromConst, txTo, 0, SIGHASH_ALL | SIGHASH_FORKID, df25_flags));
     }
 }
 

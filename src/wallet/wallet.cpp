@@ -3131,6 +3131,12 @@ bool CWallet::SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAm
 bool CWallet::SignTransaction(CMutableTransaction& tx)
 {
     AssertLockHeld(cs_wallet);
+    auto locked_chain = chain().lock();
+    LOCK(locked_chain->mutex());
+    const uint32_t nextHeight = static_cast<uint32_t>(locked_chain->getHeight().value_or(-1) + 1);
+    const auto& consensus = Params().GetConsensus();
+    const int nHashType = GetDefaultSighashType(nextHeight, consensus);
+    const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, consensus);
 
     // sign the new tx
     int nIn = 0;
@@ -3142,7 +3148,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx)
         const CScript& scriptPubKey = wtx->tx->vout[input.prevout.n].scriptPubKey;
         const CAmount& amount = wtx->tx->vout[input.prevout.n].nValue;
         SignatureData sigdata;
-        if (!ProduceSignature(*this, MutableTransactionSignatureCreator(&tx, nIn, amount, SIGHASH_ALL), scriptPubKey, sigdata)) {
+        if (!ProduceSignature(*this, MutableTransactionSignatureCreator(&tx, nIn, amount, nHashType), scriptPubKey, sigdata, scriptVerifyFlags)) {
             return false;
         }
         UpdateInput(input, sigdata);
@@ -3617,13 +3623,17 @@ bool CWallet::CreateTransaction(interfaces::Chain::Lock& locked_chain, const std
 
         if (sign)
         {
+            const uint32_t nextHeight = static_cast<uint32_t>(locked_chain->getHeight().value_or(-1) + 1);
+            const auto& consensus = Params().GetConsensus();
+            const int nHashType = GetDefaultSighashType(nextHeight, consensus);
+            const unsigned int scriptVerifyFlags = GetStandardScriptVerifyFlags(nextHeight, consensus);
             int nIn = 0;
             for (const auto& coin : selected_coins)
             {
                 const CScript& scriptPubKey = coin.txout.scriptPubKey;
                 SignatureData sigdata;
 
-                if (!ProduceSignature(*this, MutableTransactionSignatureCreator(&txNew, nIn, coin.txout.nValue, SIGHASH_ALL), scriptPubKey, sigdata))
+                if (!ProduceSignature(*this, MutableTransactionSignatureCreator(&txNew, nIn, coin.txout.nValue, nHashType), scriptPubKey, sigdata, scriptVerifyFlags))
                 {
                     strFailReason = _("Signing transaction failed").translated;
                     return false;
