@@ -1613,27 +1613,21 @@ int32_t ComputeBlockVersion(const CBlockIndex *pindexPrev, const Consensus::Para
     return nVersion;
 }
 
-/**
- * Threshold condition checker that triggers when unknown versionbits are seen on the network.
- */
-class WarningBitsConditionChecker : public AbstractThresholdConditionChecker {
-private:
-    int bit;
-
-public:
-    explicit WarningBitsConditionChecker(int bitIn)
-        : bit(bitIn) {}
-
-    int64_t BeginTime(const Consensus::Params &params) const override { return 0; }
-    int64_t EndTime(const Consensus::Params &params) const override { return std::numeric_limits<int64_t>::max(); }
-    int Period(const Consensus::Params &params) const override { return params.nMinerConfirmationWindow; }
-    int Threshold(const Consensus::Params &params) const override { return params.nRuleChangeActivationThreshold; }
-
-    bool Condition(const CBlockIndex *pindex, const Consensus::Params &params) const override {
-        return ((pindex->nVersion & VERSIONBITS_TOP_MASK) == VERSIONBITS_TOP_BITS) &&
-               ((pindex->nVersion >> bit) & 1) != 0 && ((ComputeBlockVersion(pindex->pprev, params) >> bit) & 1) == 0;
+WarningBitsConditionChecker::WarningBitsConditionChecker(const CChainParams &chainParams, int bitIn)
+    : bit(bitIn),
+      period(2016),
+      threshold(1815) {
+    if (chainParams.NetworkIDString() == CBaseChainParams::REGTEST) {
+        period = chainParams.GetConsensus().nMinerConfirmationWindow;
+        threshold = chainParams.GetConsensus().nRuleChangeActivationThreshold;
     }
-};
+}
+
+bool WarningBitsConditionChecker::Condition(const CBlockIndex *pindex, const Consensus::Params &params) const {
+    return pindex->nHeight >= params.MinBIP9WarningHeight &&
+           ((pindex->nVersion & VERSIONBITS_TOP_MASK) == VERSIONBITS_TOP_BITS) &&
+           ((pindex->nVersion >> bit) & 1) != 0 && ((ComputeBlockVersion(pindex->pprev, params) >> bit) & 1) == 0;
+}
 
 static ThresholdConditionCache warningcache[VERSIONBITS_NUM_BITS] GUARDED_BY(cs_main);
 
@@ -3143,7 +3137,7 @@ void static UpdateTip(const CBlockIndex *pindexNew, const CChainParams &chainPar
         int nUpgraded = 0;
         const CBlockIndex *pindex = pindexNew;
         for (int bit = 0; bit < VERSIONBITS_NUM_BITS; bit++) {
-            WarningBitsConditionChecker checker(bit);
+            WarningBitsConditionChecker checker(chainParams, bit);
             ThresholdState state = checker.GetStateFor(pindex, chainParams.GetConsensus(), warningcache[bit]);
             if (state == ThresholdState::ACTIVE || state == ThresholdState::LOCKED_IN) {
                 const std::string strWarning =
