@@ -6,11 +6,16 @@
 #include <rpc/client.h>
 #include <rpc/util.h>
 
+#include <consensus/params.h>
 #include <core_io.h>
 #include <init.h>
 #include <interfaces/chain.h>
+#include <script/interpreter.h>
 #include <test/setup_common.h>
+#include <tinyformat.h>
 #include <util/time.h>
+
+#include <limits>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/test/unit_test.hpp>
@@ -450,6 +455,101 @@ BOOST_AUTO_TEST_CASE(rpc_getblockstats_calculate_percentiles_by_weight)
     for (int64_t i = 0; i < NUM_GETBLOCKSTATS_PERCENTILES; i++) {
         BOOST_CHECK_EQUAL(result4[i], 1);
     }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_getsigninginfo)
+{
+    const std::string expectedForkId = strprintf("0x%06x", DF25_FORK_ID & 0xFFFFFFU);
+
+    auto checkPreDF25 = [](const UniValue& info, int expectedBlocks, int64_t expectedNext, int expectedDF25Height) {
+        BOOST_CHECK_EQUAL(info["blocks"].getInt<int>(), expectedBlocks);
+        BOOST_CHECK_EQUAL(info["next_block_height"].getInt<int64_t>(), expectedNext);
+        BOOST_CHECK_EQUAL(info["df25_height"].getInt<int>(), expectedDF25Height);
+        BOOST_CHECK_EQUAL(info["forkid_active"].get_bool(), false);
+
+        const UniValue& sighash = info["dvm_sighash"];
+        BOOST_CHECK(sighash.isObject());
+        BOOST_CHECK_EQUAL(sighash["ALL"].get_str(), "0x01");
+        BOOST_CHECK_EQUAL(sighash["NONE"].get_str(), "0x02");
+        BOOST_CHECK_EQUAL(sighash["SINGLE"].get_str(), "0x03");
+        BOOST_CHECK_EQUAL(sighash["ALL_ANYONECANPAY"].get_str(), "0x81");
+        BOOST_CHECK_EQUAL(sighash["NONE_ANYONECANPAY"].get_str(), "0x82");
+        BOOST_CHECK_EQUAL(sighash["SINGLE_ANYONECANPAY"].get_str(), "0x83");
+        BOOST_CHECK_EQUAL(sighash["fork_id"].get_str(), "0x000000");
+    };
+
+    auto checkPostDF25 = [&expectedForkId](const UniValue& info, int expectedBlocks, int64_t expectedNext, int expectedDF25Height) {
+        BOOST_CHECK_EQUAL(info["blocks"].getInt<int>(), expectedBlocks);
+        BOOST_CHECK_EQUAL(info["next_block_height"].getInt<int64_t>(), expectedNext);
+        BOOST_CHECK_EQUAL(info["df25_height"].getInt<int>(), expectedDF25Height);
+        BOOST_CHECK_EQUAL(info["forkid_active"].get_bool(), true);
+
+        const UniValue& sighash = info["dvm_sighash"];
+        BOOST_CHECK(sighash.isObject());
+        BOOST_CHECK_EQUAL(sighash["ALL"].get_str(), "0x41");
+        BOOST_CHECK_EQUAL(sighash["NONE"].get_str(), "0x42");
+        BOOST_CHECK_EQUAL(sighash["SINGLE"].get_str(), "0x43");
+        BOOST_CHECK_EQUAL(sighash["ALL_ANYONECANPAY"].get_str(), "0xc1");
+        BOOST_CHECK_EQUAL(sighash["NONE_ANYONECANPAY"].get_str(), "0xc2");
+        BOOST_CHECK_EQUAL(sighash["SINGLE_ANYONECANPAY"].get_str(), "0xc3");
+        BOOST_CHECK_EQUAL(sighash["fork_id"].get_str(), expectedForkId);
+    };
+
+    Consensus::Params consensus{};
+    consensus.DF25Height = 10;
+
+    // Pre-DF25 heights
+    checkPreDF25(BuildSigningInfo(0, consensus), 0, 1, 10);
+    checkPreDF25(BuildSigningInfo(8, consensus), 8, 9, 10);
+
+    // Exact boundary: tip == DF25Height - 1 => next_block_height == DF25Height
+    checkPostDF25(BuildSigningInfo(9, consensus), 9, 10, 10);
+
+    // Post-DF25 heights
+    checkPostDF25(BuildSigningInfo(10, consensus), 10, 11, 10);
+    checkPostDF25(BuildSigningInfo(100, consensus), 100, 101, 10);
+
+    // Empty chain (tipHeight == -1)
+    checkPreDF25(BuildSigningInfo(-1, consensus), -1, 0, 10);
+
+    // Regtest default: DF25Height == 1 at genesis (tip == 0 => next_block_height == 1)
+    consensus.DF25Height = 1;
+    checkPostDF25(BuildSigningInfo(0, consensus), 0, 1, 1);
+
+    // Unscheduled network: DF25Height == INT_MAX (including INT_MAX tip without signed overflow)
+    consensus.DF25Height = std::numeric_limits<int>::max();
+    checkPreDF25(BuildSigningInfo(1000, consensus), 1000, 1001, std::numeric_limits<int>::max());
+    checkPreDF25(
+        BuildSigningInfo(std::numeric_limits<int>::max(), consensus),
+        std::numeric_limits<int>::max(),
+        static_cast<int64_t>(std::numeric_limits<int>::max()) + 1,
+        std::numeric_limits<int>::max());
+
+    // RPC dispatch, help text, and extra-argument rejection
+    const UniValue rpcRes = CallRPC("getsigninginfo");
+    BOOST_CHECK(rpcRes.isObject());
+    BOOST_CHECK(rpcRes.exists("blocks"));
+    BOOST_CHECK(rpcRes.exists("next_block_height"));
+    BOOST_CHECK(rpcRes.exists("df25_height"));
+    BOOST_CHECK(rpcRes.exists("forkid_active"));
+    BOOST_CHECK(rpcRes.exists("dvm_sighash"));
+    const UniValue& rpcSighash = rpcRes["dvm_sighash"];
+    BOOST_CHECK(rpcSighash.isObject());
+    BOOST_CHECK(rpcSighash.exists("ALL"));
+    BOOST_CHECK(rpcSighash.exists("NONE"));
+    BOOST_CHECK(rpcSighash.exists("SINGLE"));
+    BOOST_CHECK(rpcSighash.exists("ALL_ANYONECANPAY"));
+    BOOST_CHECK(rpcSighash.exists("NONE_ANYONECANPAY"));
+    BOOST_CHECK(rpcSighash.exists("SINGLE_ANYONECANPAY"));
+    BOOST_CHECK(rpcSighash.exists("fork_id"));
+
+    BOOST_CHECK_THROW(CallRPC("getsigninginfo extra"), std::runtime_error);
+
+    const UniValue helpRes = CallRPC("help getsigninginfo");
+    BOOST_CHECK(helpRes.isStr());
+    const std::string helpText = helpRes.get_str();
+    BOOST_CHECK(helpText.find("getsigninginfo") != std::string::npos);
+    BOOST_CHECK(helpText.find("dvm_sighash") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

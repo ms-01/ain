@@ -13,6 +13,10 @@
 
 extern RecursiveMutex cs_main;
 
+namespace Consensus {
+struct Params;
+} // namespace Consensus
+
 class CBlock;
 class CBlockIndex;
 class CCustomCSView;
@@ -50,5 +54,8 @@ UniValue blockheaderToJSON(const CBlockIndex* tip, const CBlockIndex* blockindex
 
 /** Used by getblockstats to get feerates at different percentiles by weight  */
 void CalculatePercentilesByWeight(CAmount result[NUM_GETBLOCKSTATS_PERCENTILES], std::vector<std::pair<CAmount, int64_t>>& scores, int64_t total_weight);
+
+/** Build next-block DVM signing parameters (sighash lookup table and fork_id) as JSON */
+UniValue BuildSigningInfo(int tipHeight, const Consensus::Params& consensusParams);
 
 #endif

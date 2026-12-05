@@ -31,6 +31,7 @@
 #include <rpc/util.h>
 #include <rpc/resultcache.h>
 #include <script/descriptor.h>
+#include <script/interpreter.h>
 #include <streams.h>
 #include <sync.h>
 #include <txmempool.h>
@@ -1607,6 +1608,71 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
         .Set(request, obj);
 }
 
+UniValue BuildSigningInfo(int tipHeight, const Consensus::Params& consensusParams)
+{
+    const uint32_t nextHeight = tipHeight >= 0 ? static_cast<uint32_t>(tipHeight) + 1U : 0U;
+    const bool forkIdActive = Consensus::IsDF25Active(nextHeight, consensusParams);
+    const uint8_t forkFlag = forkIdActive ? static_cast<uint8_t>(SIGHASH_FORKID) : 0U;
+    const uint32_t forkId = forkIdActive ? DF25_FORK_ID : 0U;
+
+    UniValue dvmSighash(UniValue::VOBJ);
+    dvmSighash.pushKV("ALL", strprintf("0x%02x", static_cast<unsigned int>(SIGHASH_ALL | forkFlag)));
+    dvmSighash.pushKV("NONE", strprintf("0x%02x", static_cast<unsigned int>(SIGHASH_NONE | forkFlag)));
+    dvmSighash.pushKV("SINGLE", strprintf("0x%02x", static_cast<unsigned int>(SIGHASH_SINGLE | forkFlag)));
+    dvmSighash.pushKV("ALL_ANYONECANPAY", strprintf("0x%02x", static_cast<unsigned int>(SIGHASH_ALL | SIGHASH_ANYONECANPAY | forkFlag)));
+    dvmSighash.pushKV("NONE_ANYONECANPAY", strprintf("0x%02x", static_cast<unsigned int>(SIGHASH_NONE | SIGHASH_ANYONECANPAY | forkFlag)));
+    dvmSighash.pushKV("SINGLE_ANYONECANPAY", strprintf("0x%02x", static_cast<unsigned int>(SIGHASH_SINGLE | SIGHASH_ANYONECANPAY | forkFlag)));
+    dvmSighash.pushKV("fork_id", strprintf("0x%06x", forkId & 0xFFFFFFU));
+
+    UniValue obj(UniValue::VOBJ);
+    obj.pushKV("blocks", tipHeight);
+    obj.pushKV("next_block_height", static_cast<int64_t>(nextHeight));
+    obj.pushKV("df25_height", consensusParams.DF25Height);
+    obj.pushKV("forkid_active", forkIdActive);
+    obj.pushKV("dvm_sighash", dvmSighash);
+
+    return obj;
+}
+
+static UniValue getsigninginfo(const JSONRPCRequest& request)
+{
+    RPCHelpMan{"getsigninginfo",
+        "Returns the active next-block DVM signing parameters, including the pre-computed sighash lookup table and 24-bit fork_id.\n",
+        {},
+        RPCResult{
+            "{\n"
+            "  \"blocks\": xxxxxx,                (numeric) the height of the current active chain tip\n"
+            "  \"next_block_height\": xxxxxx,     (numeric) the height of the next block to be mined (blocks + 1), used to evaluate active signing rules\n"
+            "  \"df25_height\": xxxxxx,           (numeric) configured DF25 activation height (2147483647 if unscheduled on this network)\n"
+            "  \"forkid_active\": xx,             (boolean) true if DF25 SIGHASH_FORKID is active for the next block\n"
+            "  \"dvm_sighash\": {                 (object) pre-computed lowercase 0x-prefixed DVM sighash values for the next block\n"
+            "    \"ALL\": \"0x..\",                 (string) hex byte for SIGHASH_ALL (\"0x01\" pre-DF25, \"0x41\" at/post-DF25)\n"
+            "    \"NONE\": \"0x..\",                (string) hex byte for SIGHASH_NONE (\"0x02\" pre-DF25, \"0x42\" at/post-DF25)\n"
+            "    \"SINGLE\": \"0x..\",              (string) hex byte for SIGHASH_SINGLE (\"0x03\" pre-DF25, \"0x43\" at/post-DF25)\n"
+            "    \"ALL_ANYONECANPAY\": \"0x..\",    (string) hex byte for SIGHASH_ALL | SIGHASH_ANYONECANPAY (\"0x81\" pre-DF25, \"0xc1\" at/post-DF25)\n"
+            "    \"NONE_ANYONECANPAY\": \"0x..\",   (string) hex byte for SIGHASH_NONE | SIGHASH_ANYONECANPAY (\"0x82\" pre-DF25, \"0xc2\" at/post-DF25)\n"
+            "    \"SINGLE_ANYONECANPAY\": \"0x..\", (string) hex byte for SIGHASH_SINGLE | SIGHASH_ANYONECANPAY (\"0x83\" pre-DF25, \"0xc3\" at/post-DF25)\n"
+            "    \"fork_id\": \"0x......\"          (string) 24-bit lowercase 0x-prefixed 6-hex-digit fork ID (\"0x000000\" pre-DF25)\n"
+            "  }\n"
+            "}\n"
+        },
+        RPCExamples{
+            HelpExampleCli("getsigninginfo", "")
+            + HelpExampleRpc("getsigninginfo", "")
+        },
+    }.Check(request);
+
+    if (auto res = GetRPCResultCache().TryGet(request)) return *res;
+
+    LOCK(cs_main);
+
+    const int tipHeight = ::ChainActive().Height();
+    const Consensus::Params& consensusParams = Params().GetConsensus();
+    UniValue obj = BuildSigningInfo(tipHeight, consensusParams);
+
+    return GetRPCResultCache().Set(request, obj);
+}
+
 /** Comparison function for sorting the getchaintips heads.  */
 struct CompareBlocksByHeight
 {
@@ -2631,6 +2697,7 @@ static const CRPCCommand commands[] =
 { //  category              name                      actor (function)         argNames
   //  --------------------- ------------------------  -----------------------  ----------
     { "blockchain",         "getblockchaininfo",      &getblockchaininfo,      {} },
+    { "blockchain",         "getsigninginfo",         &getsigninginfo,         {} },
     { "blockchain",         "getchaintxstats",        &getchaintxstats,        {"nblocks", "blockhash"} },
     { "blockchain",         "getblockstats",          &getblockstats,          {"hash_or_height", "stats"} },
     { "blockchain",         "getbestblockhash",       &getbestblockhash,       {} },
