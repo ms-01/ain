@@ -16,7 +16,7 @@ use log::{info, trace};
 use parking_lot::Mutex;
 
 use crate::{
-    backend::{BackendError, EVMBackend, Overlay, Vicinity},
+    backend::{BackendError, EVMBackend, Overlay, Vicinity, DF25_EVM_NONCE_OFFSET},
     block::INITIAL_BASE_FEE,
     blocktemplate::BlockTemplate,
     executor::{AinExecutor, ExecutorContext, TxResponse},
@@ -29,6 +29,18 @@ use crate::{
     weiamount::{try_from_satoshi, WeiAmount},
     Result,
 };
+
+pub(crate) fn check_df25_nonce_floor(tx_nonce: U256, df25_active: bool) -> Result<()> {
+    if df25_active && tx_nonce < U256::from(DF25_EVM_NONCE_OFFSET) {
+        return Err(format_err!(
+            "nonce below DF25 minimum offset: signed_tx nonce {}, minimum {}",
+            tx_nonce,
+            DF25_EVM_NONCE_OFFSET
+        )
+        .into());
+    }
+    Ok(())
+}
 
 pub type XHash = [u8; 32];
 pub type XAddress = [u8; 20];
@@ -157,6 +169,15 @@ impl EVMCoreService {
         tx: &str,
         template: &BlockTemplate,
     ) -> Result<ValidateTxInfo> {
+        self.validate_raw_tx_with_df25(tx, template, template.backend.is_df25_active())
+    }
+
+    pub(crate) unsafe fn validate_raw_tx_with_df25(
+        &self,
+        tx: &str,
+        template: &BlockTemplate,
+        df25_active: bool,
+    ) -> Result<ValidateTxInfo> {
         trace!("[validate_raw_tx] raw transaction : {:#?}", tx);
 
         let ValidateTxInfo {
@@ -224,7 +245,9 @@ impl EVMCoreService {
             return Err(format_err!("insufficient balance to pay fees").into());
         }
 
-        let nonce = backend.get_nonce(&signed_tx.sender);
+        check_df25_nonce_floor(signed_tx.nonce(), df25_active)?;
+
+        let nonce = backend.get_nonce_with_df25(&signed_tx.sender, df25_active);
         trace!(
             "[validate_raw_tx] signed_tx nonce : {:#?}",
             signed_tx.nonce()
@@ -292,6 +315,21 @@ impl EVMCoreService {
         tx: &str,
         template: &BlockTemplate,
         context: TransferDomainTxInfo,
+    ) -> Result<ValidateTxInfo> {
+        self.validate_raw_transferdomain_tx_with_df25(
+            tx,
+            template,
+            context,
+            template.backend.is_df25_active(),
+        )
+    }
+
+    pub(crate) unsafe fn validate_raw_transferdomain_tx_with_df25(
+        &self,
+        tx: &str,
+        template: &BlockTemplate,
+        context: TransferDomainTxInfo,
+        df25_active: bool,
     ) -> Result<ValidateTxInfo> {
         trace!(
             "[validate_raw_transferdomain_tx] raw transaction : {:#?}",
@@ -485,7 +523,9 @@ impl EVMCoreService {
 
         let backend = &template.backend;
 
-        let nonce = backend.get_nonce(&signed_tx.sender);
+        check_df25_nonce_floor(signed_tx.nonce(), df25_active)?;
+
+        let nonce = backend.get_nonce_with_df25(&signed_tx.sender, df25_active);
         trace!(
             "[validate_raw_transferdomain_tx] signed_tx.sender : {:#?}",
             signed_tx.sender
@@ -626,10 +666,39 @@ impl EVMCoreService {
         Ok(balance)
     }
 
-    pub fn get_nonce(&self, address: H160, state_root: H256) -> Result<U256> {
-        let backend = self.get_backend(state_root)?;
-        let nonce = backend.get_nonce(&address);
-        Ok(nonce)
+    pub fn get_nonce(
+        &self,
+        address: H160,
+        state_root: H256,
+        dvm_block: Option<u64>,
+    ) -> Result<U256> {
+        let backend = EVMBackend::from_root(
+            state_root,
+            Arc::clone(&self.trie_store),
+            Arc::clone(&self.storage),
+            Vicinity {
+                dvm_block,
+                ..Vicinity::default()
+            },
+            None,
+        )?;
+        Ok(backend.get_nonce(&address))
+    }
+
+    pub(crate) fn get_nonce_with_df25(
+        &self,
+        address: H160,
+        state_root: H256,
+        df25_active: bool,
+    ) -> Result<U256> {
+        let backend = EVMBackend::from_root(
+            state_root,
+            Arc::clone(&self.trie_store),
+            Arc::clone(&self.storage),
+            Vicinity::default(),
+            None,
+        )?;
+        Ok(backend.get_nonce_with_df25(&address, df25_active))
     }
 
     pub fn get_latest_block_backend(&self) -> Result<EVMBackend> {
@@ -660,7 +729,19 @@ impl EVMCoreService {
     // Note that backend instance returned is only suitable for getting state information,
     // and unsuitable for EVM execution.
     pub fn get_backend(&self, state_root: H256) -> Result<EVMBackend> {
-        trace!("[get_backend] state_root : {:#x}", state_root);
+        self.get_backend_at_dvm_block(state_root, None)
+    }
+
+    pub fn get_backend_at_dvm_block(
+        &self,
+        state_root: H256,
+        dvm_block: Option<u64>,
+    ) -> Result<EVMBackend> {
+        trace!(
+            "[get_backend_at_dvm_block] state_root : {:#x}, dvm_block : {:?}",
+            state_root,
+            dvm_block
+        );
         EVMBackend::from_root(
             state_root,
             Arc::clone(&self.trie_store),
@@ -669,6 +750,7 @@ impl EVMCoreService {
                 block_gas_limit: U256::from(
                     ain_cpp_imports::get_attribute_values(None).block_gas_limit,
                 ),
+                dvm_block,
                 ..Vicinity::default()
             },
             None,
@@ -726,11 +808,30 @@ impl EVMCoreService {
     }
 
     pub fn get_next_account_nonce(&self, address: H160, state_root: H256) -> Result<U256> {
-        let state_root_nonce = self.get_nonce(address, state_root)?;
+        let df25_active = ain_cpp_imports::is_df25_active_for_next_block();
+        self.get_next_account_nonce_with_df25(address, state_root, df25_active)
+    }
+
+    pub(crate) fn get_next_account_nonce_with_df25(
+        &self,
+        address: H160,
+        state_root: H256,
+        df25_active: bool,
+    ) -> Result<U256> {
+        let state_root_nonce = self.get_nonce_with_df25(address, state_root, df25_active)?;
         let mut nonce_store = self.nonce_store.lock();
         match nonce_store.entry(address) {
             std::collections::hash_map::Entry::Vacant(_) => Ok(state_root_nonce),
-            std::collections::hash_map::Entry::Occupied(e) => {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if df25_active {
+                    let min_nonce = U256::from(DF25_EVM_NONCE_OFFSET);
+                    e.get_mut().retain(|nonce| *nonce >= min_nonce);
+                    if e.get().is_empty() {
+                        e.remove();
+                        return Ok(state_root_nonce);
+                    }
+                }
+
                 let nonce_set = e.get();
                 if !nonce_set.contains(&state_root_nonce) {
                     return Ok(state_root_nonce);
@@ -900,7 +1001,7 @@ mod tests {
         use evm::backend::Basic;
 
         use crate::{
-            backend::{EVMBackend, Vicinity},
+            backend::{EVMBackend, Vicinity, DF25_EVM_NONCE_OFFSET},
             block::INITIAL_BASE_FEE,
             blocktemplate::BlockTemplate,
             core::{EVMCoreService, TransferDomainTxInfo},
@@ -1185,6 +1286,308 @@ mod tests {
                 )
                 .unwrap();
             assert!(unsafe { core.validate_raw_transferdomain_tx(&raw_native, &template, ctx_native()) }.is_err());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn validate_raw_tx_df25_nonce_floor_and_offset() {
+            let (_guard, core, mut template, dir) = make_core_and_template(30_000_000);
+            let to = TransactionAction::Call(H160::from_low_u64_be(0x1234));
+            let fund = INITIAL_BASE_FEE * U256::from(100_000u64);
+
+            // Helper to fund a sender with a given raw nonce
+            let fund_sender = |template: &mut BlockTemplate, sender: H160, raw_nonce: u64| {
+                template
+                    .backend
+                    .apply(
+                        sender,
+                        Some(Basic {
+                            balance: fund,
+                            nonce: U256::from(raw_nonce),
+                        }),
+                        None,
+                        Vec::new(),
+                        false,
+                    )
+                    .unwrap();
+            };
+
+            // Pre-DF25 (df25_active = false): nonce 0 (fresh EOA) and nonce 5 (raw nonce 5) succeed
+            let (raw_0, signed_0) = encode_legacy_tx(0, INITIAL_BASE_FEE, 21_000, to, U256::zero(), vec![]);
+            fund_sender(&mut template, signed_0.sender, 0);
+            assert!(unsafe { core.validate_raw_tx_with_df25(&raw_0, &template, false) }.is_ok());
+
+            let (raw_5, signed_5) = encode_legacy_tx(5, INITIAL_BASE_FEE, 21_000, to, U256::zero(), vec![]);
+            fund_sender(&mut template, signed_5.sender, 5);
+            assert!(unsafe { core.validate_raw_tx_with_df25(&raw_5, &template, false) }.is_ok());
+
+            // Post-DF25 (df25_active = true): nonces 0, 5, and 999_999 are rejected by the DF25 floor
+            for low_nonce in [0u64, 5, DF25_EVM_NONCE_OFFSET - 1] {
+                let (raw_low, signed_low) =
+                    encode_legacy_tx(low_nonce, INITIAL_BASE_FEE, 21_000, to, U256::zero(), vec![]);
+                fund_sender(&mut template, signed_low.sender, low_nonce);
+                let err = unsafe { core.validate_raw_tx_with_df25(&raw_low, &template, true) }
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("nonce below DF25 minimum offset"),
+                    "expected DF25 floor error for nonce {low_nonce}, got: {err}"
+                );
+            }
+
+            // Post-DF25: fresh EOA (raw nonce 0) accepts nonce = 1_000_000
+            let (raw_offset_0, signed_offset_0) = encode_legacy_tx(
+                DF25_EVM_NONCE_OFFSET,
+                INITIAL_BASE_FEE,
+                21_000,
+                to,
+                U256::zero(),
+                vec![],
+            );
+            fund_sender(&mut template, signed_offset_0.sender, 0);
+            assert!(
+                unsafe { core.validate_raw_tx_with_df25(&raw_offset_0, &template, true) }.is_ok()
+            );
+
+            // Post-DF25: account with raw nonce 5 accepts 1_000_005 and rejects 1_000_004 with "invalid nonce"
+            let (raw_offset_5, signed_offset_5) = encode_legacy_tx(
+                DF25_EVM_NONCE_OFFSET + 5,
+                INITIAL_BASE_FEE,
+                21_000,
+                to,
+                U256::zero(),
+                vec![],
+            );
+            fund_sender(&mut template, signed_offset_5.sender, 5);
+            assert!(
+                unsafe { core.validate_raw_tx_with_df25(&raw_offset_5, &template, true) }.is_ok()
+            );
+
+            let (raw_offset_4, signed_offset_4) = encode_legacy_tx(
+                DF25_EVM_NONCE_OFFSET + 4,
+                INITIAL_BASE_FEE,
+                21_000,
+                to,
+                U256::zero(),
+                vec![],
+            );
+            fund_sender(&mut template, signed_offset_4.sender, 5);
+            let err = unsafe { core.validate_raw_tx_with_df25(&raw_offset_4, &template, true) }
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("invalid nonce"),
+                "expected invalid nonce error, got: {err}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn validate_raw_transferdomain_tx_df25_nonce_floor_and_offset() {
+            let (_guard, core, mut template, dir) = make_core_and_template(30_000_000);
+            let td_addr = get_transfer_domain_contract().fixed_address;
+            let to_addr = H160::from_low_u64_be(0xabcd);
+            let amount_sat: u64 = 100_000_000;
+            let amount_wei = try_from_satoshi(U256::from(amount_sat)).unwrap().0;
+
+            let native_fn = get_transferdomain_native_transfer_function();
+            let native_input = native_fn
+                .encode_input(&[
+                    ethabi::Token::Address(td_addr),
+                    ethabi::Token::Address(to_addr),
+                    ethabi::Token::Uint(amount_wei),
+                    ethabi::Token::String("df1qtest".into()),
+                ])
+                .unwrap();
+
+            let make_td = |nonce: u64| {
+                let (raw, signed) = encode_legacy_tx(
+                    nonce,
+                    U256::zero(),
+                    0,
+                    TransactionAction::Call(td_addr),
+                    U256::zero(),
+                    native_input.clone(),
+                );
+                let ctx = TransferDomainTxInfo {
+                    from: signed.sender.0,
+                    to: to_addr.0,
+                    native_address: "df1qtest".into(),
+                    direction: true,
+                    value: amount_sat,
+                    token_id: 0,
+                };
+                (raw, signed.sender, ctx)
+            };
+
+            // Pre-DF25 accepts nonce 0
+            let (raw_0, _, ctx_0) = make_td(0);
+            assert!(
+                unsafe { core.validate_raw_transferdomain_tx_with_df25(&raw_0, &template, ctx_0, false) }
+                    .is_ok()
+            );
+
+            // Post-DF25 rejects nonce 0 and 999_999 with DF25 minimum offset error
+            for low_nonce in [0u64, DF25_EVM_NONCE_OFFSET - 1] {
+                let (raw_low, _, ctx_low) = make_td(low_nonce);
+                let err = unsafe {
+                    core.validate_raw_transferdomain_tx_with_df25(&raw_low, &template, ctx_low, true)
+                }
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.contains("nonce below DF25 minimum offset"),
+                    "expected DF25 floor error for nonce {low_nonce}, got: {err}"
+                );
+            }
+
+            // Post-DF25 accepts nonce 1_000_000 for fresh EOA
+            let (raw_offset_0, _, ctx_offset_0) = make_td(DF25_EVM_NONCE_OFFSET);
+            assert!(
+                unsafe {
+                    core.validate_raw_transferdomain_tx_with_df25(
+                        &raw_offset_0,
+                        &template,
+                        ctx_offset_0,
+                        true,
+                    )
+                }
+                .is_ok()
+            );
+
+            // Post-DF25: raw nonce 2 accepts 1_000_002 and rejects 1_000_001 with "Invalid nonce"
+            let (raw_offset_2, sender_2, ctx_offset_2) = make_td(DF25_EVM_NONCE_OFFSET + 2);
+            template
+                .backend
+                .apply(
+                    sender_2,
+                    Some(Basic {
+                        balance: U256::zero(),
+                        nonce: U256::from(2),
+                    }),
+                    None,
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+            assert!(
+                unsafe {
+                    core.validate_raw_transferdomain_tx_with_df25(
+                        &raw_offset_2,
+                        &template,
+                        ctx_offset_2,
+                        true,
+                    )
+                }
+                .is_ok()
+            );
+
+            let (raw_offset_1, sender_1, ctx_offset_1) = make_td(DF25_EVM_NONCE_OFFSET + 1);
+            template
+                .backend
+                .apply(
+                    sender_1,
+                    Some(Basic {
+                        balance: U256::zero(),
+                        nonce: U256::from(2),
+                    }),
+                    None,
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+            let err = unsafe {
+                core.validate_raw_transferdomain_tx_with_df25(
+                    &raw_offset_1,
+                    &template,
+                    ctx_offset_1,
+                    true,
+                )
+            }
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("Invalid nonce"),
+                "expected Invalid nonce error, got: {err}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn get_next_account_nonce_df25_boundary_and_reorg_hygiene() {
+            let (_guard, core, mut template, dir) = make_core_and_template(30_000_000);
+            let fresh_addr = H160::from_low_u64_be(0x1111);
+            let existing_addr = H160::from_low_u64_be(0x2222);
+
+            // Fresh EOA on GENESIS_STATE_ROOT
+            assert_eq!(
+                core.get_next_account_nonce_with_df25(fresh_addr, GENESIS_STATE_ROOT, false)
+                    .unwrap(),
+                U256::zero()
+            );
+            assert_eq!(
+                core.get_next_account_nonce_with_df25(fresh_addr, GENESIS_STATE_ROOT, true)
+                    .unwrap(),
+                U256::from(DF25_EVM_NONCE_OFFSET)
+            );
+
+            // Commit an account with raw nonce 5
+            template
+                .backend
+                .apply(
+                    existing_addr,
+                    Some(Basic {
+                        balance: U256::from(1000),
+                        nonce: U256::from(5),
+                    }),
+                    None,
+                    Vec::new(),
+                    false,
+                )
+                .unwrap();
+            let state_root = template.backend.commit(false).unwrap();
+
+            // Pre-DF25 cached nonces increment normally
+            assert!(core.store_account_nonce(existing_addr, U256::from(5)));
+            assert!(core.store_account_nonce(existing_addr, U256::from(6)));
+            assert_eq!(
+                core.get_next_account_nonce_with_df25(existing_addr, state_root, false)
+                    .unwrap(),
+                U256::from(7)
+            );
+
+            // Crossing into DF25 prunes stale pre-DF25 cached nonces and returns offset nonce
+            assert_eq!(
+                core.get_next_account_nonce_with_df25(existing_addr, state_root, true)
+                    .unwrap(),
+                U256::from(DF25_EVM_NONCE_OFFSET + 5)
+            );
+
+            // Post-DF25 cached nonces increment cleanly
+            assert!(core.store_account_nonce(
+                existing_addr,
+                U256::from(DF25_EVM_NONCE_OFFSET + 5)
+            ));
+            assert!(core.store_account_nonce(
+                existing_addr,
+                U256::from(DF25_EVM_NONCE_OFFSET + 6)
+            ));
+            assert_eq!(
+                core.get_next_account_nonce_with_df25(existing_addr, state_root, true)
+                    .unwrap(),
+                U256::from(DF25_EVM_NONCE_OFFSET + 7)
+            );
+
+            // Reorg clears nonce_store and restores clean pre-DF25 state
+            core.clear_account_nonce();
+            assert_eq!(
+                core.get_next_account_nonce_with_df25(existing_addr, state_root, false)
+                    .unwrap(),
+                U256::from(5)
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         }

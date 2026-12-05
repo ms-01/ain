@@ -642,15 +642,14 @@ void CTxMemPool::resetAccountsView() {
  * transactions that were accepted under the legacy rules are not valid under
  * the strict rules anymore.
  *
- * The DF25 rules (the EVM modexp gas cost and the EIP-2929 access cost of the
- * first access to a precompile address) change the *execution* gas of an EVM
- * transaction, not its acceptance: EVM transactions skip the consensus input
- * check of the mempool (`Consensus::CheckTxInputs` returns early for them),
- * so no transaction can become unacceptable because of them.  A transaction
- * that needs more gas after the activation is still valid, it simply runs out
- * of gas when it is executed - exactly like in go-ethereum across an EIP-2929
- * activation.  The entry is nevertheless kept, so that the accounts view is
- * rebuilt consistently across the activation boundary.
+ * The DF25 rules include both execution gas changes (EVM modexp gas cost and
+ * EIP-2929 access cost for the first access to a precompile address) and the
+ * lazy EVM EOA nonce offset (DF25_EVM_NONCE_OFFSET = 1_000_000). While the
+ * gas-cost changes only affect execution gas, the DF25 nonce offset does
+ * invalidate pre-DF25 EVM and TransferDomain transactions with nonce < 1_000_000.
+ * Keeping HeightCrossed(consensus.DF25Height, fromHeight, toHeight) ensures
+ * rebuildAccountsView() re-validates and evicts queued pre-DF25 EVM
+ * transactions across the DF25Height boundary.
  */
 static bool HeightCrossed(int activation, int fromHeight, int toHeight) {
     if (activation == std::numeric_limits<int>::max()) {
