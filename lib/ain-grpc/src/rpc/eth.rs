@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, convert::Into, str::FromStr, sync::Arc};
 
 use ain_cpp_imports::get_eth_priv_key;
 use ain_evm::{
+    backend::Vicinity,
     bytes::Bytes,
     core::EthCallArgs,
     evm::EVMServices,
@@ -780,10 +781,23 @@ impl MetachainRPCServer for MetachainRPCModule {
         trace!(target:"rpc", "Getting transaction count for address: {:?}", address);
         let resolved = resolve_block(&self.handler.storage, block_number)?;
         let block = resolved.committed();
+        let block_dvm_height = Vicinity::from(block.header.clone()).dvm_block;
+        let dvm_block = match block_number {
+            None | Some(BlockNumber::Latest | BlockNumber::Pending) => {
+                let df25_active = ain_cpp_imports::is_df25_active_for_next_block();
+                let df25_height = if df25_active {
+                    ain_cpp_imports::get_df25_height()
+                } else {
+                    u64::MAX
+                };
+                resolve_nonce_dvm_block(block_number, block_dvm_height, df25_active, df25_height)
+            }
+            _ => resolve_nonce_dvm_block(block_number, block_dvm_height, false, u64::MAX),
+        };
         let nonce = self
             .handler
             .core
-            .get_nonce(address, block.header.state_root)
+            .get_nonce(address, block.header.state_root, dvm_block)
             .map_err(to_custom_err)?;
 
         // The pending nonce is the committed nonce plus the number of the
@@ -1377,9 +1391,36 @@ fn sign(address: H160, message: TransactionMessage) -> RpcResult<TransactionV2> 
     }
 }
 
+fn resolve_nonce_dvm_block(
+    block_number: Option<BlockNumber>,
+    block_dvm_height: Option<u64>,
+    df25_active_for_next_block: bool,
+    df25_height: u64,
+) -> Option<u64> {
+    match block_number {
+        None | Some(BlockNumber::Latest | BlockNumber::Pending) => {
+            if df25_active_for_next_block {
+                Some(block_dvm_height.map_or(df25_height, |h| h.max(df25_height)))
+            } else {
+                block_dvm_height
+            }
+        }
+        Some(
+            BlockNumber::Num(_)
+            | BlockNumber::Earliest
+            | BlockNumber::Hash { .. }
+            | BlockNumber::Safe
+            | BlockNumber::Finalized,
+        ) => block_dvm_height,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::signature_v;
+    use ethereum_types::H256;
+
+    use super::{resolve_nonce_dvm_block, signature_v};
+    use crate::block::BlockNumber;
 
     #[test]
     fn signature_v_uses_the_pre_eip155_encoding_without_a_chain_id() {
@@ -1395,5 +1436,80 @@ mod tests {
         assert_eq!(signature_v(1, Some(1)), 38);
         assert_eq!(signature_v(0, Some(1127)), 2289);
         assert_eq!(signature_v(1, Some(1127)), 2290);
+    }
+
+    #[test]
+    fn resolve_nonce_dvm_block_handles_latest_pending_and_historical_selectors() {
+        let df25_height = 100;
+
+        // Pre-DF25 (tip < DF25Height - 1): latest/pending/None keep block's DVM height
+        for selector in [None, Some(BlockNumber::Latest), Some(BlockNumber::Pending)] {
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, Some(98), false, df25_height),
+                Some(98)
+            );
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, None, false, df25_height),
+                None
+            );
+        }
+
+        // Boundary (tip == DF25Height - 1): latest/pending/None promote to DF25Height
+        for selector in [None, Some(BlockNumber::Latest), Some(BlockNumber::Pending)] {
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, Some(99), true, df25_height),
+                Some(df25_height)
+            );
+            // Even when the latest EVM block is older than tip (DVM-only blocks at tip)
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, Some(95), true, df25_height),
+                Some(df25_height)
+            );
+            // Even if header lacked DFI extra_data
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, None, true, df25_height),
+                Some(df25_height)
+            );
+        }
+
+        // Post-DF25 (tip >= DF25Height): preserves block_dvm_height >= df25_height
+        for selector in [None, Some(BlockNumber::Latest), Some(BlockNumber::Pending)] {
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, Some(105), true, df25_height),
+                Some(105)
+            );
+        }
+
+        // Historical selectors always return the block's own DVM height even post-DF25
+        let historical_selectors = [
+            Some(BlockNumber::Num(50)),
+            Some(BlockNumber::Earliest),
+            Some(BlockNumber::Hash {
+                hash: H256::zero(),
+                require_canonical: false,
+            }),
+            Some(BlockNumber::Safe),
+            Some(BlockNumber::Finalized),
+        ];
+        for selector in historical_selectors {
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, Some(50), true, df25_height),
+                Some(50)
+            );
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, Some(105), true, df25_height),
+                Some(105)
+            );
+            assert_eq!(
+                resolve_nonce_dvm_block(selector, None, true, df25_height),
+                None
+            );
+        }
+
+        // DF25 disabled (u64::MAX)
+        assert_eq!(
+            resolve_nonce_dvm_block(Some(BlockNumber::Latest), Some(999), false, u64::MAX),
+            Some(999)
+        );
     }
 }
