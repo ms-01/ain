@@ -4354,6 +4354,21 @@ bool EnforceMNVersionGate(CValidationState &state,
     return ::ChainstateActive().EnforceMNVersionGate(state, chainparams, fAllowRewind, nRewound);
 }
 
+std::string FormatMNVersionGateInitError(const CValidationState &state) {
+    const std::string &reason = state.GetRejectReason();
+    if (reason == "gate-rewind-disabled" || reason == "gate-rewind-no-data") {
+        return strprintf(
+            "The chain could not be brought in line with the masternode version gate: %s. "
+            "The node stops here so that it does not run on the old chain.",
+            FormatStateMessage(state));
+    }
+    return strprintf(
+        "The chain could not be brought in line with the masternode version gate: %s. "
+        "The node stops here so that it does not run on the old chain. "
+        "If the error repeats, restart with -reindex",
+        FormatStateMessage(state));
+}
+
 void CChainState::ResetBlockFailureFlags(CBlockIndex *pindex) {
     AssertLockHeld(cs_main);
 

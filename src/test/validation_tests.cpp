@@ -550,6 +550,10 @@ BOOST_AUTO_TEST_CASE(enforce_mn_version_gate_preflight_fail_closed)
         BOOST_CHECK_EQUAL(blocks[3].nStatus & BLOCK_FAILED_MASK, 0);
         BOOST_CHECK_EQUAL(blocks[4].nStatus & BLOCK_FAILED_MASK, 0);
         BOOST_CHECK_EQUAL(blocks[5].nStatus & BLOCK_FAILED_MASK, 0);
+        const std::string initErr = FormatMNVersionGateInitError(state);
+        BOOST_CHECK(initErr.find("gate-rewind-disabled") != std::string::npos);
+        BOOST_CHECK(initErr.find("Remove -autoreset=0") != std::string::npos);
+        BOOST_CHECK(initErr.find("-reindex") == std::string::npos);
     }
 
     // 2. Missing BLOCK_HAVE_UNDO on a block in the rewind range must fail closed with "gate-rewind-no-data".
@@ -562,6 +566,10 @@ BOOST_AUTO_TEST_CASE(enforce_mn_version_gate_preflight_fail_closed)
         BOOST_CHECK_EQUAL(nRewound, 0);
         BOOST_CHECK_EQUAL(cs.m_chain.Height(), 4);
         BOOST_CHECK_EQUAL(blocks[5].nStatus & BLOCK_FAILED_MASK, 0);
+        const std::string initErr = FormatMNVersionGateInitError(state);
+        BOOST_CHECK(initErr.find("gate-rewind-no-data") != std::string::npos);
+        BOOST_CHECK(initErr.find("Sync again from an upgraded node") != std::string::npos);
+        BOOST_CHECK(initErr.find("-reindex") == std::string::npos);
         blocks[3].nStatus |= BLOCK_HAVE_UNDO;
     }
 
@@ -575,12 +583,55 @@ BOOST_AUTO_TEST_CASE(enforce_mn_version_gate_preflight_fail_closed)
         BOOST_CHECK_EQUAL(nRewound, 0);
         BOOST_CHECK_EQUAL(cs.m_chain.Height(), 4);
         BOOST_CHECK_EQUAL(blocks[5].nStatus & BLOCK_FAILED_MASK, 0);
+        const std::string initErr = FormatMNVersionGateInitError(state);
+        BOOST_CHECK(initErr.find("gate-rewind-no-data") != std::string::npos);
+        BOOST_CHECK(initErr.find("-reindex") == std::string::npos);
         blocks[4].nStatus |= BLOCK_HAVE_DATA;
     }
 
     {
         LOCK(cs_main);
         blockman.m_block_index.clear();
+    }
+}
+
+BOOST_AUTO_TEST_CASE(format_mn_version_gate_init_error)
+{
+    {
+        CValidationState state;
+        state.Invalid(ValidationInvalidReason::CONSENSUS, false, "gate-rewind-disabled",
+                      "Remove -autoreset=0 to rewind to height 10");
+        const std::string msg = FormatMNVersionGateInitError(state);
+        BOOST_CHECK(msg.find("gate-rewind-disabled") != std::string::npos);
+        BOOST_CHECK(msg.find("Remove -autoreset=0") != std::string::npos);
+        BOOST_CHECK(msg.find("-reindex") == std::string::npos);
+    }
+
+    {
+        CValidationState state;
+        state.Invalid(ValidationInvalidReason::CONSENSUS, false, "gate-rewind-no-data",
+                      "Sync again from an upgraded node");
+        const std::string msg = FormatMNVersionGateInitError(state);
+        BOOST_CHECK(msg.find("gate-rewind-no-data") != std::string::npos);
+        BOOST_CHECK(msg.find("Sync again from an upgraded node") != std::string::npos);
+        BOOST_CHECK(msg.find("-reindex") == std::string::npos);
+    }
+
+    {
+        CValidationState state;
+        state.Invalid(ValidationInvalidReason::CONSENSUS, false, "gate-rewind-failed",
+                      "InvalidateBlock stopped early");
+        const std::string msg = FormatMNVersionGateInitError(state);
+        BOOST_CHECK(msg.find("gate-rewind-failed") != std::string::npos);
+        BOOST_CHECK(msg.find("-reindex") != std::string::npos);
+    }
+
+    {
+        CValidationState state;
+        state.Error("flush-state-failed");
+        const std::string msg = FormatMNVersionGateInitError(state);
+        BOOST_CHECK(msg.find("flush-state-failed") != std::string::npos);
+        BOOST_CHECK(msg.find("-reindex") != std::string::npos);
     }
 }
 

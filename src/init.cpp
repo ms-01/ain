@@ -2500,11 +2500,7 @@ bool AppInitMain(InitInterfaces& interfaces)
                 LogPrintf("Shutdown requested. Exiting.\n");
                 return false;
             }
-            return InitError(strprintf(
-                "The chain could not be brought in line with the masternode version gate: %s. "
-                "The node stops here so that it does not run on the old chain. "
-                "If the error repeats, restart with -reindex",
-                FormatStateMessage(gateState)));
+            return InitError(FormatMNVersionGateInitError(gateState));
         }
         if (nRewound > 0) {
             {
