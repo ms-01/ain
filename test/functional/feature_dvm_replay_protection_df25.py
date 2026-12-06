@@ -192,7 +192,7 @@ class DvmReplayProtectionDF25Test(DefiTestFramework):
                 return u
         raise AssertionError("No suitable confirmed spendable UTXO found")
 
-    def _create_signed_raw_spend(self, node, utxo, sighash_type=None, expect_complete=True):
+    def _create_signed_raw_spend(self, node, utxo, sighash_type=None, expect_complete=True, expected_error_substr=None):
         dest = node.getnewaddress("", "legacy")
         amount = (utxo["amount"] - Decimal("0.001")).quantize(Decimal("0.00000001"))
         raw = node.createrawtransaction(
@@ -209,6 +209,11 @@ class DvmReplayProtectionDF25Test(DefiTestFramework):
                 "Signature hash type missing or not understood" in e.get("error", "")
                 for e in signed.get("errors", [])
             ), f"Expected sighash error in signrawtransactionwithwallet: {signed}"
+            if expected_error_substr is not None:
+                assert any(
+                    expected_error_substr in e.get("error", "")
+                    for e in signed.get("errors", [])
+                ), f"Expected '{expected_error_substr}' in signrawtransactionwithwallet errors: {signed}"
         return signed["hex"]
 
     def _setup_dftx_state(self):
@@ -474,9 +479,32 @@ class DvmReplayProtectionDF25Test(DefiTestFramework):
         utxo = self._get_first_utxo(node0)
         for sighash_type in LEGACY_SIGHASH_TYPES:
             legacy_hex = self._create_signed_raw_spend(
-                node0, utxo, sighash_type, expect_complete=False
+                node0, utxo, sighash_type, expect_complete=False, expected_error_substr="ALL|FORKID"
             )
             self._assert_mempool_sighash_rejected(node0, legacy_hex)
+
+        # Verify signrawtransactionwithkey also surfaces actionable FORKID guidance post-DF25
+        dest = node0.getnewaddress("", "legacy")
+        amount = (utxo["amount"] - Decimal("0.001")).quantize(Decimal("0.00000001"))
+        raw_withkey = node0.createrawtransaction(
+            [{"txid": utxo["txid"], "vout": utxo["vout"]}],
+            {dest: amount},
+        )
+        privkey = node0.dumpprivkey(utxo["address"])
+        prevtxs = [{
+            "txid": utxo["txid"],
+            "vout": utxo["vout"],
+            "scriptPubKey": utxo["scriptPubKey"],
+            "amount": utxo["amount"],
+        }]
+        signed_withkey = node0.signrawtransactionwithkey(raw_withkey, [privkey], prevtxs, "ALL")
+        assert_equal(signed_withkey["complete"], False)
+        assert any(
+            "Signature hash type missing or not understood" in e.get("error", "")
+            and "FORKID" in e.get("error", "")
+            and "ALL|FORKID" in e.get("error", "")
+            for e in signed_withkey.get("errors", [])
+        ), f"Expected actionable FORKID error in signrawtransactionwithkey: {signed_withkey}"
 
         # Reject Python-crafted legacy P2PKH and P2WPKH spends
         legacy_py_p2pkh = self._craft_python_p2pkh_spend(
