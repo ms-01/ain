@@ -875,8 +875,12 @@ BOOST_AUTO_TEST_CASE(tx_df25_forkid_matrix)
                         BOOST_CHECK_EQUAL(ok, expectedOk);
                         if (expectedOk) {
                             BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
-                        } else {
+                        } else if (verifyForkId || verifyStrictEnc) {
                             BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+                        } else {
+                            // Pre-DF25 block consensus (no DF25_FORKID, no STRICTENC): CheckSignatureEncoding
+                            // passes (matching v4.2.5), and ECDSA fails because DF25_FORK_ID is not mixed.
+                            BOOST_CHECK_EQUAL(err, SCRIPT_ERR_EVAL_FALSE);
                         }
                     }
                 }
@@ -957,11 +961,15 @@ BOOST_AUTO_TEST_CASE(tx_df25_forkid_matrix)
         const CTransaction tx(mtx);
         const PrecomputedTransactionData txdata(tx);
         for (bool verifyForkId : {false, true}) {
-            ScriptError err = SCRIPT_ERR_OK;
-            const unsigned int flags = commonFlags | (verifyForkId ? SCRIPT_VERIFY_DF25_FORKID : 0);
-            BOOST_CHECK(!VerifyScript(tx.vin[0].scriptSig, scriptPubKey, &tx.vin[0].scriptWitness, flags,
-                                      TransactionSignatureChecker(&tx, 0, inputAmount, txdata), &err));
-            BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+            for (bool verifyStrictEnc : {false, true}) {
+                ScriptError err = SCRIPT_ERR_OK;
+                const unsigned int flags = commonFlags |
+                                           (verifyForkId ? SCRIPT_VERIFY_DF25_FORKID : 0) |
+                                           (verifyStrictEnc ? SCRIPT_VERIFY_STRICTENC : 0);
+                BOOST_CHECK(!VerifyScript(tx.vin[0].scriptSig, scriptPubKey, &tx.vin[0].scriptWitness, flags,
+                                          TransactionSignatureChecker(&tx, 0, inputAmount, txdata), &err));
+                BOOST_CHECK_EQUAL(err, (verifyForkId || verifyStrictEnc) ? SCRIPT_ERR_SIG_HASHTYPE : SCRIPT_ERR_EVAL_FALSE);
+            }
         }
     }
 
@@ -976,6 +984,54 @@ BOOST_AUTO_TEST_CASE(tx_df25_forkid_matrix)
                 ToByteVector(ethPub),
             };
         }, commonFlags);
+    }
+
+    // 7. Pre-DF25 v4.2.5 consensus equivalence (no DF25_FORKID, no STRICTENC) for 0x41 sighash byte:
+    // (a) A failing OP_CHECKSIG OP_NOT branch with a valid BIP66 DER signature carrying 0x41 succeeds
+    //     without STRICTENC (matching v4.2.5), while STRICTENC rejects it with SCRIPT_ERR_SIG_HASHTYPE.
+    // (b) A signature signed with enableForkId=false and 0x41 verifies true without DF25_FORKID/STRICTENC,
+    //     fails with SCRIPT_ERR_SIG_HASHTYPE under STRICTENC, and fails ECDSA (SCRIPT_ERR_EVAL_FALSE) under DF25_FORKID.
+    {
+        const CScript scriptNot = CScript() << ToByteVector(pub1) << OP_CHECKSIG << OP_NOT;
+        CMutableTransaction mtxNot = makeTx();
+        // Post-DF25 signature (signed with DF25_FORK_ID) fails ECDSA pre-DF25, so OP_CHECKSIG OP_NOT pushes true.
+        mtxNot.vin[0].scriptSig = CScript() << signInput(key1, scriptNot, mtxNot, SIGHASH_ALL | SIGHASH_FORKID, SigVersion::BASE);
+        const CTransaction txNot(mtxNot);
+        const PrecomputedTransactionData txdataNot(txNot);
+
+        ScriptError err = SCRIPT_ERR_UNKNOWN_ERROR;
+        BOOST_CHECK(VerifyScript(txNot.vin[0].scriptSig, scriptNot, nullptr, commonFlags,
+                                 TransactionSignatureChecker(&txNot, 0, inputAmount, txdataNot), &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+
+        BOOST_CHECK(!VerifyScript(txNot.vin[0].scriptSig, scriptNot, nullptr, commonFlags | SCRIPT_VERIFY_STRICTENC,
+                                  TransactionSignatureChecker(&txNot, 0, inputAmount, txdataNot), &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+    }
+    {
+        const CScript scriptPubKey = GetScriptForDestination(PKHash(pub1));
+        CMutableTransaction mtxLegacy41 = makeTx();
+        const int hashType41 = SIGHASH_ALL | SIGHASH_FORKID;
+        const uint256 sighashNoForkId = SignatureHash(scriptPubKey, mtxLegacy41, 0, hashType41, inputAmount, SigVersion::BASE, nullptr, /*enableForkId=*/false);
+        std::vector<unsigned char> sigNoForkId;
+        BOOST_REQUIRE(key1.Sign(sighashNoForkId, sigNoForkId));
+        sigNoForkId.push_back(static_cast<unsigned char>(hashType41));
+        mtxLegacy41.vin[0].scriptSig = CScript() << sigNoForkId << ToByteVector(pub1);
+        const CTransaction txLegacy41(mtxLegacy41);
+        const PrecomputedTransactionData txdataLegacy41(txLegacy41);
+
+        ScriptError err = SCRIPT_ERR_UNKNOWN_ERROR;
+        BOOST_CHECK(VerifyScript(txLegacy41.vin[0].scriptSig, scriptPubKey, nullptr, commonFlags,
+                                 TransactionSignatureChecker(&txLegacy41, 0, inputAmount, txdataLegacy41), &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_OK);
+
+        BOOST_CHECK(!VerifyScript(txLegacy41.vin[0].scriptSig, scriptPubKey, nullptr, commonFlags | SCRIPT_VERIFY_STRICTENC,
+                                  TransactionSignatureChecker(&txLegacy41, 0, inputAmount, txdataLegacy41), &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
+
+        BOOST_CHECK(!VerifyScript(txLegacy41.vin[0].scriptSig, scriptPubKey, nullptr, commonFlags | SCRIPT_VERIFY_DF25_FORKID,
+                                  TransactionSignatureChecker(&txLegacy41, 0, inputAmount, txdataLegacy41), &err));
+        BOOST_CHECK_EQUAL(err, SCRIPT_ERR_EVAL_FALSE);
     }
 }
 

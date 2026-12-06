@@ -1719,7 +1719,7 @@ BOOST_AUTO_TEST_CASE(script_df25_forkid_encoding_and_sighash)
 
                     ScriptError err = SCRIPT_ERR_OK;
                     const bool ok = CheckSignatureEncoding(sig, flags, &err);
-                    const bool expectedOk = (withForkId == verifyForkId);
+                    const bool expectedOk = verifyForkId ? withForkId : (!verifyStrictEnc || !withForkId);
                     BOOST_CHECK_EQUAL(ok, expectedOk);
                     if (!expectedOk) {
                         BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
@@ -1730,8 +1730,9 @@ BOOST_AUTO_TEST_CASE(script_df25_forkid_encoding_and_sighash)
     }
 
     // Invalid sighash bytes (including 0x40, 0x44, 0x61, 0xC0, 0xFF) must be rejected with SCRIPT_ERR_SIG_HASHTYPE
-    // when SCRIPT_VERIFY_DF25_FORKID is set (even without SCRIPT_VERIFY_STRICTENC), and any byte with 0x40 set
-    // must also be rejected when SCRIPT_VERIFY_DF25_FORKID is clear (even without SCRIPT_VERIFY_STRICTENC).
+    // when SCRIPT_VERIFY_DF25_FORKID is set (even without SCRIPT_VERIFY_STRICTENC), and when
+    // SCRIPT_VERIFY_DF25_FORKID is clear they are only rejected when SCRIPT_VERIFY_STRICTENC is set
+    // (matching pre-DF25 v4.2.5 consensus behavior).
     const std::vector<unsigned char> invalidBytes = {0x00, 0x04, 0x40, 0x44, 0x61, 0x80, 0x84, 0xC0, 0xFF};
     for (unsigned char badByte : invalidBytes) {
         std::vector<unsigned char> sig = baseDerSig;
@@ -1747,11 +1748,11 @@ BOOST_AUTO_TEST_CASE(script_df25_forkid_encoding_and_sighash)
                 BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
             }
 
-            // With SCRIPT_VERIFY_DF25_FORKID clear: rejected whenever bit 0x40 is set OR STRICTENC is set.
+            // With SCRIPT_VERIFY_DF25_FORKID clear: rejected only when STRICTENC is set.
             {
                 ScriptError err = SCRIPT_ERR_OK;
                 const bool ok = CheckSignatureEncoding(sig, strictFlag, &err);
-                const bool expectReject = ((badByte & SIGHASH_FORKID) != 0) || verifyStrictEnc;
+                const bool expectReject = verifyStrictEnc;
                 BOOST_CHECK_EQUAL(ok, !expectReject);
                 if (expectReject) {
                     BOOST_CHECK_EQUAL(err, SCRIPT_ERR_SIG_HASHTYPE);
@@ -1783,7 +1784,9 @@ BOOST_AUTO_TEST_CASE(script_df25_forkid_encoding_and_sighash)
         for (int baseType : baseTypes) {
             const uint256 hashLegacy = SignatureHash(scriptCode, tx, 0, baseType, amount, sigversion, &txdata);
             const uint256 hashForkId = SignatureHash(scriptCode, tx, 0, baseType | SIGHASH_FORKID, amount, sigversion, &txdata);
+            const uint256 hashForkIdDisabled = SignatureHash(scriptCode, tx, 0, baseType | SIGHASH_FORKID, amount, sigversion, &txdata, /*enableForkId=*/false);
             BOOST_CHECK(hashLegacy != hashForkId);
+            BOOST_CHECK(hashForkId != hashForkIdDisabled);
 
             // Recompute explicitly with (DF25_FORK_ID << 8) mixed in (and compare with zero fork ID).
             const uint32_t expectedSerialized = static_cast<uint32_t>(baseType | SIGHASH_FORKID) | (DF25_FORK_ID << 8);
@@ -1816,6 +1819,7 @@ BOOST_AUTO_TEST_CASE(script_df25_forkid_encoding_and_sighash)
                 };
                 BOOST_CHECK_EQUAL(hashForkId, computeBip143(expectedSerialized));
                 BOOST_CHECK(hashForkId != computeBip143(zeroForkIdSerialized));
+                BOOST_CHECK_EQUAL(hashForkIdDisabled, computeBip143(zeroForkIdSerialized));
             } else {
                 // For BASE, passing an unmasked 32-bit int without SIGHASH_FORKID bit won't trigger
                 // DF25_FORK_ID mixing, while passing expectedSerialized directly does. Verify hashForkId
@@ -1839,7 +1843,9 @@ BOOST_AUTO_TEST_CASE(script_df25_forkid_encoding_and_sighash)
                     (tx.nVersion < CTransaction::TOKENS_MIN_VERSION ? SERIALIZE_TRANSACTION_NO_TOKENS : 0);
                 CHashWriter ssZero(SER_GETHASH, baseSerFlags);
                 ssZero << txCopy << zeroForkIdSerialized;
-                BOOST_CHECK(hashForkId != ssZero.GetHash());
+                const uint256 zeroForkIdHash = ssZero.GetHash();
+                BOOST_CHECK(hashForkId != zeroForkIdHash);
+                BOOST_CHECK_EQUAL(hashForkIdDisabled, zeroForkIdHash);
 
                 CHashWriter ssExpected(SER_GETHASH, baseSerFlags);
                 ssExpected << txCopy << expectedSerialized;
