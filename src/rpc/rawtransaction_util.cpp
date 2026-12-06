@@ -439,6 +439,10 @@ UniValue SignTransaction(CMutableTransaction& mtx, const UniValue& prevTxsUnival
             if (serror == SCRIPT_ERR_INVALID_STACK_OPERATION) {
                 // Unable to sign input and verification failed (possible attempt to partially sign).
                 TxInErrorToJSON(txin, vErrors, "Unable to sign input, invalid stack size (possibly missing key)");
+            } else if (serror == SCRIPT_ERR_SIG_HASHTYPE && Consensus::IsDF25Active(nextHeight, consensus) && !(nHashType & SIGHASH_FORKID)) {
+                TxInErrorToJSON(txin, vErrors, std::string(ScriptErrorString(serror)) + " (DF25 requires SIGHASH_FORKID, e.g. \"ALL|FORKID\", or omit sighashtype to use the height-aware default)");
+            } else if (serror == SCRIPT_ERR_SIG_HASHTYPE && !Consensus::IsDF25Active(nextHeight, consensus) && (nHashType & SIGHASH_FORKID)) {
+                TxInErrorToJSON(txin, vErrors, std::string(ScriptErrorString(serror)) + " (SIGHASH_FORKID is not valid before DF25 activation; use e.g. \"ALL\" or omit sighashtype to use the height-aware default)");
             } else {
                 TxInErrorToJSON(txin, vErrors, ScriptErrorString(serror));
             }

@@ -26,6 +26,15 @@ type Hasher = Blake2Hasher;
 
 pub const DF25_EVM_NONCE_OFFSET: u64 = 1_000_000;
 
+/// Computes the effective EVM nonce for an account, applying `DF25_EVM_NONCE_OFFSET`
+/// to EOAs once DF25 is active.
+///
+/// # Invariant
+/// EOA classification relies on `account.code_hash.is_zero()`, which holds because
+/// `EVMBackend::apply` initializes EOAs with `code_hash: H256::zero()` (rather than
+/// Ethereum's `keccak256("")` empty-code hash) and only computes a non-zero hash when
+/// `code` is `Some(...)`. Changing EOAs to store `keccak256("")` would silently disable
+/// `DF25_EVM_NONCE_OFFSET` for existing EOAs.
 pub(crate) fn effective_nonce_for_account(account: Option<&Account>, df25_active: bool) -> U256 {
     let raw = account.map(|a| a.nonce).unwrap_or_default();
     let is_eoa = account.map(|a| a.code_hash.is_zero()).unwrap_or(true);
@@ -202,6 +211,8 @@ impl EVMBackend {
             nonce: U256::zero(),
             balance: U256::zero(),
             storage_root: H256::zero(),
+            // Invariant: EOAs are stored with H256::zero() (not keccak256("")).
+            // effective_nonce_for_account relies on code_hash.is_zero() to distinguish EOAs from contracts.
             code_hash: H256::zero(),
         });
 

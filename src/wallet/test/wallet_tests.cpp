@@ -868,6 +868,11 @@ BOOST_FIXTURE_TEST_CASE(df25_wallet_and_rawtx_signing, TestChain100Setup)
         UniValue res_legacy = SignTransaction(mtx_legacy, {}, &keystore, coins, true, UniValue("ALL"));
         BOOST_CHECK(res_legacy["complete"].isFalse());
         BOOST_CHECK_EQUAL(extract_first_sig_sighash(mtx_legacy.vin[0].scriptSig), SIGHASH_ALL);
+        BOOST_REQUIRE(res_legacy["errors"].isArray() && !res_legacy["errors"].empty());
+        const std::string legacy_err = res_legacy["errors"][0]["error"].get_str();
+        BOOST_CHECK(legacy_err.find("Signature hash type missing or not understood") != std::string::npos);
+        BOOST_CHECK(legacy_err.find("FORKID") != std::string::npos);
+        BOOST_CHECK(legacy_err.find("ALL|FORKID") != std::string::npos);
 
         // SINGLE|FORKID with 2 inputs and 1 output signs input 0 and skips input 1
         CMutableTransaction mtx_single;
@@ -911,6 +916,11 @@ BOOST_FIXTURE_TEST_CASE(df25_wallet_and_rawtx_signing, TestChain100Setup)
         UniValue res_forkid_pre = SignTransaction(mtx_forkid_pre, {}, &keystore, coins, true, UniValue("ALL|FORKID"));
         BOOST_CHECK(res_forkid_pre["complete"].isFalse());
         BOOST_CHECK_EQUAL(extract_first_sig_sighash(mtx_forkid_pre.vin[0].scriptSig), SIGHASH_ALL | SIGHASH_FORKID);
+        BOOST_REQUIRE(res_forkid_pre["errors"].isArray() && !res_forkid_pre["errors"].empty());
+        const std::string forkid_pre_err = res_forkid_pre["errors"][0]["error"].get_str();
+        BOOST_CHECK(forkid_pre_err.find("Signature hash type missing or not understood") != std::string::npos);
+        BOOST_CHECK(forkid_pre_err.find("SIGHASH_FORKID") != std::string::npos);
+        BOOST_CHECK(forkid_pre_err.find("before DF25") != std::string::npos);
     }
 }
 

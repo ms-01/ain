@@ -1009,3 +1009,78 @@ fn test_df25_backend_nonce_offset_origin_scoping_and_no_double_offset() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_df25_eoa_zero_code_hash_invariant() {
+    let eoa = H160::from_low_u64_be(0x2001);
+    let contract = H160::from_low_u64_be(0x2002);
+
+    let (_guard, mut backend, trie_store, storage, dir) = new_backend(Vicinity::default());
+
+    let eoa_account = backend
+        .apply(
+            eoa,
+            Some(Basic {
+                balance: U256::from(100),
+                nonce: U256::from(3),
+            }),
+            None,
+            vec![],
+            false,
+        )
+        .unwrap();
+    assert!(
+        eoa_account.code_hash.is_zero(),
+        "EOAs created with code: None must have H256::zero() code_hash for DF25 nonce offset"
+    );
+    assert_eq!(
+        effective_nonce_for_account(Some(&eoa_account), true),
+        U256::from(DF25_EVM_NONCE_OFFSET + 3)
+    );
+
+    let contract_account = backend
+        .apply(
+            contract,
+            Some(Basic {
+                balance: U256::zero(),
+                nonce: U256::from(1),
+            }),
+            Some(vec![0x60, 0x00, 0x60, 0x00, 0xf3]),
+            vec![],
+            false,
+        )
+        .unwrap();
+    assert!(
+        !contract_account.code_hash.is_zero(),
+        "Contract accounts with deployed bytecode must have a non-zero code_hash"
+    );
+    assert_eq!(
+        effective_nonce_for_account(Some(&contract_account), true),
+        U256::from(1)
+    );
+
+    // Verify invariant persists across trie commit and restore
+    let root = backend.commit(false).unwrap();
+    let restored = EVMBackend::from_root(
+        root,
+        Arc::clone(&trie_store),
+        Arc::clone(&storage),
+        Vicinity::default(),
+        None,
+    )
+    .unwrap();
+    let restored_eoa = restored.get_account(&eoa).unwrap();
+    let restored_contract = restored.get_account(&contract).unwrap();
+    assert!(restored_eoa.code_hash.is_zero());
+    assert_eq!(
+        effective_nonce_for_account(Some(&restored_eoa), true),
+        U256::from(DF25_EVM_NONCE_OFFSET + 3)
+    );
+    assert!(!restored_contract.code_hash.is_zero());
+    assert_eq!(
+        effective_nonce_for_account(Some(&restored_contract), true),
+        U256::from(1)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
