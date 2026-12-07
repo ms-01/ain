@@ -246,6 +246,13 @@ mod ffi {
     ) -> bool {
         unimplemented!("{}", UNIMPL_MSG)
     }
+    pub fn previewMigrateTokensFromEVM(
+        _mnview_ptr: usize,
+        _old_amount: TokenAmount,
+        _new_amount: &mut TokenAmount,
+    ) -> bool {
+        unimplemented!("{}", UNIMPL_MSG)
+    }
     pub fn isSkippedTx(_tx_hash: [u8; 32]) -> bool {
         unimplemented!("{}", UNIMPL_MSG)
     }
@@ -516,6 +523,15 @@ pub fn split_tokens_from_evm(
     new_amount: &mut ffi::TokenAmount,
 ) -> bool {
     ffi::migrateTokensFromEVM(mnview_ptr, old_amount, new_amount)
+}
+
+/// Preview token split without mutating DVM state (used under DF25Height)
+pub fn preview_split_tokens_from_evm(
+    mnview_ptr: usize,
+    old_amount: ffi::TokenAmount,
+    new_amount: &mut ffi::TokenAmount,
+) -> bool {
+    ffi::previewMigrateTokensFromEVM(mnview_ptr, old_amount, new_amount)
 }
 
 pub fn is_skipped_tx(tx_hash: [u8; 32]) -> bool {

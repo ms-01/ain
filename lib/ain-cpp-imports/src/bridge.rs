@@ -136,6 +136,11 @@ pub mod ffi {
             old_amount: TokenAmount,
             new_amount: &mut TokenAmount,
         ) -> bool;
+        fn previewMigrateTokensFromEVM(
+            mnview_ptr: usize,
+            old_amount: TokenAmount,
+            new_amount: &mut TokenAmount,
+        ) -> bool;
         fn isSkippedTx(tx_hash: [u8; 32]) -> bool;
     }
 }

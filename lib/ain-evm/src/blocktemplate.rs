@@ -264,6 +264,7 @@ mod tests {
                     logs_bloom: Bloom::default(),
                     gas_used: U256::from(21_000u64),
                     gas_fees: U256::from(100),
+                    token_migrations: Vec::new(),
                 },
                 hash1,
             )
@@ -278,6 +279,7 @@ mod tests {
                     logs_bloom: bloom2,
                     gas_used: U256::from(30_000u64),
                     gas_fees: U256::from(200),
+                    token_migrations: Vec::new(),
                 },
                 hash2,
             )
@@ -304,6 +306,7 @@ mod tests {
                 logs_bloom: Bloom::default(),
                 gas_used: U256::MAX,
                 gas_fees: U256::zero(),
+                token_migrations: Vec::new(),
             },
             [3u8; 32],
         );
