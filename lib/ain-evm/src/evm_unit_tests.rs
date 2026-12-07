@@ -1084,3 +1084,87 @@ fn test_df25_eoa_zero_code_hash_invariant() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn execute_tx_rejects_malformed_transferdomain_and_dst20_bridge_without_panic() {
+    use crate::transaction::system::{DST20Data, ExecuteTx, SystemTx, TransferDomainData};
+
+    let (_guard, mut backend, _trie_store, _storage, dir) = new_backend(Vicinity::default());
+    let mut executor = AinExecutor::new(&mut backend);
+
+    let make_signed = |action: TransactionAction, input: Vec<u8>| -> Box<SignedTx> {
+        let tx = TransactionV2::Legacy(LegacyTransaction {
+            nonce: U256::zero(),
+            gas_price: U256::zero(),
+            gas_limit: U256::zero(),
+            action,
+            value: U256::zero(),
+            input,
+            signature: TransactionSignature::new(27, LOWER_H256, LOWER_H256).unwrap(),
+        });
+        Box::new(SignedTx::try_from(tx).expect("valid signed tx"))
+    };
+
+    // 1. SystemTx::TransferDomain with TransactionAction::Create (to() == None)
+    let tx_no_to = make_signed(TransactionAction::Create, vec![0u8; 100]);
+    let err = executor
+        .execute_tx(
+            ExecuteTx::SystemTx(SystemTx::TransferDomain(TransferDomainData {
+                signed_tx: tx_no_to,
+                direction: TransferDirection::EvmIn,
+            })),
+            U256::zero(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Transfer domain missing recipient address"),
+        "expected missing recipient error, got: {err}"
+    );
+
+    // 2. SystemTx::TransferDomain with short calldata (< 100 bytes)
+    let tx_short_td = make_signed(
+        TransactionAction::Call(H160::from_low_u64_be(0x1234)),
+        vec![0u8; 99],
+    );
+    let err = executor
+        .execute_tx(
+            ExecuteTx::SystemTx(SystemTx::TransferDomain(TransferDomainData {
+                signed_tx: tx_short_td,
+                direction: TransferDirection::EvmIn,
+            })),
+            U256::zero(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Transfer domain calldata too short"),
+        "expected Transfer domain short calldata error, got: {err}"
+    );
+
+    // 3. SystemTx::DST20Bridge with short calldata (< 132 bytes)
+    let tx_short_dst20 = make_signed(
+        TransactionAction::Call(H160::from_low_u64_be(0x1234)),
+        vec![0u8; 131],
+    );
+    let err = executor
+        .execute_tx(
+            ExecuteTx::SystemTx(SystemTx::DST20Bridge(DST20Data {
+                signed_tx: tx_short_dst20,
+                contract_address: H160::from_low_u64_be(0x5678),
+                direction: TransferDirection::EvmIn,
+            })),
+            U256::zero(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("DST20Bridge calldata too short"),
+        "expected DST20Bridge short calldata error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

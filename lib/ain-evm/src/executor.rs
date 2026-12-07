@@ -347,9 +347,17 @@ impl<'backend> AinExecutor<'backend> {
                     .into());
                 }
 
-                let to = signed_tx.to().unwrap();
+                let to = signed_tx.to().ok_or_else(|| {
+                    format_err!("[execute_tx] Transfer domain missing recipient address")
+                })?;
                 let input = signed_tx.data();
-                let amount = U256::from_big_endian(&input[68..100]);
+                let amount_slice = input.get(68..100).ok_or_else(|| {
+                    format_err!(
+                        "[execute_tx] Transfer domain calldata too short: {} bytes",
+                        input.len()
+                    )
+                })?;
+                let amount = U256::from_big_endian(amount_slice);
 
                 trace!(
                     "[execute_tx] Transfer domain: {} from address {:x?}, nonce {:x?}, to address {:x?}, amount: {}",
@@ -433,7 +441,13 @@ impl<'backend> AinExecutor<'backend> {
                 }
 
                 let input = signed_tx.data();
-                let amount = U256::from_big_endian(&input[100..132]);
+                let amount_slice = input.get(100..132).ok_or_else(|| {
+                    format_err!(
+                        "[execute_tx] DST20Bridge calldata too short: {} bytes",
+                        input.len()
+                    )
+                })?;
+                let amount = U256::from_big_endian(amount_slice);
 
                 trace!(
                     "[execute_tx] DST20Bridge from {}, contract_address {}, amount {}, direction {}",

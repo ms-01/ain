@@ -16,7 +16,9 @@ from test_framework.evm_key_pair import EvmKeyPair
 
 import json
 import math
+import struct
 from decimal import Decimal
+from test_framework.messages import ser_compact_size, ser_string
 
 
 def transfer_domain(node, fromAddr, toAddr, amount, fromDomain, toDomain):
@@ -1603,6 +1605,130 @@ class EVMTest(DefiTestFramework):
         assert_equal(contract.functions.totalSupply().call(), 0)
         assert_equal(contract.functions.balanceOf(self.address_erc55).call(), 0)
 
+    def test_stateless_cache_isolation_and_short_calldata(self):
+        self.rollback_to(self.start_height)
+
+        # Fund DVM UTXO for eth_address_bech32 (auth input for raw TransferDomain tx)
+        # and fund eth_address on EVM so the regular EvmTx passes all mempool checks.
+        self.nodes[0].sendtoaddress(self.eth_address_bech32, 10)
+        self.nodes[0].utxostoaccount({self.address: "100@DFI"})
+        self.nodes[0].generate(1)
+        transfer_domain(
+            self.nodes[0], self.address, self.eth_address, "10@DFI", 2, 3
+        )
+        self.nodes[0].generate(1)
+
+        dvm_script = bytes.fromhex(
+            self.nodes[0].getaddressinfo(self.eth_address_bech32)["scriptPubKey"]
+        )
+        evm_script = bytes.fromhex(
+            self.nodes[0].validateaddress(self.eth_address)["scriptPubKey"]
+        )
+
+        def ser_td_item(script_bytes, token_id, satoshis, domain, data_bytes):
+            return (
+                ser_string(script_bytes)
+                + ser_compact_size(token_id)
+                + struct.pack("<q", satoshis)
+                + struct.pack("<B", domain)
+                + ser_string(data_bytes)
+            )
+
+        def build_raw_td_tx(raw_evm_bytes):
+            payload = (
+                b"DfTx"
+                + b"8"
+                + ser_compact_size(1)
+                + ser_td_item(dvm_script, 0, 0, 2, b"")
+                + ser_td_item(evm_script, 0, 0, 3, raw_evm_bytes)
+            )
+            utxos = self.nodes[0].listunspent(1, 9999999, [self.eth_address_bech32])
+            assert len(utxos) > 0
+            utxo = utxos[0]
+            change = utxo["amount"] - Decimal("0.001")
+            raw_tx = self.nodes[0].createrawtransaction(
+                [{"txid": utxo["txid"], "vout": utxo["vout"]}],
+                [{"data": payload.hex()}, {self.eth_address_bech32: change}],
+            )
+            signed = self.nodes[0].signrawtransactionwithwallet(raw_tx)
+            assert_equal(signed["complete"], True)
+            return signed["hex"]
+
+        w3 = self.nodes[0].w3
+        td_contract = w3.eth.contract(
+            address=w3.to_checksum_address(self.contract_address), abi=self.abi
+        )
+        eth_checksum = w3.to_checksum_address(self.eth_address)
+        nonce = w3.eth.get_transaction_count(eth_checksum)
+
+        # (a) Cache-poisoning attempt: submit a valid legacy EvmTx first to populate
+        # tx_validation_cache.stateless, then submit a CTransferDomainMessage carrying
+        # the exact same raw EVM bytes with mismatched DVM amount (0@DFI vs 1000 DFI).
+        forged_calldata = td_contract.encodeABI(
+            fn_name="transfer",
+            args=[
+                w3.to_checksum_address(self.contract_address),
+                eth_checksum,
+                w3.to_wei(1000, "ether"),
+                self.eth_address_bech32,
+            ],
+        )
+        signed_forged = w3.eth.account.sign_transaction(
+            {
+                "nonce": nonce,
+                "gasPrice": w3.to_wei(10, "gwei"),
+                "gas": 100_000,
+                "to": w3.to_checksum_address(self.contract_address),
+                "value": 0,
+                "data": forged_calldata,
+                "chainId": w3.eth.chain_id,
+            },
+            self.eth_address_privkey,
+        )
+        raw_forged_bytes = bytes(signed_forged.rawTransaction)
+
+        evm_balance_before = w3.eth.get_balance(eth_checksum)
+        w3.eth.send_raw_transaction(raw_forged_bytes)
+
+        raw_td_poison = build_raw_td_tx(raw_forged_bytes)
+        assert_raises_rpc_error(
+            -26,
+            "gas price not equal to zero",
+            self.nodes[0].sendrawtransaction,
+            raw_td_poison,
+        )
+
+        # Mine the mempool and verify no forged DFI was minted
+        self.nodes[0].generate(1)
+        evm_balance_after = w3.eth.get_balance(eth_checksum)
+        assert evm_balance_after <= evm_balance_before
+
+        # (b) Short calldata (< 4 bytes) passing all preceding TransferDomain header
+        # checks must be rejected cleanly without aborting defid.
+        next_nonce = w3.eth.get_transaction_count(eth_checksum)
+        for short_data in [b"", b"\xaa\xbb\xcc"]:
+            signed_short = w3.eth.account.sign_transaction(
+                {
+                    "nonce": next_nonce,
+                    "gasPrice": 0,
+                    "gas": 0,
+                    "to": w3.to_checksum_address(self.contract_address),
+                    "value": 0,
+                    "data": short_data,
+                    "chainId": w3.eth.chain_id,
+                },
+                self.eth_address_privkey,
+            )
+            raw_td_short = build_raw_td_tx(bytes(signed_short.rawTransaction))
+            assert_raises_rpc_error(
+                -26,
+                "invalid function signature input in evm tx",
+                self.nodes[0].sendrawtransaction,
+                raw_td_short,
+            )
+            # Confirm defid is still alive and responsive
+            assert self.nodes[0].getblockcount() >= self.start_height
+
     def run_test(self):
         self.setup()
         self.invalid_before_fork_and_disabled()
@@ -1642,6 +1768,8 @@ class EVMTest(DefiTestFramework):
         self.invalid_transfer_invalid_nonce()
 
         self.test_contract_methods()
+
+        self.test_stateless_cache_isolation_and_short_calldata()
 
 
 if __name__ == "__main__":

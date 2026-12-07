@@ -336,190 +336,183 @@ impl EVMCoreService {
             tx
         );
 
-        let ValidateTxInfo {
-            signed_tx,
-            max_prepay_fee,
-        } = if let Some(validate_info) = self.tx_cache.get_stateless(tx) {
-            validate_info
-        } else {
-            let signed_tx = self
-                .tx_cache
-                .try_get_or_create(tx)
-                .map_err(|_| format_err!("Error: decoding raw tx to TransactionV2"))?;
-            trace!(
-                "[validate_raw_transferdomain_tx] signed_tx : {:#?}",
-                signed_tx
-            );
+        let signed_tx = self
+            .tx_cache
+            .try_get_or_create(tx)
+            .map_err(|_| format_err!("Error: decoding raw tx to TransactionV2"))?;
+        trace!(
+            "[validate_raw_transferdomain_tx] signed_tx : {:#?}",
+            signed_tx
+        );
 
-            // Validate tx is legacy tx
-            if signed_tx.get_tx_type() != U256::zero() {
-                return Err(format_err!(
-                    "[validate_raw_transferdomain_tx] invalid evm tx type {:#?}",
-                    signed_tx.get_tx_type()
-                )
-                .into());
-            }
+        // Validate tx is legacy tx
+        if signed_tx.get_tx_type() != U256::zero() {
+            return Err(format_err!(
+                "[validate_raw_transferdomain_tx] invalid evm tx type {:#?}",
+                signed_tx.get_tx_type()
+            )
+            .into());
+        }
 
-            // Validate tx sender with transferdomain sender
-            let sender = H160::from(context.from);
-            if signed_tx.sender != sender {
-                return Err(format_err!(
-                    "[validate_raw_transferdomain_tx] invalid sender, signed_tx.sender : {:#?}, transferdomain sender : {:#?}",
-                    signed_tx.sender,
-                    sender
-                ).into());
-            }
+        // Validate tx sender with transferdomain sender
+        let sender = H160::from(context.from);
+        if signed_tx.sender != sender {
+            return Err(format_err!(
+                "[validate_raw_transferdomain_tx] invalid sender, signed_tx.sender : {:#?}, transferdomain sender : {:#?}",
+                signed_tx.sender,
+                sender
+            )
+            .into());
+        }
 
-            // Validate tx value equal to zero
-            if signed_tx.value() != U256::zero() {
-                trace!("[validate_raw_transferdomain_tx] value not equal to zero");
-                return Err(format_err!("value not equal to zero").into());
-            }
+        // Validate tx value equal to zero
+        if signed_tx.value() != U256::zero() {
+            trace!("[validate_raw_transferdomain_tx] value not equal to zero");
+            return Err(format_err!("value not equal to zero").into());
+        }
 
-            // Validate tx gas price equal to zero
-            if signed_tx.gas_price() != U256::zero() {
-                trace!("[validate_raw_transferdomain_tx] gas price not equal to zero");
-                return Err(format_err!("gas price not equal to zero").into());
-            }
+        // Validate tx gas price equal to zero
+        if signed_tx.gas_price() != U256::zero() {
+            trace!("[validate_raw_transferdomain_tx] gas price not equal to zero");
+            return Err(format_err!("gas price not equal to zero").into());
+        }
 
-            // Validate tx gas limit equal to zero
-            if signed_tx.gas_limit() != U256::zero() {
-                trace!("[validate_raw_transferdomain_tx] gas limit not equal to zero");
-                return Err(format_err!("gas limit not equal to zero").into());
-            }
+        // Validate tx gas limit equal to zero
+        if signed_tx.gas_limit() != U256::zero() {
+            trace!("[validate_raw_transferdomain_tx] gas limit not equal to zero");
+            return Err(format_err!("gas limit not equal to zero").into());
+        }
 
-            // Verify transaction action and transferdomain contract address
-            let FixedContract { fixed_address, .. } = get_transfer_domain_contract();
-            match signed_tx.action() {
-                TransactionAction::Call(address) => {
-                    if address != fixed_address {
-                        return Err(format_err!(
-                            "invalid call address. Fixed address: {:#?}, signed_tx call address: {:#?}",
-                            fixed_address,
-                            address
-                    )
-                        .into());
-                    }
-                }
-                _ => {
+        // Verify transaction action and transferdomain contract address
+        let FixedContract { fixed_address, .. } = get_transfer_domain_contract();
+        match signed_tx.action() {
+            TransactionAction::Call(address) => {
+                if address != fixed_address {
                     return Err(format_err!(
-                        "tx action not a call to transferdomain contract address"
+                        "invalid call address. Fixed address: {:#?}, signed_tx call address: {:#?}",
+                        fixed_address,
+                        address
                     )
-                    .into())
+                    .into());
                 }
             }
-
-            let (from_address, to_address) = if context.direction {
-                // EvmIn
-                let to_address = H160::from(context.to);
-                (fixed_address, to_address)
-            } else {
-                // EvmOut
-                let from_address = H160::from(context.from);
-                (from_address, fixed_address)
-            };
-            let value = try_from_satoshi(U256::from(context.value))?.0;
-
-            let is_native_token_transfer = context.token_id == 0;
-            if is_native_token_transfer {
-                // Validate function signature
-                let function = get_transferdomain_native_transfer_function();
-                let function_signature = function.short_signature();
-                if function_signature != signed_tx.data()[..4] {
-                    return Err(format_err!("invalid function signature input in evm tx").into());
-                }
-
-                let token_inputs = function.decode_input(&signed_tx.data()[4..])?;
-
-                // Validate from address input
-                let ethabi::Token::Address(input_from_address) = token_inputs[0] else {
-                    return Err(format_err!("invalid from address input in evm tx").into());
-                };
-                if input_from_address != from_address {
-                    return Err(format_err!("invalid from address input in evm tx").into());
-                }
-
-                // Validate to address input
-                let ethabi::Token::Address(input_to_address) = token_inputs[1] else {
-                    return Err(format_err!("invalid to address input in evm tx").into());
-                };
-                if input_to_address != to_address {
-                    return Err(format_err!("invalid to address input in evm tx").into());
-                }
-
-                // Validate value input
-                let ethabi::Token::Uint(input_value) = token_inputs[2] else {
-                    return Err(format_err!("invalid value input in evm tx").into());
-                };
-                if input_value != value {
-                    return Err(format_err!("invalid value input in evm tx").into());
-                }
-
-                // Validate native address input
-                let ethabi::Token::String(ref input_native_address) = token_inputs[3] else {
-                    return Err(format_err!("invalid native address input in evm tx").into());
-                };
-                if context.native_address != *input_native_address {
-                    return Err(format_err!("invalid native address input in evm tx").into());
-                }
-            } else {
-                let contract_address = {
-                    let address = dst20_address_from_token_id(u64::from(context.token_id))?;
-                    ethabi::Token::Address(address)
-                };
-
-                // Validate function signature
-                let function = get_transferdomain_dst20_transfer_function();
-                let function_signature = function.short_signature();
-                if function_signature != signed_tx.data()[..4] {
-                    return Err(format_err!("invalid function signature input in evm tx").into());
-                }
-
-                let token_inputs = function.decode_input(&signed_tx.data()[4..])?;
-
-                // Validate contract address input
-                if token_inputs[0] != contract_address {
-                    return Err(format_err!("invalid contract address input in evm tx").into());
-                }
-
-                // Validate from address input
-                let ethabi::Token::Address(input_from_address) = token_inputs[1] else {
-                    return Err(format_err!("invalid from address input in evm tx").into());
-                };
-                if input_from_address != from_address {
-                    return Err(format_err!("invalid from address input in evm tx").into());
-                }
-
-                // Validate to address input
-                let ethabi::Token::Address(input_to_address) = token_inputs[2] else {
-                    return Err(format_err!("invalid to address input in evm tx").into());
-                };
-                if input_to_address != to_address {
-                    return Err(format_err!("invalid to address input in evm tx").into());
-                }
-
-                // Validate value input
-                let ethabi::Token::Uint(input_value) = token_inputs[3] else {
-                    return Err(format_err!("invalid value input in evm tx").into());
-                };
-                if input_value != value {
-                    return Err(format_err!("invalid value input in evm tx").into());
-                }
-
-                // Validate native address input
-                let ethabi::Token::String(ref input_native_address) = token_inputs[4] else {
-                    return Err(format_err!("invalid native address input in evm tx").into());
-                };
-                if context.native_address != *input_native_address {
-                    return Err(format_err!("invalid native address input in evm tx").into());
-                }
+            _ => {
+                return Err(format_err!(
+                    "tx action not a call to transferdomain contract address"
+                )
+                .into())
             }
+        }
 
-            ValidateTxInfo {
-                signed_tx,
-                max_prepay_fee: U256::zero(),
-            }
+        let (from_address, to_address) = if context.direction {
+            // EvmIn
+            let to_address = H160::from(context.to);
+            (fixed_address, to_address)
+        } else {
+            // EvmOut
+            let from_address = H160::from(context.from);
+            (from_address, fixed_address)
         };
+        let value = try_from_satoshi(U256::from(context.value))?.0;
+
+        let is_native_token_transfer = context.token_id == 0;
+        if is_native_token_transfer {
+            // Validate function signature
+            let function = get_transferdomain_native_transfer_function();
+            let function_signature = function.short_signature();
+            let data = signed_tx.data();
+            let args = match (data.get(..4), data.get(4..)) {
+                (Some(sig), Some(args)) if sig == function_signature => args,
+                _ => return Err(format_err!("invalid function signature input in evm tx").into()),
+            };
+
+            let token_inputs = function.decode_input(args)?;
+
+            // Validate from address input
+            let Some(ethabi::Token::Address(input_from_address)) = token_inputs.first() else {
+                return Err(format_err!("invalid from address input in evm tx").into());
+            };
+            if *input_from_address != from_address {
+                return Err(format_err!("invalid from address input in evm tx").into());
+            }
+
+            // Validate to address input
+            let Some(ethabi::Token::Address(input_to_address)) = token_inputs.get(1) else {
+                return Err(format_err!("invalid to address input in evm tx").into());
+            };
+            if *input_to_address != to_address {
+                return Err(format_err!("invalid to address input in evm tx").into());
+            }
+
+            // Validate value input
+            let Some(ethabi::Token::Uint(input_value)) = token_inputs.get(2) else {
+                return Err(format_err!("invalid value input in evm tx").into());
+            };
+            if *input_value != value {
+                return Err(format_err!("invalid value input in evm tx").into());
+            }
+
+            // Validate native address input
+            let Some(ethabi::Token::String(input_native_address)) = token_inputs.get(3) else {
+                return Err(format_err!("invalid native address input in evm tx").into());
+            };
+            if context.native_address != *input_native_address {
+                return Err(format_err!("invalid native address input in evm tx").into());
+            }
+        } else {
+            let contract_address = {
+                let address = dst20_address_from_token_id(u64::from(context.token_id))?;
+                ethabi::Token::Address(address)
+            };
+
+            // Validate function signature
+            let function = get_transferdomain_dst20_transfer_function();
+            let function_signature = function.short_signature();
+            let data = signed_tx.data();
+            let args = match (data.get(..4), data.get(4..)) {
+                (Some(sig), Some(args)) if sig == function_signature => args,
+                _ => return Err(format_err!("invalid function signature input in evm tx").into()),
+            };
+
+            let token_inputs = function.decode_input(args)?;
+
+            // Validate contract address input
+            if token_inputs.first() != Some(&contract_address) {
+                return Err(format_err!("invalid contract address input in evm tx").into());
+            }
+
+            // Validate from address input
+            let Some(ethabi::Token::Address(input_from_address)) = token_inputs.get(1) else {
+                return Err(format_err!("invalid from address input in evm tx").into());
+            };
+            if *input_from_address != from_address {
+                return Err(format_err!("invalid from address input in evm tx").into());
+            }
+
+            // Validate to address input
+            let Some(ethabi::Token::Address(input_to_address)) = token_inputs.get(2) else {
+                return Err(format_err!("invalid to address input in evm tx").into());
+            };
+            if *input_to_address != to_address {
+                return Err(format_err!("invalid to address input in evm tx").into());
+            }
+
+            // Validate value input
+            let Some(ethabi::Token::Uint(input_value)) = token_inputs.get(3) else {
+                return Err(format_err!("invalid value input in evm tx").into());
+            };
+            if *input_value != value {
+                return Err(format_err!("invalid value input in evm tx").into());
+            }
+
+            // Validate native address input
+            let Some(ethabi::Token::String(input_native_address)) = token_inputs.get(4) else {
+                return Err(format_err!("invalid native address input in evm tx").into());
+            };
+            if context.native_address != *input_native_address {
+                return Err(format_err!("invalid native address input in evm tx").into());
+            }
+        }
 
         let backend = &template.backend;
 
@@ -548,7 +541,7 @@ impl EVMCoreService {
 
         Ok(ValidateTxInfo {
             signed_tx,
-            max_prepay_fee,
+            max_prepay_fee: U256::zero(),
         })
     }
 
@@ -1590,6 +1583,102 @@ mod tests {
             );
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn validate_raw_transferdomain_tx_does_not_use_stateless_cache() {
+            let (_guard, core, template, dir) = make_core_and_template(30_000_000);
+            let td_addr = get_transfer_domain_contract().fixed_address;
+            let to_addr = H160::from_low_u64_be(0xabcd);
+            let forged_amount_wei = try_from_satoshi(U256::from(100_000_000u64)).unwrap().0;
+
+            let native_fn = get_transferdomain_native_transfer_function();
+            let forged_input = native_fn
+                .encode_input(&[
+                    ethabi::Token::Address(td_addr),
+                    ethabi::Token::Address(to_addr),
+                    ethabi::Token::Uint(forged_amount_wei),
+                    ethabi::Token::String("df1qtest".into()),
+                ])
+                .unwrap();
+
+            // Forge a regular legacy EvmTx (non-zero gas_price & gas_limit) that passes
+            // stateless validation and populates tx_validation_cache.stateless.
+            let (raw, signed) = encode_legacy_tx(
+                0,
+                INITIAL_BASE_FEE,
+                100_000,
+                TransactionAction::Call(td_addr),
+                U256::zero(),
+                forged_input,
+            );
+
+            // Calling validate_raw_tx_with_df25 populates the stateless cache before balance checks.
+            let _ = unsafe { core.validate_raw_tx_with_df25(&raw, &template, false) };
+            assert!(
+                core.tx_cache.get_stateless(&raw).is_some(),
+                "expected validate_raw_tx_with_df25 to populate stateless cache"
+            );
+
+            // Submitting the exact same raw EVM bytes as a TransferDomain with value=0 must fail.
+            let ctx = TransferDomainTxInfo {
+                from: signed.sender.0,
+                to: to_addr.0,
+                native_address: "df1qtest".into(),
+                direction: true,
+                value: 0,
+                token_id: 0,
+            };
+            let err = unsafe {
+                core.validate_raw_transferdomain_tx_with_df25(&raw, &template, ctx, false)
+            }
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("gas price not equal to zero"),
+                "expected TransferDomain validation to reject forged EvmTx, got: {err}"
+            );
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn validate_raw_transferdomain_tx_rejects_short_calldata_without_panic() {
+            let (_guard, core, template, dir) = make_core_and_template(30_000_000);
+            let td_addr = get_transfer_domain_contract().fixed_address;
+            let to_addr = H160::from_low_u64_be(0xabcd);
+
+            for token_id in [0u32, 1u32] {
+                for calldata in [vec![], vec![0xaa], vec![0xaa, 0xbb, 0xcc]] {
+                    let (raw, signed) = encode_legacy_tx(
+                        0,
+                        U256::zero(),
+                        0,
+                        TransactionAction::Call(td_addr),
+                        U256::zero(),
+                        calldata,
+                    );
+                    let ctx = TransferDomainTxInfo {
+                        from: signed.sender.0,
+                        to: to_addr.0,
+                        native_address: "df1qtest".into(),
+                        direction: true,
+                        value: 0,
+                        token_id,
+                    };
+                    let err = unsafe {
+                        core.validate_raw_transferdomain_tx_with_df25(&raw, &template, ctx, false)
+                    }
+                    .unwrap_err()
+                    .to_string();
+                    assert!(
+                        err.contains("invalid function signature input in evm tx"),
+                        "expected invalid function signature error for token_id={token_id}, got: {err}"
+                    );
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
