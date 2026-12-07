@@ -619,6 +619,7 @@ Res CLoansConsensus::operator()(const CDestroyLoanSchemeMessage &obj) const {
         return Res::Err("id cannot be empty or more than 8 chars long");
     }
 
+    const auto &consensus = txCtx.GetConsensus();
     const auto height = txCtx.GetHeight();
     auto &mnview = blockCtx.GetView();
 
@@ -639,13 +640,34 @@ Res CLoansConsensus::operator()(const CDestroyLoanSchemeMessage &obj) const {
         return mnview.StoreDelayedDestroyScheme(obj);
     }
 
+    const auto &defaultSchemeId = *currentID;
+    std::vector<CVaultId> migratedVaults;
     mnview.ForEachVault([&](const CVaultId &vaultId, CVaultData vault) {
         if (vault.schemeId == obj.identifier) {
-            vault.schemeId = *mnview.GetDefaultLoanScheme();
+            vault.schemeId = defaultSchemeId;
             mnview.StoreVault(vaultId, vault);
+            migratedVaults.push_back(vaultId);
         }
         return true;
     });
+
+    if (Consensus::IsDF25Active(height, consensus)) {
+        for (const auto &vaultId : migratedVaults) {
+            if (const auto loanTokens = mnview.GetLoanTokens(vaultId)) {
+                for (const auto &[tokenId, tokenAmount] : loanTokens->balances) {
+                    const auto loanToken = mnview.GetLoanTokenByID(tokenId);
+                    if (!loanToken) {
+                        return Res::Err("Loan token with id (%d) does not exist!", tokenId.v);
+                    }
+                    if (auto res = mnview.IncreaseInterest(
+                            height, vaultId, defaultSchemeId, tokenId, loanToken->interest, 0);
+                        !res) {
+                        return res;
+                    }
+                }
+            }
+        }
+    }
 
     return mnview.EraseLoanScheme(obj.identifier);
 }
