@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use ain_contracts::{dst20_address_from_token_id, validate_split_tokens_input, TokenSplitParams};
-use ain_cpp_imports::{split_tokens_from_evm, TokenAmount};
+use ain_cpp_imports::{preview_split_tokens_from_evm, split_tokens_from_evm, TokenAmount};
 use anyhow::format_err;
 use ethereum_types::{H160, H256, U256};
 use evm::{
@@ -18,6 +18,74 @@ use crate::{
     weiamount::{try_from_satoshi, WeiAmount},
     Result,
 };
+
+/// A committed token migration recorded during DF25 EVM execution and applied to
+/// DVM state post-EVM-commit through `CAccountsHistoryWriter` / `CUndo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenMigrationRecord {
+    pub old_id: u32,
+    pub old_amount: u64,
+    pub new_id: u32,
+    pub new_amount: u64,
+}
+
+/// Call-frame-aware tracker for DF25 `TokenSplit` precompile migrations.
+///
+/// Mirrors EVM `StackState` substate transitions (`enter`, `exit_commit`,
+/// `exit_revert`, `exit_discard`) so migrations from reverted or discarded
+/// call frames (e.g. failed `_burn`, `try/catch`, out-of-gas) are dropped
+/// while committed migrations bubble up to the root transaction frame.
+#[derive(Debug, Default)]
+pub struct TokenSplitTracker {
+    frames: Vec<Vec<TokenMigrationRecord>>,
+}
+
+impl TokenSplitTracker {
+    pub fn new() -> Self {
+        Self {
+            frames: vec![Vec::new()],
+        }
+    }
+
+    pub fn enter(&mut self) {
+        self.frames.push(Vec::new());
+    }
+
+    pub fn exit_commit(&mut self) {
+        if self.frames.len() > 1 {
+            if let Some(child) = self.frames.pop() {
+                if let Some(parent) = self.frames.last_mut() {
+                    parent.extend(child);
+                }
+            }
+        }
+    }
+
+    pub fn exit_revert(&mut self) {
+        if self.frames.len() > 1 {
+            self.frames.pop();
+        }
+    }
+
+    pub fn exit_discard(&mut self) {
+        if self.frames.len() > 1 {
+            self.frames.pop();
+        }
+    }
+
+    pub fn record(&mut self, migration: TokenMigrationRecord) {
+        if let Some(current) = self.frames.last_mut() {
+            current.push(migration);
+        }
+    }
+
+    pub fn take_committed(&mut self) -> Vec<TokenMigrationRecord> {
+        self.frames
+            .first_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+}
 
 pub struct TokenSplit;
 
@@ -162,16 +230,50 @@ impl TokenSplit {
             output,
         })
     }
-}
 
-impl DVMStatePrecompile for TokenSplit {
-    fn execute(handle: &mut impl PrecompileHandle, mnview_ptr: usize) -> PrecompileResult {
+    /// Executes the `TokenSplit` precompile with DF25 gating and an injected migration
+    /// callback so both pre-DF25 and post-DF25 paths can be unit tested without C++ FFI.
+    fn execute_with_fn(
+        handle: &mut impl PrecompileHandle,
+        df25_active: bool,
+        tracker: Option<&Rc<RefCell<TokenSplitTracker>>>,
+        migrate_fn: impl FnOnce(TokenAmount, &mut TokenAmount) -> bool,
+    ) -> PrecompileResult {
+        if df25_active {
+            handle.record_cost(TokenSplit::GAS_COST)?;
+            if handle.is_static() {
+                return Err(PrecompileFailure::Error {
+                    exit_status: ExitError::Other(
+                        "TokenSplit cannot be called in static context".into(),
+                    ),
+                });
+            }
+        }
+
         let TokenSplitParams {
             sender,
             token_contract: original_contract,
             amount: input_amount,
             ..
-        } = TokenSplit::charge_and_parse(handle)?;
+        } = if df25_active {
+            TokenSplit::parse_input(handle.input())?
+        } else {
+            TokenSplit::charge_and_parse(handle)?
+        };
+
+        if df25_active {
+            let sender_balance_index = get_address_storage_index(H256::zero(), sender);
+            let sender_balance = U256::from(
+                handle
+                    .storage(original_contract, sender_balance_index)
+                    .as_bytes(),
+            );
+            if sender_balance < input_amount {
+                return Err(PrecompileFailure::Error {
+                    exit_status: ExitError::Other("Insufficient DST20 balance".into()),
+                });
+            }
+        }
 
         trace!("[TokenSplit] sender {sender:x}, original_contract {original_contract:x}, input_amount : {input_amount:x}");
 
@@ -184,19 +286,66 @@ impl DVMStatePrecompile for TokenSplit {
         };
 
         let mut new_amount = TokenAmount { id: 0, amount: 0 };
-        // The only reference to the C++ node. It is kept inside this generic function on
-        // purpose: the function is only code generated in the crate that instantiates it
-        // (the node), hence the Rust only test binaries never reference the C++ symbol.
-        let res = split_tokens_from_evm(mnview_ptr, old_amount, &mut new_amount);
+        let res = migrate_fn(
+            TokenAmount {
+                id: old_amount.id,
+                amount: old_amount.amount,
+            },
+            &mut new_amount,
+        );
 
-        TokenSplit::finish(
+        let output = TokenSplit::finish(
             handle,
             original_contract,
             old_token_id,
             res,
             new_amount.id,
             new_amount.amount,
-        )
+        )?;
+
+        if df25_active && new_amount.id != old_token_id {
+            if let Some(tracker) = tracker {
+                tracker.borrow_mut().record(TokenMigrationRecord {
+                    old_id: old_token_id,
+                    old_amount: old_amount.amount,
+                    new_id: new_amount.id,
+                    new_amount: new_amount.amount,
+                });
+            }
+        }
+
+        Ok(output)
+    }
+
+    pub fn execute_with_options(
+        handle: &mut impl PrecompileHandle,
+        mnview_ptr: usize,
+        df25_active: bool,
+        tracker: Option<&Rc<RefCell<TokenSplitTracker>>>,
+    ) -> PrecompileResult {
+        // The only references to the C++ node. Kept inside this generic function on
+        // purpose: the function is only code generated in the crate that instantiates it
+        // (the node), hence the Rust only test binaries never reference the C++ symbol.
+        if df25_active {
+            Self::execute_with_fn(handle, true, tracker, |old, new| {
+                preview_split_tokens_from_evm(mnview_ptr, old, new)
+            })
+        } else {
+            Self::execute_with_fn(handle, false, None, |old, new| {
+                split_tokens_from_evm(mnview_ptr, old, new)
+            })
+        }
+    }
+}
+
+impl DVMStatePrecompile for TokenSplit {
+    fn execute(
+        handle: &mut impl PrecompileHandle,
+        mnview_ptr: usize,
+        df25_active: bool,
+        tracker: Option<&Rc<RefCell<TokenSplitTracker>>>,
+    ) -> PrecompileResult {
+        TokenSplit::execute_with_options(handle, mnview_ptr, df25_active, tracker)
     }
 }
 
@@ -640,5 +789,193 @@ mod tests {
             .expect_err("storage overflow");
 
         assert_eq!(error_message(&failure), "Error getting storage update");
+    }
+
+    // --- DF25 hardening & call-frame tracking -------------------------------------------
+
+    #[test]
+    fn test_df25_rejects_static_call() {
+        let sender = H160::repeat_byte(0x22);
+        let original_contract = contract_address(1);
+        let amount_wei = U256::from(100u64) * U256::from(10_000_000_000u64);
+        let balance_index = get_address_storage_index(H256::zero(), sender);
+
+        let mut handle = handle(split_input(sender, original_contract, amount_wei))
+            .with_storage_entry(original_contract, balance_index, u256_to_h256(amount_wei));
+        handle.is_static = true;
+
+        let tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
+        let mut called = false;
+        let failure = TokenSplit::execute_with_fn(&mut handle, true, Some(&tracker), |_, _| {
+            called = true;
+            true
+        })
+        .expect_err("static call must be rejected under DF25");
+
+        assert_eq!(
+            error_message(&failure),
+            "TokenSplit cannot be called in static context"
+        );
+        assert_eq!(handle.gas_used, TokenSplit::GAS_COST);
+        assert!(!called);
+        assert!(tracker.borrow_mut().take_committed().is_empty());
+    }
+
+    #[test]
+    fn test_df25_rejects_insufficient_balance() {
+        let sender = H160::repeat_byte(0x22);
+        let original_contract = contract_address(1);
+        let amount_wei = U256::from(100u64) * U256::from(10_000_000_000u64);
+        let balance_index = get_address_storage_index(H256::zero(), sender);
+
+        let mut handle = handle(split_input(sender, original_contract, amount_wei))
+            .with_storage_entry(
+                original_contract,
+                balance_index,
+                u256_to_h256(amount_wei - U256::one()),
+            );
+
+        let tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
+        let mut called = false;
+        let failure = TokenSplit::execute_with_fn(&mut handle, true, Some(&tracker), |_, _| {
+            called = true;
+            true
+        })
+        .expect_err("insufficient balance must be rejected under DF25");
+
+        assert_eq!(error_message(&failure), "Insufficient DST20 balance");
+        assert_eq!(handle.gas_used, TokenSplit::GAS_COST);
+        assert!(!called);
+        assert!(tracker.borrow_mut().take_committed().is_empty());
+    }
+
+    #[test]
+    fn test_df25_accepts_sufficient_balance_and_records_migration() {
+        let sender = H160::repeat_byte(0x22);
+        let original_contract = contract_address(1);
+        let amount_sats = 100u64;
+        let amount_wei = U256::from(amount_sats) * U256::from(10_000_000_000u64);
+        let balance_index = get_address_storage_index(H256::zero(), sender);
+
+        let mut handle = handle(split_input(sender, original_contract, amount_wei))
+            .with_storage_entry(original_contract, balance_index, u256_to_h256(amount_wei));
+
+        let tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
+        let output = TokenSplit::execute_with_fn(&mut handle, true, Some(&tracker), |old, new| {
+            assert_eq!(old.id, 1);
+            assert_eq!(old.amount, amount_sats);
+            new.id = 2;
+            new.amount = amount_sats * 2;
+            true
+        })
+        .expect("sufficient balance split must succeed");
+
+        assert!(output.state_changes.is_some());
+        assert_eq!(
+            tracker.borrow_mut().take_committed(),
+            vec![TokenMigrationRecord {
+                old_id: 1,
+                old_amount: amount_sats,
+                new_id: 2,
+                new_amount: amount_sats * 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_df25_no_split_does_not_record_migration() {
+        let sender = H160::repeat_byte(0x22);
+        let original_contract = contract_address(1);
+        let amount_sats = 100u64;
+        let amount_wei = U256::from(amount_sats) * U256::from(10_000_000_000u64);
+        let balance_index = get_address_storage_index(H256::zero(), sender);
+
+        let mut handle = handle(split_input(sender, original_contract, amount_wei))
+            .with_storage_entry(original_contract, balance_index, u256_to_h256(amount_wei));
+
+        let tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
+        let output = TokenSplit::execute_with_fn(&mut handle, true, Some(&tracker), |old, new| {
+            new.id = old.id;
+            new.amount = old.amount;
+            true
+        })
+        .expect("no-split call must succeed");
+
+        assert!(output.state_changes.is_none());
+        assert!(tracker.borrow_mut().take_committed().is_empty());
+    }
+
+    #[test]
+    fn test_legacy_preserves_pre_df25_static_and_zero_balance_behaviour() {
+        let sender = H160::repeat_byte(0x22);
+        let original_contract = contract_address(1);
+        let amount_sats = 100u64;
+        let amount_wei = U256::from(amount_sats) * U256::from(10_000_000_000u64);
+
+        // Zero balance + static call: legacy path must not reject before migrate_fn.
+        let mut handle = handle(split_input(sender, original_contract, amount_wei));
+        handle.is_static = true;
+
+        let tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
+        let output = TokenSplit::execute_with_fn(&mut handle, false, Some(&tracker), |old, new| {
+            new.id = 2;
+            new.amount = old.amount * 2;
+            true
+        })
+        .expect("legacy path preserves pre-DF25 behaviour");
+
+        assert!(output.state_changes.is_some());
+        assert!(tracker.borrow_mut().take_committed().is_empty());
+    }
+
+    #[test]
+    fn test_token_split_tracker_nested_commit_revert_and_discard() {
+        let m1 = TokenMigrationRecord {
+            old_id: 1,
+            old_amount: 10,
+            new_id: 2,
+            new_amount: 20,
+        };
+        let m2 = TokenMigrationRecord {
+            old_id: 1,
+            old_amount: 30,
+            new_id: 2,
+            new_amount: 60,
+        };
+        let m3 = TokenMigrationRecord {
+            old_id: 1,
+            old_amount: 40,
+            new_id: 2,
+            new_amount: 80,
+        };
+        let m4 = TokenMigrationRecord {
+            old_id: 1,
+            old_amount: 50,
+            new_id: 2,
+            new_amount: 100,
+        };
+
+        let mut tracker = TokenSplitTracker::new();
+
+        // Committed frame
+        tracker.enter();
+        tracker.record(m1);
+        tracker.exit_commit();
+
+        // Outer committed frame containing a reverted nested frame
+        tracker.enter();
+        tracker.record(m2);
+        tracker.enter();
+        tracker.record(m3);
+        tracker.exit_revert();
+        tracker.exit_commit();
+
+        // Discarded frame (e.g. out of gas)
+        tracker.enter();
+        tracker.record(m4);
+        tracker.exit_discard();
+
+        assert_eq!(tracker.take_committed(), vec![m1, m2]);
+        assert!(tracker.take_committed().is_empty());
     }
 }

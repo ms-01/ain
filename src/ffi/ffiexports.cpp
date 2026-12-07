@@ -635,6 +635,10 @@ bool migrateTokensFromEVM(std::size_t mnview_ptr, TokenAmount old_amount, TokenA
     return ExecuteTokenMigrationEVM(mnview_ptr, old_amount, new_amount);
 }
 
+bool previewMigrateTokensFromEVM(std::size_t mnview_ptr, TokenAmount old_amount, TokenAmount &new_amount) {
+    return PreviewTokenMigrationEVM(mnview_ptr, old_amount, new_amount);
+}
+
 bool isSkippedTx(std::array<uint8_t, 32> txHash) {
     uint256 hash{};
     std::copy(txHash.begin(), txHash.end(), hash.begin());

@@ -7,6 +7,8 @@ mod token_split;
 #[cfg(test)]
 mod test_vector_support;
 
+use std::{cell::RefCell, rc::Rc};
+
 use ain_contracts::DST20_ADDR_PREFIX_BYTE;
 use blake2::Blake2F;
 use bn128::{Bn128Add, Bn128Mul, Bn128Pairing};
@@ -20,6 +22,7 @@ use modexp::Modexp;
 use simple::{ECRecover, Identity, Ripemd160, Sha256};
 
 use self::token_split::TokenSplit;
+pub use self::token_split::{TokenMigrationRecord, TokenSplitTracker};
 
 type PrecompileResult = Result<PrecompileOutput, PrecompileFailure>;
 
@@ -32,7 +35,12 @@ pub trait Precompile {
 
 // Precompile with access to mnview
 pub trait DVMStatePrecompile {
-    fn execute(handle: &mut impl PrecompileHandle, mnview_ptr: usize) -> PrecompileResult;
+    fn execute(
+        handle: &mut impl PrecompileHandle,
+        mnview_ptr: usize,
+        df25_active: bool,
+        tracker: Option<&Rc<RefCell<TokenSplitTracker>>>,
+    ) -> PrecompileResult;
 }
 
 pub trait LinearCostPrecompile {
@@ -92,6 +100,7 @@ fn ensure_linear_cost(
 pub struct MetachainPrecompiles {
     mnview_ptr: Option<usize>,
     df25_active: bool,
+    token_split_tracker: Option<Rc<RefCell<TokenSplitTracker>>>,
 }
 
 // Ethereum precompiles available as of shangai fork :
@@ -101,11 +110,17 @@ impl MetachainPrecompiles {
         Self {
             mnview_ptr: Some(mnview_ptr),
             df25_active: false,
+            token_split_tracker: None,
         }
     }
 
     pub fn with_df25_active(mut self, df25_active: bool) -> Self {
         self.df25_active = df25_active;
+        self
+    }
+
+    pub fn with_token_split_tracker(mut self, tracker: Rc<RefCell<TokenSplitTracker>>) -> Self {
+        self.token_split_tracker = Some(tracker);
         self
     }
 
@@ -143,7 +158,12 @@ impl PrecompileSet for MetachainPrecompiles {
 
             a if a == hash(10) && is_dst20(handle.context().caller) => {
                 let mnview_ptr = self.mnview_ptr.unwrap_or_default(); // If None, should fetch from global view
-                Some(TokenSplit::execute(handle, mnview_ptr))
+                Some(TokenSplit::execute(
+                    handle,
+                    mnview_ptr,
+                    self.df25_active,
+                    self.token_split_tracker.as_ref(),
+                ))
             }
             _ => None,
         }

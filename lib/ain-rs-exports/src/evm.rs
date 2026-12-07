@@ -285,9 +285,12 @@ fn evm_try_unsafe_add_balance_in_template(
     }));
 
     unsafe {
-        SERVICES
-            .evm
-            .push_tx_in_block_template(template.get_inner_mut()?, exec_tx, native_hash)
+        SERVICES.evm.push_tx_in_block_template(
+            template.get_inner_mut()?,
+            exec_tx,
+            native_hash,
+        )?;
+        Ok(())
     }
 }
 
@@ -498,14 +501,25 @@ fn evm_try_unsafe_push_tx_in_template(
         let signed_tx = SERVICES.evm.core.tx_cache.try_get_or_create(raw_tx)?;
 
         let tx_hash = signed_tx.hash();
-        SERVICES.evm.push_tx_in_block_template(
-            template.get_inner_mut()?,
-            signed_tx.into(),
-            native_hash,
-        )?;
+        let token_migrations = SERVICES
+            .evm
+            .push_tx_in_block_template(
+                template.get_inner_mut()?,
+                signed_tx.into(),
+                native_hash,
+            )?
+            .into_iter()
+            .map(|m| ffi::TokenMigration {
+                old_id: m.old_id,
+                old_amount: m.old_amount,
+                new_id: m.new_id,
+                new_amount: m.new_amount,
+            })
+            .collect();
 
         Ok(ffi::ValidateTxCompletion {
             tx_hash: tx_hash.to_fixed_bytes(),
+            token_migrations,
         })
     }
 }
@@ -755,9 +769,12 @@ fn evm_try_unsafe_create_dst20(
     }));
 
     unsafe {
-        SERVICES
-            .evm
-            .push_tx_in_block_template(template.get_inner_mut()?, system_tx, native_hash)
+        SERVICES.evm.push_tx_in_block_template(
+            template.get_inner_mut()?,
+            system_tx,
+            native_hash,
+        )?;
+        Ok(())
     }
 }
 
@@ -778,9 +795,12 @@ fn evm_try_unsafe_bridge_dst20(
     }));
 
     unsafe {
-        SERVICES
-            .evm
-            .push_tx_in_block_template(template.get_inner_mut()?, system_tx, native_hash)
+        SERVICES.evm.push_tx_in_block_template(
+            template.get_inner_mut()?,
+            system_tx,
+            native_hash,
+        )?;
+        Ok(())
     }
 }
 
@@ -908,9 +928,12 @@ fn evm_try_unsafe_rename_dst20(
     }));
 
     unsafe {
-        SERVICES
-            .evm
-            .push_tx_in_block_template(template.get_inner_mut()?, system_tx, native_hash)
+        SERVICES.evm.push_tx_in_block_template(
+            template.get_inner_mut()?,
+            system_tx,
+            native_hash,
+        )?;
+        Ok(())
     }
 }
 

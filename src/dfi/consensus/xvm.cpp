@@ -13,6 +13,7 @@
 #include <dfi/mn_checks.h>
 #include <dfi/validation.h>
 #include <ffi/cxx.h>
+#include <ffi/ffiexports.h>
 
 constexpr uint32_t MAX_TRANSFERDOMAIN_EVM_DATA_LEN = 1024;
 
@@ -439,6 +440,8 @@ Res CXVMConsensus::operator()(const CTransferDomainMessage &obj) const {
 }
 
 Res CXVMConsensus::operator()(const CEvmTxMessage &obj) const {
+    const auto &consensus = txCtx.GetConsensus();
+    const auto height = txCtx.GetHeight();
     const auto &tx = txCtx.GetTransaction();
     const auto isEvmEnabledForBlock = blockCtx.GetEVMEnabledForBlock();
     const auto &evmTemplate = blockCtx.GetEVMTemplate();
@@ -463,6 +466,19 @@ Res CXVMConsensus::operator()(const CEvmTxMessage &obj) const {
     if (!result.ok) {
         LogPrintf("[evm_try_push_tx_in_template] failed, reason : %s\n", result.reason);
         return Res::Err("evm tx failed to queue %s\n", result.reason);
+    }
+
+    if (Consensus::IsDF25Active(height, consensus)) {
+        for (const auto &migration : validateResults.token_migrations) {
+            if (auto res = CommitTokenMigrationEVM(mnview,
+                                                   TokenAmount{migration.old_id, migration.old_amount},
+                                                   TokenAmount{migration.new_id, migration.new_amount});
+                !res) {
+                evm_try_unsafe_remove_txs_above_hash_in_template(
+                    result, evmTemplate->GetTemplate(), tx.GetHash().GetByteArray());
+                return res;
+            }
+        }
     }
 
     auto txHash = tx.GetHash().GetHex();

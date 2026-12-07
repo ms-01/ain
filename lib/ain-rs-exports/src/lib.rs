@@ -163,8 +163,17 @@ pub mod ffi {
     }
 
     #[derive(Default)]
+    pub struct TokenMigration {
+        pub old_id: u32,
+        pub old_amount: u64,
+        pub new_id: u32,
+        pub new_amount: u64,
+    }
+
+    #[derive(Default)]
     pub struct ValidateTxCompletion {
         pub tx_hash: [u8; 32],
+        pub token_migrations: Vec<TokenMigration>,
     }
 
     extern "Rust" {

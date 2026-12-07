@@ -29,6 +29,7 @@ use crate::{
     executor::AinExecutor,
     filters::FilterService,
     log::LogService,
+    precompiles::TokenMigrationRecord,
     receipt::ReceiptService,
     storage::{
         traits::{BlockStorage, FlushableStorage},
@@ -59,6 +60,7 @@ pub struct ExecTxState {
     pub logs_bloom: Bloom,
     pub gas_used: U256,
     pub gas_fees: U256,
+    pub token_migrations: Vec<TokenMigrationRecord>,
 }
 
 pub struct FinalizedBlockInfo {
@@ -326,6 +328,7 @@ impl EVMServices {
                     logs_bloom,
                     gas_used: apply_tx.used_gas,
                     gas_fees: apply_tx.gas_fee,
+                    token_migrations: apply_tx.token_migrations,
                 })
             }
             Err(e) => {
@@ -664,7 +667,7 @@ impl EVMServices {
         template: &mut BlockTemplate,
         tx: ExecuteTx,
         hash: XHash,
-    ) -> Result<()> {
+    ) -> Result<Vec<TokenMigrationRecord>> {
         if template.is_genesis_block() {
             return Err(
                 format_err!("genesis block, tx cannot be added into block template").into(),
@@ -672,9 +675,10 @@ impl EVMServices {
         }
 
         self.verify_tx_fees(template.get_block_base_fee_per_gas(), &tx)?;
-        let tx_update = self.update_block_template_state_from_tx(template, tx.clone())?;
+        let mut tx_update = self.update_block_template_state_from_tx(template, tx.clone())?;
+        let token_migrations = std::mem::take(&mut tx_update.token_migrations);
         template.add_tx(tx_update, hash)?;
-        Ok(())
+        Ok(token_migrations)
     }
 
     ///

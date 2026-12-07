@@ -4861,6 +4861,108 @@ bool ExecuteTokenMigrationEVM(std::size_t mnview_ptr, const TokenAmount oldAmoun
     return true;
 }
 
+bool PreviewTokenMigrationEVM(std::size_t mnview_ptr, const TokenAmount oldAmount, TokenAmount &newAmount) {
+    std::optional<CCustomCSView> copy;
+    auto cache = reinterpret_cast<CCustomCSView *>(static_cast<uintptr_t>(mnview_ptr));
+    if (!cache) {
+        // mnview_ptr will be 0 in case of a RPC `eth_call` or a debug_traceTransaction
+        copy.emplace(*pcustomcsview);
+        cache = &(*copy);
+    }
+
+    if (oldAmount.amount == 0) {
+        return false;
+    }
+
+    const auto token = cache->GetToken(DCT_ID{oldAmount.id});
+    if (!token) {
+        return false;
+    }
+
+    CDataStructureV0 lockedKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::LockedTokens};
+    CDataStructureV0 releaseKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::TokenLockRatio};
+    auto attributes = cache->GetAttributes();
+    const auto lockRatio = attributes->GetValue(releaseKey, CAmount{});
+    const auto lockedTokens = attributes->GetValue(lockedKey, CBalances{});
+    if (lockRatio > 0 && lockedTokens.balances.count(DCT_ID{oldAmount.id}) > 0) {
+        return false;
+    }
+
+    const auto idMultiplierPair = cache->GetTokenSplitMultiplier(oldAmount.id);
+    if (!idMultiplierPair) {
+        newAmount = oldAmount;
+        return true;
+    }
+
+    auto &[id, multiplierVariant] = *idMultiplierPair;
+
+    newAmount.id = id;
+
+    if (const auto multiplier64 = std::get_if<CAmount>(&multiplierVariant); multiplier64) {
+        newAmount.amount = CalculateNewAmount(*multiplier64, oldAmount.amount);
+    } else {
+        const auto multiplier32 = std::get<int32_t>(multiplierVariant);
+        newAmount.amount = CalculateNewAmount(multiplier32, oldAmount.amount);
+    }
+
+    if (newAmount.amount > static_cast<uint64_t>(std::numeric_limits<CAmount>::max())) {
+        return false;
+    }
+
+    // Read-only mirror of AddMintedTokens check when there is no additional split on new token.
+    if (const auto additionalSplit = cache->GetTokenSplitMultiplier(newAmount.id); !additionalSplit) {
+        const auto newToken = cache->GetToken(DCT_ID{id});
+        if (!newToken) {
+            return false;
+        }
+        if (!SafeAdd(newToken->minted, static_cast<CAmount>(newAmount.amount))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+Res CommitTokenMigrationEVM(CCustomCSView &view, const TokenAmount &oldAmount, const TokenAmount &newAmount) {
+    if (oldAmount.amount > static_cast<uint64_t>(std::numeric_limits<CAmount>::max()) ||
+        newAmount.amount > static_cast<uint64_t>(std::numeric_limits<CAmount>::max())) {
+        return Res::Err("Token migration amount out of range");
+    }
+
+    // Only increment minted tokens if there is no additional split on new token.
+    if (const auto additionalSplit = view.GetTokenSplitMultiplier(newAmount.id); !additionalSplit) {
+        if (const auto res = view.AddMintedTokens({newAmount.id}, static_cast<CAmount>(newAmount.amount)); !res) {
+            return res;
+        }
+    }
+
+    auto attributes = view.GetAttributes();
+    auto stats = attributes->GetValue(CTransferDomainStatsLive::Key, CTransferDomainStatsLive{});
+
+    // Transfer out old token
+    auto outAmount = CTokenAmount{{oldAmount.id}, static_cast<CAmount>(oldAmount.amount)};
+    stats.evmOut.Add(outAmount);
+    stats.evmCurrent.Sub(outAmount);
+    stats.evmDvmTotal.Add(outAmount);
+    stats.dvmIn.Add(outAmount);
+    stats.dvmCurrent.Add(outAmount);
+
+    // Transfer in new token
+    auto inAmount = CTokenAmount{{newAmount.id}, static_cast<CAmount>(newAmount.amount)};
+    stats.dvmEvmTotal.Add(inAmount);
+    stats.dvmOut.Add(inAmount);
+    stats.dvmCurrent.Sub(inAmount);
+    stats.evmIn.Add(inAmount);
+    stats.evmCurrent.Add(inAmount);
+
+    attributes->SetValue(CTransferDomainStatsLive::Key, stats);
+    if (const auto res = view.SetVariable(*attributes); !res) {
+        return res;
+    }
+
+    return Res::Ok();
+}
+
 Res ExecuteTokenMigrationTransferDomain(CCustomCSView &view, CTokenAmount &amount, bool &includedLock) {
     if (amount.nValue == 0) {
         return Res::Ok();

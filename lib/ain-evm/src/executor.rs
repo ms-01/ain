@@ -1,11 +1,13 @@
+use std::{cell::RefCell, rc::Rc};
+
 use ain_contracts::{get_transfer_domain_contract, FixedContract};
 use anyhow::format_err;
 use ethereum::{AccessList, EIP658ReceiptData, Log, ReceiptV3};
 use ethereum_types::{Bloom, H160, H256, U256};
 use evm::{
-    backend::{ApplyBackend, Backend},
-    executor::stack::{MemoryStackState, StackExecutor, StackSubstateMetadata},
-    Config, CreateScheme, ExitReason,
+    backend::{Apply, ApplyBackend, Backend, Basic},
+    executor::stack::{MemoryStackState, StackExecutor, StackState, StackSubstateMetadata},
+    Config, CreateScheme, ExitError, ExitReason, Transfer,
 };
 
 use log::trace;
@@ -25,7 +27,7 @@ use crate::{
     core::EVMCoreService,
     evm::BlockContext,
     fee::{calculate_current_prepay_gas_fee, calculate_gas_fee},
-    precompiles::MetachainPrecompiles,
+    precompiles::{MetachainPrecompiles, TokenMigrationRecord, TokenSplitTracker},
     transaction::{
         system::{
             DST20Data, DeployContractData, ExecuteTx, SystemTx, TransferDirection,
@@ -35,6 +37,178 @@ use crate::{
     },
     Result,
 };
+
+/// Wraps [`MemoryStackState`] to mirror EVM substate frame transitions
+/// (`enter`, `exit_commit`, `exit_revert`, `exit_discard`) into a shared
+/// [`TokenSplitTracker`] without modifying the external `evm` crate.
+pub(crate) struct TrackingStackState<'backend, 'config, B: Backend> {
+    inner: MemoryStackState<'backend, 'config, B>,
+    tracker: Rc<RefCell<TokenSplitTracker>>,
+}
+
+impl<'backend, 'config, B: Backend> TrackingStackState<'backend, 'config, B> {
+    pub(crate) fn new(
+        inner: MemoryStackState<'backend, 'config, B>,
+        tracker: Rc<RefCell<TokenSplitTracker>>,
+    ) -> Self {
+        Self { inner, tracker }
+    }
+
+    pub(crate) fn deconstruct(
+        self,
+    ) -> (
+        impl IntoIterator<Item = Apply<impl IntoIterator<Item = (H256, H256)>>>,
+        impl IntoIterator<Item = Log>,
+    ) {
+        self.inner.deconstruct()
+    }
+}
+
+impl<'backend, 'config, B: Backend> Backend for TrackingStackState<'backend, 'config, B> {
+    fn gas_price(&self) -> U256 {
+        self.inner.gas_price()
+    }
+    fn origin(&self) -> H160 {
+        self.inner.origin()
+    }
+    fn block_hash(&self, number: U256) -> H256 {
+        self.inner.block_hash(number)
+    }
+    fn block_number(&self) -> U256 {
+        self.inner.block_number()
+    }
+    fn block_coinbase(&self) -> H160 {
+        self.inner.block_coinbase()
+    }
+    fn block_timestamp(&self) -> U256 {
+        self.inner.block_timestamp()
+    }
+    fn block_difficulty(&self) -> U256 {
+        self.inner.block_difficulty()
+    }
+    fn block_randomness(&self) -> Option<H256> {
+        self.inner.block_randomness()
+    }
+    fn block_gas_limit(&self) -> U256 {
+        self.inner.block_gas_limit()
+    }
+    fn block_base_fee_per_gas(&self) -> U256 {
+        self.inner.block_base_fee_per_gas()
+    }
+    fn chain_id(&self) -> U256 {
+        self.inner.chain_id()
+    }
+    fn exists(&self, address: H160) -> bool {
+        self.inner.exists(address)
+    }
+    fn basic(&self, address: H160) -> Basic {
+        self.inner.basic(address)
+    }
+    fn code(&self, address: H160) -> Vec<u8> {
+        self.inner.code(address)
+    }
+    fn storage(&self, address: H160, key: H256) -> H256 {
+        self.inner.storage(address, key)
+    }
+    fn original_storage(&self, address: H160, key: H256) -> Option<H256> {
+        self.inner.original_storage(address, key)
+    }
+}
+
+impl<'backend, 'config, B: Backend> StackState<'config>
+    for TrackingStackState<'backend, 'config, B>
+{
+    fn metadata(&self) -> &StackSubstateMetadata<'config> {
+        self.inner.metadata()
+    }
+
+    fn metadata_mut(&mut self) -> &mut StackSubstateMetadata<'config> {
+        self.inner.metadata_mut()
+    }
+
+    fn enter(&mut self, gas_limit: u64, is_static: bool) {
+        self.tracker.borrow_mut().enter();
+        self.inner.enter(gas_limit, is_static);
+    }
+
+    fn exit_commit(&mut self) -> std::result::Result<(), ExitError> {
+        let res = self.inner.exit_commit();
+        if res.is_ok() {
+            self.tracker.borrow_mut().exit_commit();
+        }
+        res
+    }
+
+    fn exit_revert(&mut self) -> std::result::Result<(), ExitError> {
+        self.tracker.borrow_mut().exit_revert();
+        self.inner.exit_revert()
+    }
+
+    fn exit_discard(&mut self) -> std::result::Result<(), ExitError> {
+        self.tracker.borrow_mut().exit_discard();
+        self.inner.exit_discard()
+    }
+
+    fn is_empty(&self, address: H160) -> bool {
+        self.inner.is_empty(address)
+    }
+
+    fn deleted(&self, address: H160) -> bool {
+        self.inner.deleted(address)
+    }
+
+    fn is_cold(&self, address: H160) -> bool {
+        self.inner.is_cold(address)
+    }
+
+    fn is_storage_cold(&self, address: H160, key: H256) -> bool {
+        self.inner.is_storage_cold(address, key)
+    }
+
+    fn inc_nonce(&mut self, address: H160) -> std::result::Result<(), ExitError> {
+        self.inner.inc_nonce(address)
+    }
+
+    fn set_storage(&mut self, address: H160, key: H256, value: H256) {
+        self.inner.set_storage(address, key, value);
+    }
+
+    fn reset_storage(&mut self, address: H160) {
+        self.inner.reset_storage(address);
+    }
+
+    fn log(&mut self, address: H160, topics: Vec<H256>, data: Vec<u8>) {
+        self.inner.log(address, topics, data);
+    }
+
+    fn set_deleted(&mut self, address: H160) {
+        self.inner.set_deleted(address);
+    }
+
+    fn set_code(&mut self, address: H160, code: Vec<u8>) {
+        self.inner.set_code(address, code);
+    }
+
+    fn transfer(&mut self, transfer: Transfer) -> std::result::Result<(), ExitError> {
+        self.inner.transfer(transfer)
+    }
+
+    fn reset_balance(&mut self, address: H160) {
+        self.inner.reset_balance(address);
+    }
+
+    fn touch(&mut self, address: H160) {
+        self.inner.touch(address);
+    }
+
+    fn code_size(&self, address: H160) -> U256 {
+        self.inner.code_size(address)
+    }
+
+    fn code_hash(&self, address: H160) -> H256 {
+        self.inner.code_hash(address)
+    }
+}
 
 #[derive(Debug)]
 pub struct ExecutorContext<'a> {
@@ -162,6 +336,7 @@ impl<'backend> AinExecutor<'backend> {
             data,
             logs: Vec::new(),
             used_gas: executor.used_gas(),
+            token_migrations: Vec::new(),
         }
     }
 
@@ -205,11 +380,19 @@ impl<'backend> AinExecutor<'backend> {
             self.backend.vicinity.dvm_block,
         );
         let df25_active = is_df25_active(dvm_block, ain_cpp_imports::get_df25_height());
-        let state = MemoryStackState::new(metadata, self.backend);
+        let token_split_tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
+        let state = TrackingStackState::new(
+            MemoryStackState::new(metadata, self.backend),
+            Rc::clone(&token_split_tracker),
+        );
         let precompiles = if let Some(block_ctx) = block_ctx {
-            MetachainPrecompiles::new(block_ctx.mnview_ptr).with_df25_active(df25_active)
+            MetachainPrecompiles::new(block_ctx.mnview_ptr)
+                .with_df25_active(df25_active)
+                .with_token_split_tracker(Rc::clone(&token_split_tracker))
         } else {
-            MetachainPrecompiles::default().with_df25_active(df25_active)
+            MetachainPrecompiles::default()
+                .with_df25_active(df25_active)
+                .with_token_split_tracker(Rc::clone(&token_split_tracker))
         };
         let mut executor = StackExecutor::new_with_precompiles(state, &Self::CONFIG, &precompiles);
         let access_list = ctx
@@ -252,6 +435,11 @@ impl<'backend> AinExecutor<'backend> {
         }
         let (values, logs) = executor.into_state().deconstruct();
         let logs = logs.into_iter().collect::<Vec<_>>();
+        let token_migrations = if exit_reason.is_succeed() {
+            token_split_tracker.borrow_mut().take_committed()
+        } else {
+            Vec::new()
+        };
 
         ApplyBackend::apply(self.backend, values, logs.clone(), true);
 
@@ -277,6 +465,7 @@ impl<'backend> AinExecutor<'backend> {
                 data,
                 logs,
                 used_gas,
+                token_migrations,
             },
             receipt,
         ))
@@ -330,6 +519,7 @@ impl<'backend> AinExecutor<'backend> {
                     logs: tx_response.logs,
                     gas_fee,
                     receipt: (receipt, None),
+                    token_migrations: tx_response.token_migrations,
                 })
             }
             ExecuteTx::SystemTx(SystemTx::TransferDomain(TransferDomainData {
@@ -422,6 +612,7 @@ impl<'backend> AinExecutor<'backend> {
                     logs: tx_response.logs,
                     gas_fee: U256::zero(),
                     receipt: (receipt, None),
+                    token_migrations: Vec::new(),
                 })
             }
             ExecuteTx::SystemTx(SystemTx::DST20Bridge(DST20Data {
@@ -497,6 +688,7 @@ impl<'backend> AinExecutor<'backend> {
                     logs: tx_response.logs,
                     gas_fee: U256::zero(),
                     receipt: (receipt, None),
+                    token_migrations: Vec::new(),
                 })
             }
             ExecuteTx::SystemTx(SystemTx::DeployContract(DeployContractData {
@@ -534,6 +726,7 @@ impl<'backend> AinExecutor<'backend> {
                     logs: Vec::new(),
                     gas_fee: U256::zero(),
                     receipt: (receipt, Some(address)),
+                    token_migrations: Vec::new(),
                 })
             }
             ExecuteTx::SystemTx(SystemTx::UpdateContractName(UpdateContractNameData {
@@ -561,6 +754,7 @@ impl<'backend> AinExecutor<'backend> {
                     gas_fee: U256::zero(),
                     receipt: (receipt, Some(address)),
                     exec_flag: true,
+                    token_migrations: Vec::new(),
                 })
             }
         }
@@ -575,6 +769,7 @@ pub struct ApplyTxResult {
     pub logs: Vec<Log>,
     pub gas_fee: U256,
     pub receipt: ReceiptAndOptionalContractAddress,
+    pub token_migrations: Vec<TokenMigrationRecord>,
 }
 
 #[derive(Debug)]
@@ -583,6 +778,7 @@ pub struct TxResponse {
     pub data: Vec<u8>,
     pub logs: Vec<Log>,
     pub used_gas: u64,
+    pub token_migrations: Vec<TokenMigrationRecord>,
 }
 
 #[cfg(test)]
@@ -654,5 +850,72 @@ mod tests {
             assert!(is_df25_active(above, DF25_HEIGHT));
             assert!(is_valid_dst20_codehash(df25_hash, true));
         }
+    }
+
+    #[test]
+    fn tracking_stack_state_mirrors_substate_commit_revert_and_discard() {
+        use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+        use evm::{
+            backend::{MemoryBackend, MemoryVicinity},
+            executor::stack::{MemoryStackState, StackState, StackSubstateMetadata},
+            Config,
+        };
+
+        use super::{TokenMigrationRecord, TokenSplitTracker, TrackingStackState};
+
+        let config = Config::shanghai();
+        let vicinity = MemoryVicinity {
+            gas_price: Default::default(),
+            origin: Default::default(),
+            chain_id: Default::default(),
+            block_hashes: Vec::new(),
+            block_number: Default::default(),
+            block_coinbase: Default::default(),
+            block_timestamp: Default::default(),
+            block_difficulty: Default::default(),
+            block_randomness: None,
+            block_gas_limit: Default::default(),
+            block_base_fee_per_gas: Default::default(),
+        };
+        let backend = MemoryBackend::new(&vicinity, BTreeMap::new());
+        let tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
+        let mut state = TrackingStackState::new(
+            MemoryStackState::new(StackSubstateMetadata::new(1_000_000, &config), &backend),
+            Rc::clone(&tracker),
+        );
+
+        let m_commit = TokenMigrationRecord {
+            old_id: 1,
+            old_amount: 100,
+            new_id: 2,
+            new_amount: 200,
+        };
+        let m_revert = TokenMigrationRecord {
+            old_id: 1,
+            old_amount: 300,
+            new_id: 2,
+            new_amount: 600,
+        };
+        let m_discard = TokenMigrationRecord {
+            old_id: 1,
+            old_amount: 400,
+            new_id: 2,
+            new_amount: 800,
+        };
+
+        state.enter(0, false);
+        tracker.borrow_mut().record(m_commit);
+        state.exit_commit().expect("commit succeeds");
+
+        state.enter(0, false);
+        tracker.borrow_mut().record(m_revert);
+        state.exit_revert().expect("revert succeeds");
+
+        state.enter(0, false);
+        tracker.borrow_mut().record(m_discard);
+        state.exit_discard().expect("discard succeeds");
+
+        assert_eq!(tracker.borrow_mut().take_committed(), vec![m_commit]);
     }
 }

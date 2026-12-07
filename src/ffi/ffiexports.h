@@ -169,6 +169,7 @@ bool isDF25ActiveForNextBlock();
 uint64_t getBalanceOverflowHeight();
 uint64_t getMNVersionGateHeight();
 bool migrateTokensFromEVM(std::size_t mnview_ptr, TokenAmount old_amount, TokenAmount &new_amount);
+bool previewMigrateTokensFromEVM(std::size_t mnview_ptr, TokenAmount old_amount, TokenAmount &new_amount);
 bool isSkippedTx(std::array<uint8_t, 32> txHash);
 
 #endif  // DEFI_FFI_FFIEXPORTS_H
