@@ -93,9 +93,16 @@ struct OverlayData {
 }
 
 #[derive(Debug, Clone, Default)]
+struct OverlaySnapshot {
+    state: HashMap<H160, OverlayData>,
+    deletes: HashSet<H160>,
+    creates: HashSet<H160>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Overlay {
     state: HashMap<H160, OverlayData>,
-    changeset: Vec<HashMap<H160, OverlayData>>,
+    changeset: Vec<OverlaySnapshot>,
     deletes: HashSet<H160>,
     creates: HashSet<H160>,
 }
@@ -138,6 +145,20 @@ impl Overlay {
         self.deletes.insert(address);
     }
 
+    fn mark_delete_df25(&mut self, address: H160) {
+        self.deletes.insert(address);
+        self.state.remove(&address);
+        self.creates.remove(&address);
+    }
+
+    fn unmark_delete(&mut self, address: &H160) {
+        self.deletes.remove(address);
+    }
+
+    fn is_deleted(&self, address: &H160) -> bool {
+        self.deletes.contains(address)
+    }
+
     fn mark_create(&mut self, address: H160) {
         self.creates.insert(address);
     }
@@ -145,7 +166,17 @@ impl Overlay {
     // Keeps track of the number of TXs in the changeset.
     // Should be called after a TX has been fully processed.
     fn inc(&mut self) {
-        self.changeset.push(self.state.clone());
+        self.changeset.push(OverlaySnapshot {
+            state: self.state.clone(),
+            deletes: self.deletes.clone(),
+            creates: self.creates.clone(),
+        });
+    }
+
+    fn restore_snapshot(&mut self, snapshot: OverlaySnapshot) {
+        self.state = snapshot.state;
+        self.deletes = snapshot.deletes;
+        self.creates = snapshot.creates;
     }
 
     pub fn storage(&self, address: &H160) -> Option<&HashMap<H256, H256>> {
@@ -199,24 +230,29 @@ impl EVMBackend {
         self.overlay.inc()
     }
 
-    pub fn apply<I: IntoIterator<Item = (H256, H256)>>(
+    pub(crate) fn apply_with_df25<I: IntoIterator<Item = (H256, H256)>>(
         &mut self,
         address: H160,
         basic: Option<Basic>,
         code: Option<Vec<u8>>,
         storage: I,
         reset_storage: bool,
+        df25_active: bool,
     ) -> Result<Account> {
-        let mut account = self.get_account(&address).unwrap_or(Account {
-            nonce: U256::zero(),
-            balance: U256::zero(),
-            storage_root: H256::zero(),
-            // Invariant: EOAs are stored with H256::zero() (not keccak256("")).
-            // effective_nonce_for_account relies on code_hash.is_zero() to distinguish EOAs from contracts.
-            code_hash: H256::zero(),
-        });
+        let mut account = self
+            .get_account_with_df25(&address, df25_active)
+            .unwrap_or(Account {
+                nonce: U256::zero(),
+                balance: U256::zero(),
+                storage_root: H256::zero(),
+                // Invariant: EOAs are stored with H256::zero() (not keccak256("")).
+                // effective_nonce_for_account relies on code_hash.is_zero() to distinguish EOAs from contracts.
+                code_hash: H256::zero(),
+            });
 
-        if reset_storage || is_empty_account(&account) {
+        let was_empty = is_empty_account(&account);
+
+        if !df25_active && (reset_storage || was_empty) {
             self.overlay.mark_create(address);
         }
 
@@ -229,35 +265,77 @@ impl EVMBackend {
             account.nonce = basic.nonce;
         }
 
-        self.overlay.apply(
-            address,
-            account.clone(),
-            code,
-            storage.into_iter().collect(),
-            reset_storage,
-        );
+        let storage_map: HashMap<H256, H256> = storage.into_iter().collect();
+
+        if df25_active {
+            if !is_empty_account(&account) || !storage_map.is_empty() {
+                self.overlay.unmark_delete(&address);
+            } else if self.overlay.is_deleted(&address) {
+                return Ok(account);
+            }
+
+            if reset_storage || was_empty {
+                self.overlay.mark_create(address);
+            }
+        }
+
+        self.overlay
+            .apply(address, account.clone(), code, storage_map, reset_storage);
         Ok(account)
     }
 
+    pub fn apply<I: IntoIterator<Item = (H256, H256)>>(
+        &mut self,
+        address: H160,
+        basic: Option<Basic>,
+        code: Option<Vec<u8>>,
+        storage: I,
+        reset_storage: bool,
+    ) -> Result<Account> {
+        let df25_active = self.is_df25_active();
+        self.apply_with_df25(address, basic, code, storage, reset_storage, df25_active)
+    }
+
     pub fn clear_overlay(&mut self) {
-        self.overlay.state.clear()
+        self.overlay.state.clear();
+        self.overlay.deletes.clear();
+        self.overlay.creates.clear();
+        self.overlay.changeset.clear();
     }
 
     pub fn reset_to_last_changeset(&mut self) {
-        self.overlay.state = self.overlay.changeset.last().cloned().unwrap_or_default();
+        let snapshot = self.overlay.changeset.last().cloned().unwrap_or_default();
+        self.overlay.restore_snapshot(snapshot);
     }
 
     pub fn reset_from_tx(&mut self, index: usize) {
-        self.overlay.state = self
+        let snapshot = self
             .overlay
             .changeset
             .get(index)
             .cloned()
             .unwrap_or_default();
+        self.overlay.restore_snapshot(snapshot);
         self.overlay.changeset.truncate(index + 1);
     }
 
-    fn apply_overlay(&mut self, is_miner: bool) -> Result<()> {
+    pub(crate) fn apply_overlay_with_df25(
+        &mut self,
+        is_miner: bool,
+        df25_active: bool,
+    ) -> Result<()> {
+        if df25_active {
+            for address in self.overlay.deletes.drain() {
+                self.state
+                    .remove(address.as_bytes())
+                    .expect("Error removing address in state");
+
+                if !is_miner {
+                    self.trie_store.trie_db.trie_remove(address.as_bytes());
+                }
+            }
+        }
+
         for (
             address,
             OverlayData {
@@ -276,7 +354,7 @@ impl EVMBackend {
                 account.storage_root = GENESIS_STATE_ROOT;
             }
 
-            if self.overlay.deletes.contains(&address) {
+            if !df25_active && self.overlay.deletes.contains(&address) {
                 self.state
                     .remove(address.as_bytes())
                     .expect("Error removing address in state");
@@ -319,12 +397,19 @@ impl EVMBackend {
                 .insert(address.as_bytes(), account.rlp_bytes().as_ref())
                 .map_err(|e| BackendError::TrieError(format!("{e}")))?;
         }
+
+        self.overlay.deletes.clear();
+        self.overlay.creates.clear();
         Ok(())
     }
 
-    pub fn commit(&mut self, is_miner: bool) -> Result<H256> {
-        self.apply_overlay(is_miner)?;
+    pub(crate) fn commit_with_df25(&mut self, is_miner: bool, df25_active: bool) -> Result<H256> {
+        self.apply_overlay_with_df25(is_miner, df25_active)?;
         Ok(self.state.commit().into())
+    }
+
+    pub fn commit(&mut self, is_miner: bool) -> Result<H256> {
+        self.commit_with_df25(is_miner, self.is_df25_active())
     }
 
     pub fn update_vicinity_from_tx(&mut self, tx: &SignedTx) -> Result<()> {
@@ -402,7 +487,14 @@ impl EVMBackend {
 }
 
 impl EVMBackend {
-    pub fn get_account(&self, address: &H160) -> Option<Account> {
+    pub(crate) fn get_account_with_df25(
+        &self,
+        address: &H160,
+        df25_active: bool,
+    ) -> Option<Account> {
+        if df25_active && self.overlay.is_deleted(address) {
+            return None;
+        }
         self.overlay.get_account(address).or_else(|| {
             self.state
                 .get(address.as_bytes())
@@ -411,20 +503,34 @@ impl EVMBackend {
         })
     }
 
+    pub fn get_account(&self, address: &H160) -> Option<Account> {
+        self.get_account_with_df25(address, self.is_df25_active())
+    }
+
     pub(crate) fn is_df25_active(&self) -> bool {
         if self.vicinity.dvm_block.is_none() {
             return false;
         }
-        crate::executor::is_df25_active(self.vicinity.dvm_block, ain_cpp_imports::get_df25_height())
+        #[cfg(test)]
+        {
+            false
+        }
+        #[cfg(not(test))]
+        {
+            crate::executor::is_df25_active(
+                self.vicinity.dvm_block,
+                ain_cpp_imports::get_df25_height(),
+            )
+        }
     }
 
     pub(crate) fn get_nonce_with_df25(&self, address: &H160, df25_active: bool) -> U256 {
-        let account = self.get_account(address);
+        let account = self.get_account_with_df25(address, df25_active);
         effective_nonce_for_account(account.as_ref(), df25_active)
     }
 
     pub(crate) fn basic_with_df25(&self, address: H160, df25_active: bool) -> Basic {
-        let account = self.get_account(&address);
+        let account = self.get_account_with_df25(&address, df25_active);
         let balance = account.as_ref().map(|a| a.balance).unwrap_or_default();
         let apply_offset =
             df25_active && address == self.vicinity.origin && !self.vicinity.origin.is_zero();
@@ -436,18 +542,72 @@ impl EVMBackend {
         Basic { balance, nonce }
     }
 
+    pub(crate) fn exists_with_df25(&self, address: H160, df25_active: bool) -> bool {
+        self.get_account_with_df25(&address, df25_active).is_some()
+    }
+
+    pub(crate) fn code_with_df25(&self, address: H160, df25_active: bool) -> Vec<u8> {
+        if df25_active && self.overlay.is_deleted(&address) {
+            return Vec::new();
+        }
+        self.overlay.get_code(&address).unwrap_or_else(|| {
+            self.get_account_with_df25(&address, df25_active)
+                .and_then(|account| {
+                    self.storage
+                        .get_code_by_hash(address, account.code_hash)
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn storage_with_df25(&self, address: H160, index: H256, df25_active: bool) -> H256 {
+        let Some(account) = self.get_account_with_df25(&address, df25_active) else {
+            return H256::zero();
+        };
+
+        self.overlay
+            .storage_val(&address, &index)
+            .unwrap_or_else(|| {
+                self.trie_store
+                    .trie_db
+                    .trie_restore(address.as_ref(), None, account.storage_root.into())
+                    .ok()
+                    .and_then(|trie| trie.get(index.as_bytes()).ok().flatten())
+                    .map(|res| H256::from_slice(res.as_ref()))
+                    .unwrap_or_default()
+            })
+    }
+
     pub fn get_nonce(&self, address: &H160) -> U256 {
         self.get_nonce_with_df25(address, self.is_df25_active())
     }
 
-    pub fn get_balance(&self, address: &H160) -> U256 {
-        self.get_account(address)
+    pub(crate) fn get_balance_with_df25(&self, address: &H160, df25_active: bool) -> U256 {
+        self.get_account_with_df25(address, df25_active)
             .map(|acc| acc.balance)
             .unwrap_or_default()
     }
 
+    pub fn get_balance(&self, address: &H160) -> U256 {
+        self.get_balance_with_df25(address, self.is_df25_active())
+    }
+
     pub fn get_contract_storage(&self, contract: H160, index: H256) -> Result<U256> {
         Ok(U256::from(self.storage(contract, index).as_bytes()))
+    }
+
+    pub(crate) fn deploy_contract_with_df25(
+        &mut self,
+        address: &H160,
+        code: Vec<u8>,
+        storage: Vec<(H256, H256)>,
+        df25_active: bool,
+    ) -> Result<()> {
+        self.apply_with_df25(*address, None, Some(code), storage, true, df25_active)?;
+
+        Ok(())
     }
 
     pub fn deploy_contract(
@@ -456,9 +616,7 @@ impl EVMBackend {
         code: Vec<u8>,
         storage: Vec<(H256, H256)>,
     ) -> Result<()> {
-        self.apply(*address, None, Some(code), storage, true)?;
-
-        Ok(())
+        self.deploy_contract_with_df25(address, code, storage, self.is_df25_active())
     }
 
     pub fn update_storage(&mut self, address: &H160, storage: Vec<(H256, H256)>) -> Result<()> {
@@ -522,48 +680,23 @@ impl Backend for EVMBackend {
     }
 
     fn exists(&self, address: H160) -> bool {
-        self.get_account(&address).is_some()
+        self.exists_with_df25(address, self.is_df25_active())
     }
 
     fn basic(&self, address: H160) -> Basic {
         trace!(target: "backend", "[EVMBackend] basic for address {:x?}", address);
-        let df25_active = !self.vicinity.origin.is_zero()
-            && address == self.vicinity.origin
-            && self.is_df25_active();
+        let df25_active = self.is_df25_active();
         self.basic_with_df25(address, df25_active)
     }
 
     fn code(&self, address: H160) -> Vec<u8> {
         trace!(target: "backend", "[EVMBackend] code for address {:x?}", address);
-        self.overlay.get_code(&address).unwrap_or_else(|| {
-            self.get_account(&address)
-                .and_then(|account| {
-                    self.storage
-                        .get_code_by_hash(address, account.code_hash)
-                        .ok()
-                        .flatten()
-                })
-                .unwrap_or_default()
-        })
+        self.code_with_df25(address, self.is_df25_active())
     }
 
     fn storage(&self, address: H160, index: H256) -> H256 {
         trace!(target: "backend", "[EVMBackend] Getting storage for address {:x?} at index {:x?}", address, index);
-        let Some(account) = self.get_account(&address) else {
-            return H256::zero();
-        };
-
-        self.overlay
-            .storage_val(&address, &index)
-            .unwrap_or_else(|| {
-                self.trie_store
-                    .trie_db
-                    .trie_restore(address.as_ref(), None, account.storage_root.into())
-                    .ok()
-                    .and_then(|trie| trie.get(index.as_bytes()).ok().flatten())
-                    .map(|res| H256::from_slice(res.as_ref()))
-                    .unwrap_or_default()
-            })
+        self.storage_with_df25(address, index, self.is_df25_active())
     }
 
     fn original_storage(&self, address: H160, index: H256) -> Option<H256> {
@@ -572,9 +705,14 @@ impl Backend for EVMBackend {
     }
 }
 
-impl ApplyBackend for EVMBackend {
-    fn apply<A, I, L>(&mut self, values: A, _logs: L, delete_empty: bool)
-    where
+impl EVMBackend {
+    pub(crate) fn apply_backend_with_df25<A, I, L>(
+        &mut self,
+        values: A,
+        _logs: L,
+        delete_empty: bool,
+        df25_active: bool,
+    ) where
         A: IntoIterator<Item = Apply<I>>,
         I: IntoIterator<Item = (H256, H256)>,
         L: IntoIterator<Item = Log>,
@@ -596,28 +734,60 @@ impl ApplyBackend for EVMBackend {
                     );
 
                     let new_account = self
-                        .apply(address, Some(basic), code, storage, reset_storage)
+                        .apply_with_df25(
+                            address,
+                            Some(basic),
+                            code,
+                            storage,
+                            reset_storage,
+                            df25_active,
+                        )
                         .expect("Error applying state");
 
                     if is_empty_account(&new_account) && delete_empty {
                         trace!("Deleting empty address {:x?}", address);
-                        self.overlay.mark_delete(address);
+                        if df25_active {
+                            self.overlay.mark_delete_df25(address);
+                        } else {
+                            self.overlay.mark_delete(address);
+                        }
                     }
                 }
                 Apply::Delete { address } => {
                     trace!("Deleting address {:x?}", address);
-                    self.apply(address, None, None, vec![], false)
-                        .expect("Error applying state");
-                    self.overlay.mark_delete(address);
+                    if df25_active {
+                        self.overlay.mark_delete_df25(address);
+                    } else {
+                        self.apply_with_df25(address, None, None, vec![], false, false)
+                            .expect("Error applying state");
+                        self.overlay.mark_delete(address);
+                    }
                 }
             }
         }
     }
 }
 
+impl ApplyBackend for EVMBackend {
+    fn apply<A, I, L>(&mut self, values: A, logs: L, delete_empty: bool)
+    where
+        A: IntoIterator<Item = Apply<I>>,
+        I: IntoIterator<Item = (H256, H256)>,
+        L: IntoIterator<Item = Log>,
+    {
+        let df25_active = self.is_df25_active();
+        self.apply_backend_with_df25(values, logs, delete_empty, df25_active);
+    }
+}
+
 impl EVMBackend {
-    pub fn add_balance(&mut self, address: H160, amount: U256) -> Result<()> {
-        let account = self.get_account(&address);
+    pub(crate) fn add_balance_with_df25(
+        &mut self,
+        address: H160,
+        amount: U256,
+        df25_active: bool,
+    ) -> Result<()> {
+        let account = self.get_account_with_df25(&address, df25_active);
         let balance = account.as_ref().map(|a| a.balance).unwrap_or_default();
         let nonce = account.as_ref().map(|a| a.nonce).unwrap_or_default();
 
@@ -628,8 +798,19 @@ impl EVMBackend {
             nonce,
         };
 
-        self.apply(address, Some(new_basic), None, Vec::new(), false)?;
+        self.apply_with_df25(
+            address,
+            Some(new_basic),
+            None,
+            Vec::new(),
+            false,
+            df25_active,
+        )?;
         Ok(())
+    }
+
+    pub fn add_balance(&mut self, address: H160, amount: U256) -> Result<()> {
+        self.add_balance_with_df25(address, amount, self.is_df25_active())
     }
 
     pub fn sub_balance(&mut self, address: H160, amount: U256) -> Result<()> {

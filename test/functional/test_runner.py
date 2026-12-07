@@ -377,6 +377,7 @@ BASE_SCRIPTS = [
     "feature_evm_precompile_access_cost_df25.py",
     "feature_evm_modexp_df25.py",
     "feature_evm_nonce_offset_df25.py",
+    "feature_evm_overlay_deletes_df25.py",
     "feature_evm_genesis.py",
     "feature_evm_mempool.py",
     "feature_evm_rbf_fraction.py",
