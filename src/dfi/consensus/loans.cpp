@@ -692,6 +692,13 @@ Res CLoansConsensus::operator()(const CLoanTakeLoanMessage &obj) const {
         tokenDUSD = mnview.GetToken("DUSD");
     }
 
+    if (Consensus::IsDF25Active(height, consensus) && tokenDUSD && loanAmounts) {
+        if (const auto it = loanAmounts->balances.find(tokenDUSD->first);
+            it != loanAmounts->balances.end() && it->second > 0) {
+            hasDUSDLoans = true;
+        }
+    }
+
     uint64_t totalLoansActivePrice = 0, totalLoansNextPrice = 0;
     for (const auto &[tokenId, tokenAmount] : obj.amounts.balances) {
         if (height >= static_cast<uint32_t>(consensus.DF18FortCanningGreatWorldHeight)) {

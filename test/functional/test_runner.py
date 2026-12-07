@@ -443,6 +443,7 @@ BASE_SCRIPTS = [
     "feature_negative_interest.py",
     "rpc_getstoredinterest.py",
     "feature_dusd_loans.py",
+    "feature_loan_takeloan_existing_dusd_df25.py",
     # Don't append tests at the end to avoid merge conflicts
     # Put them in a random line within the section that fits their approximate run-time
 ]
