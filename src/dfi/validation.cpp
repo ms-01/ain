@@ -683,10 +683,26 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
     if (!loanDestruction.empty()) {
         CCustomCSView viewCache(cache);
         auto defaultLoanScheme = cache.GetDefaultLoanScheme();
+        const bool isDF25 = Consensus::IsDF25Active(pindex->nHeight, consensus);
         cache.ForEachVault([&](const CVaultId &vaultId, CVaultData vault) {
             if (!cache.GetLoanScheme(vault.schemeId)) {
                 vault.schemeId = *defaultLoanScheme;
                 viewCache.UpdateVault(vaultId, vault);
+                if (isDF25) {
+                    if (const auto loanTokens = viewCache.GetLoanTokens(vaultId)) {
+                        for (const auto &[tokenId, tokenAmount] : loanTokens->balances) {
+                            if (const auto loanToken = viewCache.GetLoanTokenByID(tokenId)) {
+                                CheckOrLog(__func__,
+                                           viewCache.IncreaseInterest(static_cast<uint32_t>(pindex->nHeight),
+                                                                      vaultId,
+                                                                      vault.schemeId,
+                                                                      tokenId,
+                                                                      loanToken->interest,
+                                                                      0));
+                            }
+                        }
+                    }
+                }
             }
             return true;
         });
