@@ -421,6 +421,484 @@ fn backend_error_display_covers_all_variants() {
     }
 }
 
+#[test]
+fn backend_overlay_delete_then_write_pre_and_post_df25() {
+    // Pre-DF25 (df25_active = false): empty-touch followed by same-block write
+    // preserves legacy behavior (account is still wiped at commit time).
+    {
+        let (_guard, mut backend, trie_store, storage, dir) = new_backend(Vicinity::default());
+        let addr = H160::from_low_u64_be(0x31801);
+
+        backend.apply_backend_with_df25(
+            vec![Apply::Modify {
+                address: addr,
+                basic: Basic {
+                    balance: U256::zero(),
+                    nonce: U256::zero(),
+                },
+                code: None,
+                storage: Vec::<(H256, H256)>::new(),
+                reset_storage: false,
+            }],
+            Vec::new(),
+            true,
+            false,
+        );
+        backend
+            .add_balance_with_df25(addr, U256::from(500), false)
+            .unwrap();
+
+        let root = backend.commit_with_df25(false, false).unwrap();
+        let restored = EVMBackend::from_root(
+            root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+        assert!(!restored.exists_with_df25(addr, false));
+        assert_eq!(restored.get_balance_with_df25(&addr, false), U256::zero());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Post-DF25 (df25_active = true): empty-touch followed by non-empty writes
+    // clears the delete marker and persists balance, nonce, code, and storage,
+    // while a subsequent 0-value write keeps an empty account deleted.
+    {
+        let (_guard, mut backend, trie_store, storage, dir) = new_backend(Vicinity {
+            block_number: U256::from(10),
+            ..Vicinity::default()
+        });
+        let eoa_balance = H160::from_low_u64_be(0x31802);
+        let eoa_nonce = H160::from_low_u64_be(0x31803);
+        let contract = H160::from_low_u64_be(0x31804);
+        let still_empty = H160::from_low_u64_be(0x31805);
+        let slot = H256::from_low_u64_be(7);
+        let val = H256::from_low_u64_be(0x99);
+        let code = vec![0x60, 0x01, 0x60, 0x00, 0x52];
+
+        // Touch all four addresses as empty with delete_empty = true
+        for addr in [eoa_balance, eoa_nonce, contract, still_empty] {
+            backend.apply_backend_with_df25(
+                vec![Apply::Modify {
+                    address: addr,
+                    basic: Basic {
+                        balance: U256::zero(),
+                        nonce: U256::zero(),
+                    },
+                    code: None,
+                    storage: Vec::<(H256, H256)>::new(),
+                    reset_storage: false,
+                }],
+                Vec::new(),
+                true,
+                true,
+            );
+            assert!(!backend.exists_with_df25(addr, true));
+        }
+
+        // Subsequent same-block writes
+        backend
+            .add_balance_with_df25(eoa_balance, U256::from(500), true)
+            .unwrap();
+        backend
+            .apply_with_df25(
+                eoa_nonce,
+                Some(Basic {
+                    balance: U256::from(250),
+                    nonce: U256::from(DF25_EVM_NONCE_OFFSET + 1),
+                }),
+                None,
+                Vec::new(),
+                false,
+                true,
+            )
+            .unwrap();
+        backend
+            .deploy_contract_with_df25(&contract, code.clone(), vec![(slot, val)], true)
+            .unwrap();
+        // 0-value add_balance on already-deleted address must not resurrect an empty account
+        backend
+            .add_balance_with_df25(still_empty, U256::zero(), true)
+            .unwrap();
+
+        assert!(backend.exists_with_df25(eoa_balance, true));
+        assert!(backend.exists_with_df25(eoa_nonce, true));
+        assert!(backend.exists_with_df25(contract, true));
+        assert!(!backend.exists_with_df25(still_empty, true));
+
+        let root = backend.commit_with_df25(false, true).unwrap();
+        let restored = EVMBackend::from_root(
+            root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+
+        assert!(restored.exists_with_df25(eoa_balance, true));
+        assert_eq!(
+            restored.get_balance_with_df25(&eoa_balance, true),
+            U256::from(500)
+        );
+
+        assert!(restored.exists_with_df25(eoa_nonce, true));
+        assert_eq!(
+            restored.get_balance_with_df25(&eoa_nonce, true),
+            U256::from(250)
+        );
+        assert_eq!(
+            restored.get_nonce_with_df25(&eoa_nonce, true),
+            U256::from(DF25_EVM_NONCE_OFFSET + 1)
+        );
+
+        assert!(restored.exists_with_df25(contract, true));
+        assert_eq!(restored.code_with_df25(contract, true), code);
+        assert_eq!(restored.storage_with_df25(contract, slot, true), val);
+
+        assert!(!restored.exists_with_df25(still_empty, true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn backend_overlay_selfdestruct_then_read_and_recreate_post_df25() {
+    let (_guard, mut backend, trie_store, storage, dir) = new_backend(Vicinity {
+        block_number: U256::from(20),
+        origin: H160::from_low_u64_be(0x9999),
+        ..Vicinity::default()
+    });
+
+    let contract = H160::from_low_u64_be(0x31810);
+    let pure_delete = H160::from_low_u64_be(0x31811);
+    let old_slot = H256::from_low_u64_be(1);
+    let old_val = H256::from_low_u64_be(0xaa);
+    let new_slot = H256::from_low_u64_be(2);
+    let new_val = H256::from_low_u64_be(0xbb);
+    let old_code = vec![0x60, 0xaa, 0x00];
+    let new_code = vec![0x60, 0xbb, 0x60, 0x00, 0xf3];
+
+    // Commit two contracts in a prior block
+    backend
+        .apply_with_df25(
+            contract,
+            Some(Basic {
+                balance: U256::from(1_000),
+                nonce: U256::from(1),
+            }),
+            Some(old_code.clone()),
+            vec![(old_slot, old_val)],
+            true,
+            true,
+        )
+        .unwrap();
+    backend
+        .apply_with_df25(
+            pure_delete,
+            Some(Basic {
+                balance: U256::from(500),
+                nonce: U256::from(1),
+            }),
+            Some(old_code.clone()),
+            vec![(old_slot, old_val)],
+            true,
+            true,
+        )
+        .unwrap();
+    let root1 = backend.commit_with_df25(false, true).unwrap();
+
+    // Next block: SELFDESTRUCT both contracts
+    let mut block2 = EVMBackend::from_root(
+        root1,
+        Arc::clone(&trie_store),
+        Arc::clone(&storage),
+        Vicinity {
+            block_number: U256::from(21),
+            origin: H160::from_low_u64_be(0x9999),
+            ..Vicinity::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    block2.apply_backend_with_df25(
+        vec![
+            Apply::<Vec<(H256, H256)>>::Delete { address: contract },
+            Apply::<Vec<(H256, H256)>>::Delete {
+                address: pure_delete,
+            },
+        ],
+        Vec::new(),
+        true,
+        true,
+    );
+
+    // Immediately after Apply::Delete post-DF25, all read paths must observe the contract as absent
+    assert!(block2.get_account_with_df25(&contract, true).is_none());
+    assert!(!block2.exists_with_df25(contract, true));
+    assert_eq!(block2.get_balance_with_df25(&contract, true), U256::zero());
+    assert_eq!(
+        block2.basic_with_df25(contract, true),
+        Basic {
+            balance: U256::zero(),
+            nonce: U256::zero(),
+        }
+    );
+    assert_eq!(
+        block2.get_nonce_with_df25(&contract, true),
+        U256::from(DF25_EVM_NONCE_OFFSET)
+    );
+    assert!(block2.code_with_df25(contract, true).is_empty());
+    assert_eq!(
+        block2.storage_with_df25(contract, old_slot, true),
+        H256::zero()
+    );
+
+    // Re-create `contract` in the same block with new code, storage, and balance
+    block2
+        .deploy_contract_with_df25(&contract, new_code.clone(), vec![(new_slot, new_val)], true)
+        .unwrap();
+    block2
+        .add_balance_with_df25(contract, U256::from(250), true)
+        .unwrap();
+
+    // Old balance/code/storage must not resurrect; new state must be visible
+    assert!(block2.exists_with_df25(contract, true));
+    assert_eq!(
+        block2.get_balance_with_df25(&contract, true),
+        U256::from(250)
+    );
+    assert_eq!(block2.code_with_df25(contract, true), new_code);
+    assert_eq!(
+        block2.storage_with_df25(contract, old_slot, true),
+        H256::zero()
+    );
+    assert_eq!(
+        block2.storage_with_df25(contract, new_slot, true),
+        new_val
+    );
+
+    let root2 = block2.commit_with_df25(false, true).unwrap();
+    let restored = EVMBackend::from_root(
+        root2,
+        Arc::clone(&trie_store),
+        Arc::clone(&storage),
+        Vicinity::default(),
+        None,
+    )
+    .unwrap();
+
+    // Recreated contract persists cleanly without old storage
+    assert!(restored.exists_with_df25(contract, true));
+    assert_eq!(
+        restored.get_balance_with_df25(&contract, true),
+        U256::from(250)
+    );
+    assert_eq!(restored.code_with_df25(contract, true), new_code);
+    assert_eq!(
+        restored.storage_with_df25(contract, old_slot, true),
+        H256::zero()
+    );
+    assert_eq!(
+        restored.storage_with_df25(contract, new_slot, true),
+        new_val
+    );
+
+    // Purely deleted contract is removed from MPT
+    assert!(!restored.exists_with_df25(pure_delete, true));
+    assert_eq!(
+        restored.get_balance_with_df25(&pure_delete, true),
+        U256::zero()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backend_overlay_changeset_rollback_restores_deletes_and_creates() {
+    for df25_active in [false, true] {
+        let (_guard, mut base, trie_store, storage, dir) = new_backend(Vicinity {
+            block_number: U256::from(30),
+            ..Vicinity::default()
+        });
+        let existing = H160::from_low_u64_be(0x31820);
+        let helper = H160::from_low_u64_be(0x31821);
+        let evicted_target = H160::from_low_u64_be(0x31822);
+        let evicted_created = H160::from_low_u64_be(0x31823);
+
+        base.add_balance_with_df25(existing, U256::from(1_000), df25_active)
+            .unwrap();
+        let initial_root = base.commit_with_df25(false, df25_active).unwrap();
+
+        // 1. reset_to_last_changeset rolls back uncommitted Apply::Delete so subsequent
+        // writes produce the exact same state_root as a clean validator without the failed tx.
+        let mut miner = EVMBackend::from_root(
+            initial_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+        let mut validator = EVMBackend::from_root(
+            initial_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+
+        miner
+            .add_balance_with_df25(helper, U256::from(50), df25_active)
+            .unwrap();
+        miner.increase_tx_count();
+        validator
+            .add_balance_with_df25(helper, U256::from(50), df25_active)
+            .unwrap();
+        validator.increase_tx_count();
+
+        // Failed tx on miner deletes `existing`, then rolls back
+        miner.apply_backend_with_df25(
+            vec![Apply::<Vec<(H256, H256)>>::Delete { address: existing }],
+            Vec::new(),
+            true,
+            df25_active,
+        );
+        miner.reset_to_last_changeset();
+
+        // Next valid tx credits `existing` on both miner and validator
+        miner
+            .add_balance_with_df25(existing, U256::from(100), df25_active)
+            .unwrap();
+        validator
+            .add_balance_with_df25(existing, U256::from(100), df25_active)
+            .unwrap();
+
+        let miner_root = miner.commit_with_df25(true, df25_active).unwrap();
+        let validator_root = validator.commit_with_df25(false, df25_active).unwrap();
+        assert_eq!(miner_root, validator_root);
+        assert_eq!(
+            validator.get_balance_with_df25(&existing, df25_active),
+            U256::from(1_100)
+        );
+
+        // 2. reset_from_tx rolls back deletes and creates from evicted txs
+        let mut miner2 = EVMBackend::from_root(
+            initial_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+        let mut validator2 = EVMBackend::from_root(
+            initial_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+
+        // Tx 0: credit existing by 100
+        miner2
+            .add_balance_with_df25(existing, U256::from(100), df25_active)
+            .unwrap();
+        miner2.increase_tx_count();
+        validator2
+            .add_balance_with_df25(existing, U256::from(100), df25_active)
+            .unwrap();
+        validator2.increase_tx_count();
+
+        // Tx 1 (will be evicted): empty-touch evicted_target + create evicted_created
+        miner2.apply_backend_with_df25(
+            vec![Apply::Modify {
+                address: evicted_target,
+                basic: Basic {
+                    balance: U256::zero(),
+                    nonce: U256::zero(),
+                },
+                code: None,
+                storage: Vec::<(H256, H256)>::new(),
+                reset_storage: false,
+            }],
+            Vec::new(),
+            true,
+            df25_active,
+        );
+        miner2
+            .add_balance_with_df25(evicted_created, U256::from(777), df25_active)
+            .unwrap();
+        miner2.increase_tx_count();
+
+        // Evict back to tx 0
+        miner2.reset_from_tx(0);
+
+        // Tx 2: credit evicted_target by 300
+        miner2
+            .add_balance_with_df25(evicted_target, U256::from(300), df25_active)
+            .unwrap();
+        validator2
+            .add_balance_with_df25(evicted_target, U256::from(300), df25_active)
+            .unwrap();
+
+        let miner2_root = miner2.commit_with_df25(true, df25_active).unwrap();
+        let validator2_root = validator2.commit_with_df25(false, df25_active).unwrap();
+        assert_eq!(miner2_root, validator2_root);
+        assert_eq!(
+            validator2.get_balance_with_df25(&evicted_target, df25_active),
+            U256::from(300)
+        );
+        assert!(!validator2.exists_with_df25(evicted_created, df25_active));
+
+        // 3. clear_overlay clears deletes, creates, state, and changeset
+        let mut cleared = EVMBackend::from_root(
+            initial_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+        cleared.apply_backend_with_df25(
+            vec![Apply::<Vec<(H256, H256)>>::Delete { address: existing }],
+            Vec::new(),
+            true,
+            df25_active,
+        );
+        cleared
+            .add_balance_with_df25(evicted_created, U256::from(123), df25_active)
+            .unwrap();
+        cleared.increase_tx_count();
+        cleared.clear_overlay();
+
+        cleared
+            .add_balance_with_df25(existing, U256::from(50), df25_active)
+            .unwrap();
+        let cleared_root = cleared.commit_with_df25(false, df25_active).unwrap();
+        let restored = EVMBackend::from_root(
+            cleared_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            restored.get_balance_with_df25(&existing, df25_active),
+            U256::from(1_050)
+        );
+        assert!(!restored.exists_with_df25(evicted_created, df25_active));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 // ============================================================================
 // contract/dst20.rs tests
 // ============================================================================
