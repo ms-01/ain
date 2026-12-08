@@ -42,6 +42,9 @@ class GetblockstatsTest(DefiTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
+        # Static pre-DF25 blocks in data/rpc_getblockstats.json contain legacy
+        # signatures without SIGHASH_FORKID.
+        self.extra_args = [["-df25height=-1"]]
 
     def get_stats(self):
         return [
