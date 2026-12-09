@@ -18,6 +18,10 @@ Verifies:
    - Same-block 0-value call to a precomputed CREATE2 target address followed
      by a factory CREATE2 deployment preserves the deployed bytecode and
      constructor storage.
+   - Lone 0-value call to a fresh never-existing address (no subsequent write)
+     across a miner (is_miner=true) and a validating peer (is_miner=false,
+     exercising trie_remove) completes without panic and produces identical
+     block hashes, state roots, and absent account state.
 """
 
 from test_framework.evm_key_pair import EvmKeyPair
@@ -64,34 +68,34 @@ CREATE2_FACTORY_INITCODE = "0x6029600c60003960296000f3" + CREATE2_FACTORY_RUNTIM
 
 class EvmOverlayDeletesDF25Test(DefiTestFramework):
     def set_test_params(self):
-        self.num_nodes = 1
+        self.num_nodes = 2
         self.setup_clean_chain = True
-        self.extra_args = [
-            [
-                "-dummypos=0",
-                "-txnotokens=0",
-                "-amkheight=50",
-                "-bayfrontheight=51",
-                "-dakotaheight=51",
-                "-eunosheight=80",
-                "-fortcanningheight=82",
-                "-fortcanninghillheight=84",
-                "-fortcanningroadheight=86",
-                "-fortcanningcrunchheight=88",
-                "-fortcanningspringheight=90",
-                "-fortcanninggreatworldheight=94",
-                "-fortcanningepilogueheight=96",
-                "-grandcentralheight=101",
-                "-metachainheight=105",
-                "-df23height=105",
-                "-df24height=105",
-                f"-df25height={DF25_HEIGHT}",
-                "-subsidytest=1",
-            ]
+        node_args = [
+            "-dummypos=0",
+            "-txnotokens=0",
+            "-amkheight=50",
+            "-bayfrontheight=51",
+            "-dakotaheight=51",
+            "-eunosheight=80",
+            "-fortcanningheight=82",
+            "-fortcanninghillheight=84",
+            "-fortcanningroadheight=86",
+            "-fortcanningcrunchheight=88",
+            "-fortcanningspringheight=90",
+            "-fortcanninggreatworldheight=94",
+            "-fortcanningepilogueheight=96",
+            "-grandcentralheight=101",
+            "-metachainheight=105",
+            "-df23height=105",
+            "-df24height=105",
+            f"-df25height={DF25_HEIGHT}",
+            "-subsidytest=1",
         ]
+        self.extra_args = [node_args, node_args]
 
     def setup(self):
         self.node = self.nodes[0]
+        self.peer = self.nodes[1]
         self.w3 = self.node.w3
         self.dvm_address = self.node.get_genesis_keys().ownerAuthAddress
         self.sender_pair = EvmKeyPair.from_node(self.node)
@@ -116,6 +120,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
 
         self.node.utxostoaccount({self.dvm_address: "200@DFI"})
         self.node.generate(1)
+        self.sync_blocks()
 
         self.node.transferdomain(
             [
@@ -127,6 +132,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
             ]
         )
         self.node.generate(1)
+        self.sync_blocks()
 
     def sign_tx(
         self,
@@ -191,6 +197,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
         tx1 = self.send_raw(self.sender_pair, nonce=n, to=a_pre, value=0)
         tx2 = self.send_raw(self.sender_pair, nonce=n + 1, to=a_pre, value=10**18)
         self.node.generate(1)
+        self.sync_blocks()
 
         r1 = self.w3.eth.wait_for_transaction_receipt(tx1)
         r2 = self.w3.eth.wait_for_transaction_receipt(tx2)
@@ -204,6 +211,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
         blocks_needed = DF25_HEIGHT - self.node.getblockcount()
         assert blocks_needed > 0
         self.node.generate(blocks_needed)
+        self.sync_blocks()
         assert_equal(self.node.getblockcount(), DF25_HEIGHT)
 
         # ------------------------------------------------------------------
@@ -218,6 +226,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
         tx1 = self.send_raw(self.sender_pair, nonce=n, to=a_post, value=0)
         tx2 = self.send_raw(self.sender_pair, nonce=n + 1, to=a_post, value=2 * 10**18)
         self.node.generate(1)
+        self.sync_blocks()
 
         r1 = self.w3.eth.wait_for_transaction_receipt(tx1)
         r2 = self.w3.eth.wait_for_transaction_receipt(tx2)
@@ -234,6 +243,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
         )
         spend_hash = self.node.eth_sendRawTransaction(spend_signed.rawTransaction.hex())
         self.node.generate(1)
+        self.sync_blocks()
 
         spend_receipt = self.w3.eth.wait_for_transaction_receipt(spend_hash)
         assert_equal(spend_receipt["status"], 1)
@@ -271,6 +281,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
             ]
         )
         self.node.generate(1)
+        self.sync_blocks()
 
         touch_receipt = self.w3.eth.wait_for_transaction_receipt(touch_tx)
         assert_equal(touch_receipt["status"], 1)
@@ -293,6 +304,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
             gas=500_000,
         )
         self.node.generate(1)
+        self.sync_blocks()
         factory_receipt = self.w3.eth.wait_for_transaction_receipt(deploy_factory_tx)
         assert_equal(factory_receipt["status"], 1)
         factory_addr = self.w3.to_checksum_address(factory_receipt["contractAddress"])
@@ -306,6 +318,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
             self.sender_pair, nonce=n + 1, to=factory_addr, data="0x", gas=500_000
         )
         self.node.generate(1)
+        self.sync_blocks()
 
         touch_c_receipt = self.w3.eth.wait_for_transaction_receipt(touch_c_tx)
         create2_receipt = self.w3.eth.wait_for_transaction_receipt(create2_tx)
@@ -317,6 +330,42 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
         assert_equal(self.w3.to_checksum_address(stored_addr), c_post)
         assert_equal(self.node.eth_getCode(c_post, "latest"), "0x" + CHILD_RUNTIME)
         assert_equal(int(self.node.eth_getStorageAt(c_post, "0x0", "latest"), 16), 0x42)
+
+        # ------------------------------------------------------------------
+        # 6. Post-DF25: lone empty-touch delete across miner and validating peer
+        # ------------------------------------------------------------------
+        self.log.info(
+            "6. Post-DF25: lone empty-touch delete across miner and validating peer"
+        )
+        d_lone = self.w3.to_checksum_address(EvmKeyPair.from_node(self.node).address)
+        assert_equal(self.get_balance(d_lone), 0)
+        assert_equal(self.node.eth_getCode(d_lone, "latest"), "0x")
+        assert_equal(self.get_tx_count(d_lone), DF25_NONCE_OFFSET)
+
+        n = self.get_tx_count(self.sender)
+        lone_touch_tx = self.send_raw(self.sender_pair, nonce=n, to=d_lone, value=0)
+        self.node.generate(1)
+        self.sync_blocks()
+
+        lone_receipt = self.w3.eth.wait_for_transaction_receipt(lone_touch_tx)
+        assert_equal(lone_receipt["status"], 1)
+
+        # Verify both miner (is_miner=true) and validating peer (is_miner=false,
+        # calling trie_remove on the absent address) agree on block hash, EVM
+        # stateRoot, and absent account state.
+        assert_equal(self.node.getbestblockhash(), self.peer.getbestblockhash())
+        miner_evm_block = self.node.eth_getBlockByNumber("latest", False)
+        peer_evm_block = self.peer.eth_getBlockByNumber("latest", False)
+        assert_equal(miner_evm_block["hash"], peer_evm_block["hash"])
+        assert_equal(miner_evm_block["stateRoot"], peer_evm_block["stateRoot"])
+
+        for check_node in self.nodes:
+            assert_equal(int(check_node.eth_getBalance(d_lone, "latest"), 16), 0)
+            assert_equal(check_node.eth_getCode(d_lone, "latest"), "0x")
+            assert_equal(
+                int(check_node.eth_getTransactionCount(d_lone, "latest"), 16),
+                DF25_NONCE_OFFSET,
+            )
 
 
 if __name__ == "__main__":
