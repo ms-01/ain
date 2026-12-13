@@ -474,4 +474,132 @@ mod tests {
         assert_eq!(transactions[1].nonce(), U256::from(1));
         assert_eq!(transactions[2].nonce(), U256::from(2));
     }
+
+    #[test]
+    fn pool_transactions_are_sorted_across_multiple_senders() {
+        let sign_with = |key: [u8; 32], nonce: u64| {
+            let unsigned = LegacyUnsignedTransaction {
+                nonce: U256::from(nonce),
+                gas_price: U256::from(10_000_000_000u64),
+                gas_limit: U256::from(21_000u64),
+                action: TransactionAction::Call(H160::from_low_u64_be(0xee)),
+                value: U256::from(1u64),
+                input: Vec::new(),
+                sig: TransactionSignature::new(
+                    27,
+                    H256::from_low_u64_be(1),
+                    H256::from_low_u64_be(1),
+                )
+                .unwrap(),
+            };
+            let signed = unsigned.sign_with_chain_id(&key, TEST_CHAIN_ID).unwrap();
+            hex::encode(rlp::encode(&signed))
+        };
+
+        let entries = vec![
+            PoolEntry {
+                tx_type: POOL_TX_TYPE_EVM,
+                data: sign_with([0x02; 32], 1),
+            },
+            PoolEntry {
+                tx_type: POOL_TX_TYPE_EVM,
+                data: sign_with([0x01; 32], 1),
+            },
+            PoolEntry {
+                tx_type: POOL_TX_TYPE_EVM,
+                data: sign_with([0x02; 32], 0),
+            },
+            PoolEntry {
+                tx_type: POOL_TX_TYPE_EVM,
+                data: sign_with([0x01; 32], 0),
+            },
+        ];
+
+        let txs = decode_pool_transactions(&entries);
+        assert_eq!(txs.len(), 4);
+        assert!(txs[0].sender <= txs[2].sender);
+        assert_eq!(txs[0].sender, txs[1].sender);
+        assert_eq!(txs[0].nonce(), U256::from(0));
+        assert_eq!(txs[1].nonce(), U256::from(1));
+        assert_eq!(txs[2].sender, txs[3].sender);
+        assert_eq!(txs[2].nonce(), U256::from(0));
+        assert_eq!(txs[3].nonce(), U256::from(1));
+    }
+
+    #[test]
+    fn resolve_block_and_committed_block_number_on_empty_storage_return_not_found() {
+        let services = crate::tests::harness::TestServices::new();
+        let storage = &services.evm.storage;
+
+        let selectors = [
+            None,
+            Some(BlockNumber::Latest),
+            Some(BlockNumber::Earliest),
+            Some(BlockNumber::Num(0)),
+            Some(BlockNumber::Hash {
+                hash: H256::from_low_u64_be(1),
+                require_canonical: false,
+            }),
+            Some(BlockNumber::Safe),
+            Some(BlockNumber::Finalized),
+            Some(BlockNumber::Pending),
+        ];
+
+        for selector in selectors {
+            let err = resolve_block(storage, selector).err().expect("not found");
+            assert_eq!(err.code(), -32001);
+            assert_eq!(err.message(), "Custom error: header not found");
+            assert!(committed_block_number(storage, selector).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_block_and_committed_block_number_resolve_stored_blocks() {
+        let services = crate::tests::harness::TestServices::new();
+        let b0 = crate::tests::harness::make_block(0, H256::zero(), H256::zero(), vec![]);
+        let b1 = crate::tests::harness::make_block(1, b0.header.hash(), H256::zero(), vec![]);
+        let b2 = crate::tests::harness::make_block(2, b1.header.hash(), H256::zero(), vec![]);
+        services.store_block(&b0);
+        services.store_block(&b1);
+        services.store_block(&b2);
+
+        let storage = &services.evm.storage;
+
+        assert_eq!(
+            committed_block_number(storage, None).unwrap(),
+            U256::from(2)
+        );
+        assert_eq!(
+            committed_block_number(storage, Some(BlockNumber::Latest)).unwrap(),
+            U256::from(2)
+        );
+        assert_eq!(
+            committed_block_number(storage, Some(BlockNumber::Earliest)).unwrap(),
+            U256::from(0)
+        );
+        assert_eq!(
+            committed_block_number(storage, Some(BlockNumber::Num(1))).unwrap(),
+            U256::from(1)
+        );
+        assert!(committed_block_number(storage, Some(BlockNumber::Num(99))).is_err());
+
+        let by_hash = resolve_block(
+            storage,
+            Some(BlockNumber::Hash {
+                hash: b1.header.hash(),
+                require_canonical: true,
+            }),
+        )
+        .unwrap();
+        assert!(!by_hash.is_pending());
+        assert_eq!(by_hash.committed().header.number, U256::from(1));
+        assert!(resolve_block(
+            storage,
+            Some(BlockNumber::Hash {
+                hash: H256::from_low_u64_be(0xdead),
+                require_canonical: false,
+            })
+        )
+        .is_err());
+    }
 }

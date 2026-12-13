@@ -700,4 +700,196 @@ mod tests {
         )
         .is_err());
     }
+
+    fn make_block_for_test(
+        number: u64,
+        parent_hash: H256,
+        state_root: H256,
+        gas_limit: u64,
+        gas_used: u64,
+        base_fee: U256,
+        txs: Vec<ethereum::TransactionV2>,
+    ) -> BlockAny {
+        ethereum::Block::new(
+            ethereum::PartialHeader {
+                parent_hash,
+                beneficiary: ethereum_types::H160::zero(),
+                state_root,
+                receipts_root: H256::zero(),
+                logs_bloom: ethereum_types::Bloom::default(),
+                difficulty: U256::zero(),
+                number: U256::from(number),
+                gas_limit: U256::from(gas_limit),
+                gas_used: U256::from(gas_used),
+                timestamp: 1_700_000_000 + number,
+                extra_data: vec![],
+                mix_hash: H256::zero(),
+                nonce: ethereum_types::H64::zero(),
+                base_fee,
+            },
+            txs,
+            vec![],
+        )
+    }
+
+    fn make_legacy_tx(nonce: u64, gas_price: u64) -> ethereum::TransactionV2 {
+        ethereum::TransactionV2::Legacy(ethereum::LegacyTransaction {
+            nonce: U256::from(nonce),
+            gas_price: U256::from(gas_price),
+            gas_limit: U256::from(21_000),
+            action: ethereum::TransactionAction::Call(ethereum_types::H160::from_low_u64_be(0x99)),
+            value: U256::zero(),
+            input: vec![],
+            signature: ethereum::TransactionSignature::new(
+                27,
+                crate::transaction::LOWER_H256,
+                crate::transaction::LOWER_H256,
+            )
+            .unwrap(),
+        })
+    }
+
+    #[test]
+    fn test_block_service_storage_base_fee_and_fee_history() {
+        let dir =
+            std::env::temp_dir().join(format!("ain_evm_block_service_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Arc::new(Storage::new(&dir).unwrap());
+
+        let svc = BlockService::new(Arc::clone(&storage)).unwrap();
+        assert_eq!(svc.get_starting_block_number(), U256::zero());
+        assert!(svc.get_latest_block_hash_and_number().unwrap().is_none());
+        assert_eq!(svc.get_latest_state_root().unwrap(), H256::zero());
+
+        // Zero parent hash -> INITIAL_BASE_FEE; missing non-zero parent -> error
+        assert_eq!(
+            svc.calculate_base_fee(H256::zero(), 2).unwrap(),
+            INITIAL_BASE_FEE
+        );
+        assert!(svc
+            .calculate_base_fee(H256::from_low_u64_be(0xDEAD), 2)
+            .is_err());
+
+        // Connect block 0 (empty, gas_limit=0)
+        let b0 = make_block_for_test(
+            0,
+            H256::zero(),
+            H256::from_low_u64_be(1),
+            0,
+            0,
+            INITIAL_BASE_FEE,
+            vec![],
+        );
+        svc.connect_block(&b0).unwrap();
+        assert_eq!(
+            svc.get_latest_block_hash_and_number().unwrap(),
+            Some((b0.header.hash(), U256::zero()))
+        );
+        assert_eq!(
+            svc.get_latest_state_root().unwrap(),
+            H256::from_low_u64_be(1)
+        );
+
+        // Connect block 1 with two legacy txs and receipts
+        let tx1 = make_legacy_tx(0, 12_000_000_000);
+        let tx2 = make_legacy_tx(1, 15_000_000_000);
+        let b1 = make_block_for_test(
+            1,
+            b0.header.hash(),
+            H256::from_low_u64_be(2),
+            30_000_000,
+            20_000_000,
+            INITIAL_BASE_FEE,
+            vec![tx1.clone(), tx2.clone()],
+        );
+        svc.connect_block(&b1).unwrap();
+
+        let receipt_svc = crate::receipt::ReceiptService::new(Arc::clone(&storage));
+        let signed1 = Box::new(SignedTx::try_from(tx1).unwrap());
+        let signed2 = Box::new(SignedTx::try_from(tx2).unwrap());
+        let r1 = ethereum::ReceiptV3::Legacy(ethereum::EIP1559ReceiptData {
+            status_code: 1,
+            used_gas: U256::from(5_000_000),
+            logs_bloom: ethereum_types::Bloom::default(),
+            logs: vec![],
+        });
+        let r2 = ethereum::ReceiptV3::Legacy(ethereum::EIP1559ReceiptData {
+            status_code: 1,
+            used_gas: U256::from(20_000_000),
+            logs_bloom: ethereum_types::Bloom::default(),
+            logs: vec![],
+        });
+        let receipts = receipt_svc
+            .generate_receipts(
+                &[signed1, signed2],
+                vec![(r1, None), (r2, None)],
+                b1.header.hash(),
+                b1.header.number,
+                INITIAL_BASE_FEE,
+            )
+            .unwrap();
+        receipt_svc.put_receipts(receipts).unwrap();
+
+        // New BlockService picks up starting_block_number = 1
+        let svc2 = BlockService::new(Arc::clone(&storage)).unwrap();
+        assert_eq!(svc2.get_starting_block_number(), U256::one());
+        svc2.clear_last_suggested_fee_tip_cache();
+
+        // calculate_base_fee on b1 (gas_used 20M > target 15M -> increases above INITIAL_BASE_FEE)
+        let next_fee = svc2.calculate_base_fee(b1.header.hash(), 2).unwrap();
+        assert!(next_fee > INITIAL_BASE_FEE);
+
+        // fee_history validation errors
+        assert!(svc2
+            .fee_history(U256::zero(), U256::one(), vec![], 2)
+            .is_err());
+        assert!(svc2
+            .fee_history(U256::from(1025), U256::one(), vec![], 2)
+            .is_err());
+        assert!(svc2
+            .fee_history(U256::one(), U256::one(), vec![50; 101], 2)
+            .is_err());
+        assert!(svc2
+            .fee_history(U256::one(), U256::one(), vec![-1], 2)
+            .is_err());
+        assert!(svc2
+            .fee_history(U256::one(), U256::one(), vec![101], 2)
+            .is_err());
+        assert!(svc2
+            .fee_history(U256::one(), U256::one(), vec![50, 40], 2)
+            .is_err());
+        assert!(svc2
+            .fee_history(U256::one(), U256::from(99), vec![], 2)
+            .is_err());
+
+        // fee_history across blocks 0..=1 with percentiles
+        let fh = svc2
+            .fee_history(U256::from(5), U256::one(), vec![10, 50, 90], 2)
+            .unwrap();
+        assert_eq!(fh.oldest_block, U256::zero());
+        assert_eq!(fh.base_fee_per_gas.len(), 3); // block 0, block 1, next block
+        assert_eq!(fh.base_fee_per_gas[2], next_fee);
+        assert_eq!(fh.gas_used_ratio.len(), 2);
+        assert_eq!(fh.gas_used_ratio[0], 0.0);
+        assert!((fh.gas_used_ratio[1] - (20.0 / 30.0)).abs() < 1e-9);
+        let rewards = fh.reward.unwrap();
+        assert_eq!(rewards.len(), 2);
+        assert_eq!(rewards[0], vec![U256::zero(); 3]);
+        assert_eq!(rewards[1][0], U256::from(2_000_000_000u64));
+        assert_eq!(rewards[1][1], U256::from(5_000_000_000u64));
+        assert_eq!(rewards[1][2], U256::from(5_000_000_000u64));
+
+        // fee_history for block 0 only (next block 1 already exists in storage) and no reward percentiles
+        let fh_no_reward = svc2
+            .fee_history(U256::one(), U256::zero(), vec![], 2)
+            .unwrap();
+        assert!(fh_no_reward.reward.is_none());
+        assert_eq!(
+            fh_no_reward.base_fee_per_gas,
+            vec![INITIAL_BASE_FEE, INITIAL_BASE_FEE]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

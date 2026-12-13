@@ -948,4 +948,198 @@ mod filter_topics_tests {
         let filtered = FilterService::filter_logs(&criteria, logs);
         assert!(filtered.is_empty());
     }
+
+    #[test]
+    fn filter_system_and_service_lifecycle_blocks_and_logs() {
+        use std::sync::Arc;
+
+        use ethereum::{Block, PartialHeader};
+        use ethereum_types::{Bloom, H64};
+
+        use super::{Filter, FilterError, FilterResults, FilterSystem};
+        use crate::{
+            storage::{
+                traits::{BlockStorage, LogStorage},
+                Storage,
+            },
+            transaction::cache::{SignedTxCache, TransactionCache, TxValidationCache},
+            EVMError,
+        };
+
+        // Verify all FilterError -> EVMError conversions
+        for err in [
+            FilterError::InvalidFilter,
+            FilterError::FilterNotFound,
+            FilterError::InvalidBlockRange,
+            FilterError::ExceedBlockRange,
+            FilterError::ExceedMaxTopics,
+            FilterError::BlockNotFound,
+        ] {
+            let evm_err: EVMError = err.into();
+            assert!(!evm_err.to_string().is_empty());
+        }
+
+        // FilterSystem direct unit checks
+        let mut sys = FilterSystem {
+            id: 0,
+            cache: lru::LruCache::new(std::num::NonZeroUsize::new(8).unwrap()),
+        };
+        let log_id = sys.create_log_filter(FilterCriteria::default());
+        let blk_id = sys.create_block_filter(U256::zero());
+        let tx_id = sys.create_tx_filter();
+
+        assert!(matches!(sys.get_filter(log_id).unwrap(), Filter::Logs(_)));
+        assert!(matches!(sys.get_filter(blk_id).unwrap(), Filter::Blocks(_)));
+        assert!(matches!(
+            sys.get_filter(tx_id).unwrap(),
+            Filter::Transactions(None)
+        ));
+        assert!(sys.get_filter(999).is_err());
+
+        sys.update_filter_last_block(log_id, U256::from(2)).unwrap();
+        sys.update_filter_last_block(blk_id, U256::from(3)).unwrap();
+        assert!(sys.update_filter_last_block(tx_id, U256::from(1)).is_err());
+        assert!(sys.update_filter_last_block(999, U256::from(1)).is_err());
+
+        sys.update_filter_last_tx_time(tx_id, 12345).unwrap();
+        assert!(sys.update_filter_last_tx_time(log_id, 12345).is_err());
+        assert!(sys.update_filter_last_tx_time(blk_id, 12345).is_err());
+        assert!(sys.update_filter_last_tx_time(999, 12345).is_err());
+
+        assert!(sys.delete_filter(tx_id));
+        assert!(!sys.delete_filter(tx_id));
+
+        // FilterService with temporary Storage
+        let dir = std::env::temp_dir().join(format!(
+            "ain_evm_filter_service_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Arc::new(Storage::new(&dir).unwrap());
+        let tx_cache = Arc::new(TransactionCache {
+            signed_tx_cache: SignedTxCache::new(64),
+            tx_validation_cache: TxValidationCache::new(64),
+        });
+        let svc = FilterService::new(Arc::clone(&storage), tx_cache);
+
+        // Empty storage block filter starts at 0
+        let empty_blk_fid = svc.create_block_filter().unwrap();
+        assert!(svc.delete_filter(empty_blk_fid));
+
+        let make_block = |n: u64| {
+            Block::new(
+                PartialHeader {
+                    parent_hash: H256::zero(),
+                    beneficiary: H160::zero(),
+                    state_root: H256::zero(),
+                    receipts_root: H256::zero(),
+                    logs_bloom: Bloom::default(),
+                    difficulty: U256::zero(),
+                    number: U256::from(n),
+                    gas_limit: U256::from(30_000_000),
+                    gas_used: U256::zero(),
+                    timestamp: 1000 + n,
+                    extra_data: vec![],
+                    mix_hash: H256::zero(),
+                    nonce: H64::zero(),
+                    base_fee: U256::from(10_000_000_000u64),
+                },
+                vec![],
+                vec![],
+            )
+        };
+        let b0 = make_block(0);
+        let b1 = make_block(1);
+        let b2 = make_block(2);
+        storage.put_block(&b0).unwrap();
+        storage.put_latest_block(Some(&b0)).unwrap();
+
+        let blk_fid = svc.create_block_filter().unwrap();
+        storage.put_block(&b1).unwrap();
+        storage.put_block(&b2).unwrap();
+        storage.put_latest_block(Some(&b2)).unwrap();
+
+        // get_changes_from_filter_id on block filter returns b1 & b2 hashes, then empty on second poll
+        match svc
+            .get_changes_from_filter_id(blk_fid, U256::from(2))
+            .unwrap()
+        {
+            FilterResults::Blocks(hashes) => {
+                assert_eq!(hashes, vec![b1.header.hash(), b2.header.hash()]);
+            }
+            _ => panic!("expected Blocks result"),
+        }
+        match svc
+            .get_changes_from_filter_id(blk_fid, U256::from(2))
+            .unwrap()
+        {
+            FilterResults::Blocks(hashes) => assert!(hashes.is_empty()),
+            _ => panic!("expected empty Blocks result"),
+        }
+        // Missing block in range -> BlockNotFound
+        assert!(svc
+            .get_blocks_filter_from_entry(U256::from(2), U256::from(5))
+            .is_err());
+
+        // Logs stored at block 1 & 2
+        let addr = H160::from_low_u64_be(0xAA);
+        let topic = H256::from_low_u64_be(0xBB);
+        let log1 = make_log(addr, vec![topic]);
+        storage.put_logs(addr, vec![log1], U256::one()).unwrap();
+
+        let log_fid = svc.create_log_filter(FilterCriteria {
+            from_block: Some(U256::zero()),
+            to_block: Some(U256::from(2)),
+            addresses: Some(vec![addr]),
+            topics: Some(vec![vec![topic]]),
+            block_hash: None,
+        });
+        let full_logs = svc.get_logs_from_filter_id(log_fid, U256::from(2)).unwrap();
+        assert_eq!(full_logs.len(), 1);
+
+        // Non-log filter rejected by get_logs_from_filter_id
+        assert!(svc.get_logs_from_filter_id(blk_fid, U256::from(2)).is_err());
+        assert!(svc.get_logs_from_filter_id(9999, U256::from(2)).is_err());
+
+        // Polling changes on log filter returns log once, then empty
+        match svc
+            .get_changes_from_filter_id(log_fid, U256::from(2))
+            .unwrap()
+        {
+            FilterResults::Logs(logs) => assert_eq!(logs.len(), 1),
+            _ => panic!("expected Logs result"),
+        }
+        match svc
+            .get_changes_from_filter_id(log_fid, U256::from(2))
+            .unwrap()
+        {
+            FilterResults::Logs(logs) => assert!(logs.is_empty()),
+            _ => panic!("expected empty Logs result"),
+        }
+
+        // Block-hash log filter (found & not found)
+        let hash_fid = svc.create_log_filter(FilterCriteria {
+            block_hash: Some(b1.header.hash()),
+            ..Default::default()
+        });
+        assert_eq!(
+            svc.get_logs_from_filter_id(hash_fid, U256::from(2))
+                .unwrap()
+                .len(),
+            1
+        );
+        let missing_hash_fid = svc.create_log_filter(FilterCriteria {
+            block_hash: Some(H256::from_low_u64_be(0x9999)),
+            ..Default::default()
+        });
+        assert!(svc
+            .get_logs_from_filter_id(missing_hash_fid, U256::from(2))
+            .is_err());
+
+        let tx_fid = svc.create_tx_filter();
+        assert!(svc.delete_filter(tx_fid));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

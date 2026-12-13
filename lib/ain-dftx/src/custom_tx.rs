@@ -133,3 +133,83 @@ impl From<u8> for CustomTxType {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CustomTxType;
+
+    #[test]
+    fn test_custom_tx_type_from_u8_all_variants() {
+        let cases: &[(u8, u8)] = &[
+            (0, CustomTxType::None as u8),
+            (1, CustomTxType::Reject as u8),
+            (b'1', CustomTxType::ICXCreateOrder as u8),
+            (b'2', CustomTxType::ICXMakeOffer as u8),
+            (b'3', CustomTxType::ICXSubmitDFCHTLC as u8),
+            (b'4', CustomTxType::ICXSubmitEXTHTLC as u8),
+            (b'5', CustomTxType::ICXClaimDFCHTLC as u8),
+            (b'6', CustomTxType::ICXCloseOrder as u8),
+            (b'7', CustomTxType::ICXCloseOffer as u8),
+            (b'8', CustomTxType::TransferDomain as u8),
+            (b'9', CustomTxType::EvmTx as u8),
+            (b'A', CustomTxType::AutoAuthPrep as u8),
+            (b'B', CustomTxType::AccountToAccount as u8),
+            (b'C', CustomTxType::CreateMasternode as u8),
+            (b'D', CustomTxType::DestroyLoanScheme as u8),
+            (b'E', CustomTxType::CreateVoc as u8),
+            (b'F', CustomTxType::BurnToken as u8),
+            (b'G', CustomTxType::SetGovVariable as u8),
+            (b'H', CustomTxType::PaybackLoan as u8),
+            (b'I', CustomTxType::AuctionBid as u8),
+            (b'J', CustomTxType::WithdrawFromVault as u8),
+            (b'K', CustomTxType::SmartContract as u8),
+            (b'L', CustomTxType::LoanScheme as u8),
+            (b'M', CustomTxType::MintToken as u8),
+            (b'N', CustomTxType::UpdateToken as u8),
+            (b'O', CustomTxType::Vote as u8),
+            (b'P', CustomTxType::TokenSplit as u8),
+            (b'Q', CustomTxType::FutureSwap as u8),
+            (b'R', CustomTxType::ResignMasternode as u8),
+            (b'S', CustomTxType::DepositToVault as u8),
+            (b'T', CustomTxType::CreateToken as u8),
+            (b'U', CustomTxType::UtxosToAccount as u8),
+            (b'V', CustomTxType::CreateVault as u8),
+            (b'W', CustomTxType::PaybackWithCollateral as u8),
+            (b'X', CustomTxType::TakeLoan as u8),
+            (b'Y', CustomTxType::ProposalFeeRedistribution as u8),
+            (b'Z', CustomTxType::UnsetGovVariable as u8),
+            (b'a', CustomTxType::AnyAccountsToAccounts as u8),
+            (b'b', CustomTxType::AccountToUtxos as u8),
+            (b'c', CustomTxType::SetLoanCollateralToken as u8),
+            (b'd', CustomTxType::DefaultLoanScheme as u8),
+            (b'e', CustomTxType::CloseVault as u8),
+            (b'g', CustomTxType::SetLoanToken as u8),
+            (b'h', CustomTxType::RemoveOracle as u8),
+            (b'i', CustomTxType::PoolSwapV2 as u8),
+            (b'j', CustomTxType::SetGovVariableHeight as u8),
+            (b'k', CustomTxType::PaybackLoanV2 as u8),
+            (b'l', CustomTxType::PoolAddLiquidity as u8),
+            (b'm', CustomTxType::UpdateMasternode as u8),
+            (b'n', CustomTxType::UpdateTokenAny as u8),
+            (b'o', CustomTxType::AppointOracle as u8),
+            (b'p', CustomTxType::CreatePoolPair as u8),
+            (b'q', CustomTxType::FutureSwapExecution as u8),
+            (b'r', CustomTxType::RemovePoolLiquidity as u8),
+            (b's', CustomTxType::PoolSwap as u8),
+            (b't', CustomTxType::UpdateOracleAppoint as u8),
+            (b'u', CustomTxType::UpdatePoolPair as u8),
+            (b'v', CustomTxType::UpdateVault as u8),
+            (b'w', CustomTxType::FutureSwapRefund as u8),
+            (b'x', CustomTxType::UpdateLoanToken as u8),
+            (b'y', CustomTxType::SetOracleData as u8),
+            (b'z', CustomTxType::CreateCfp as u8),
+            (b'?', CustomTxType::None as u8),
+            (0xFF, CustomTxType::None as u8),
+        ];
+
+        for &(byte, expected) in cases {
+            let parsed = CustomTxType::from(byte);
+            assert_eq!(parsed as u8, expected, "mismatch for byte {byte:#x}");
+        }
+    }
+}

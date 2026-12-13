@@ -8,6 +8,7 @@
 #include <dfi/consensus/txvisitor.h>
 #include <dfi/consensus/xvm.h>
 #include <dfi/errors.h>
+#include <dfi/evm.h>
 #include <dfi/govvariables/attributes.h>
 #include <dfi/masternodes.h>
 #include <dfi/mn_checks.h>
@@ -494,6 +495,220 @@ BOOST_AUTO_TEST_CASE(xvm_consensus_evm_tx_rejects_when_evm_disabled) {
     const auto res = CXVMConsensus{blockCtx, txCtx}(evmMsg);
     BOOST_CHECK(!res.ok);
     BOOST_CHECK_EQUAL(res.msg, "Cannot create tx, EVM is not enabled");
+}
+
+BOOST_AUTO_TEST_CASE(xvm_transferdomain_p2pkh_scripthash_and_non_erc55_guards) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF22MetachainHeight = 100;
+
+    const CKey keyA = MakeDeterministicKey(0x51, /*compressed=*/true);
+    const CKey keyUncomp = MakeDeterministicKey(0x52, /*compressed=*/false);
+    const CScript dvmBech32A = MakeBech32Script(keyA);
+    const CScript dvmP2pkhA = MakeP2PKHScript(keyA);
+    const CScript dvmP2pkhUncomp = MakeP2PKHScript(keyUncomp);
+    const CScript evmAddrA = MakeERC55Script(keyA);
+    const CScript evmAddrUncomp = MakeERC55Script(keyUncomp);
+    const CScript p2shScript = GetScriptForDestination(ScriptHash(CScript() << OP_TRUE));
+
+    const CTransaction txBech32A(MakeBech32AuthTx(coins, keyA, uint256S("0x4001")));
+    const CTransaction txP2pkhUncomp(MakeP2PKHAuthTx(coins, keyUncomp, uint256S("0x4002")));
+
+    // Build a P2SH-input tx so GetERC55AddressFromAuth fails
+    CMutableTransaction mtxP2sh;
+    {
+        COutPoint out(uint256S("0x4003"), 0);
+        coins.AddCoin(out, Coin(CTxOut(COIN, p2shScript, DCT_ID{0}), 1, false), false);
+        mtxP2sh.vin.emplace_back(out);
+        mtxP2sh.vout.emplace_back(0, CScript() << OP_RETURN);
+    }
+    const CTransaction txP2sh(mtxP2sh);
+
+    auto runTD = [&](const CTransferDomainMessage &msg, const CTransaction &tx, uint32_t height) -> Res {
+        BlockContext blockCtx{height, 1000, consensus, &mnview, /*isEvmEnabled=*/true};
+        TransactionContext txCtx{coins, tx, blockCtx};
+        return CXVMConsensus{blockCtx, txCtx}(msg);
+    };
+
+    EnableTransferDomainAttributes(mnview, /*featureEnabled=*/true);
+
+    // 1. ScriptHash (FromTxDestType -> None) rejected as DVM source and EVM dest
+    {
+        CTransferDomainMessage msg;
+        msg.transfers.emplace_back(
+            CTransferDomainItem{p2shScript, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}},
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}});
+        BOOST_CHECK_EQUAL(runTD(msg, txBech32A, 100).msg, DeFiErrors::TransferDomainDVMSourceAddress().msg);
+    }
+
+    // 2. DVM->EVM where auth tx has non-extractable ERC55 (P2SH input) fails GetERC55AddressFromAuth
+    {
+        CTransferDomainMessage msg;
+        msg.transfers.emplace_back(
+            CTransferDomainItem{dvmBech32A, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}},
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}});
+        auto res = runTD(msg, txP2sh, 100);
+        BOOST_CHECK(!res.ok);
+    }
+
+    // 3. Enable PkHashProxyErc55 auth format and PkHash src/dest formats; test EVM->DVM with P2PKH auth
+    // and trigger non-ERC55 dest/src guards in CXVMConsensus::operator()
+    {
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(
+            CDataStructureV0{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::SrcFormats},
+            std::set<uint8_t>{static_cast<uint8_t>(XVmAddressFormatTypes::PkHash),
+                              static_cast<uint8_t>(XVmAddressFormatTypes::Bech32)});
+        attrs->SetValue(
+            CDataStructureV0{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::DestFormats},
+            std::set<uint8_t>{static_cast<uint8_t>(XVmAddressFormatTypes::Erc55),
+                              static_cast<uint8_t>(XVmAddressFormatTypes::Bech32)});
+        attrs->SetValue(
+            CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::SrcFormats},
+            std::set<uint8_t>{static_cast<uint8_t>(XVmAddressFormatTypes::Erc55),
+                              static_cast<uint8_t>(XVmAddressFormatTypes::PkHash)});
+        attrs->SetValue(
+            CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::DestFormats},
+            std::set<uint8_t>{static_cast<uint8_t>(XVmAddressFormatTypes::PkHash),
+                              static_cast<uint8_t>(XVmAddressFormatTypes::Bech32)});
+        attrs->SetValue(
+            CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::AuthFormats},
+            std::set<uint8_t>{static_cast<uint8_t>(XVmAddressFormatTypes::PkHashProxyErc55),
+                              static_cast<uint8_t>(XVmAddressFormatTypes::Bech32ProxyErc55)});
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+        // DVM->EVM with Bech32 dest allowed by config: passes ValidateTransferDomain, fails WitnessV16EthHash check
+        CTransferDomainMessage nonErc55Dst;
+        nonErc55Dst.transfers.emplace_back(
+            CTransferDomainItem{dvmBech32A, {DCT_ID{0}, 0}, static_cast<uint8_t>(VMDomain::DVM), {}},
+            CTransferDomainItem{dvmBech32A, {DCT_ID{0}, 0}, static_cast<uint8_t>(VMDomain::EVM), {}});
+        BOOST_CHECK_EQUAL(runTD(nonErc55Dst, txBech32A, 100).msg, DeFiErrors::TransferDomainETHSourceAddress().msg);
+
+        // EVM->DVM with PkHash src allowed by config + PkHashProxyErc55 auth:
+        // Wrong signer fails Mapped auth via PkHashProxyErc55 flag
+        CTransferDomainMessage evmToDvmWrongAuth;
+        evmToDvmWrongAuth.transfers.emplace_back(
+            CTransferDomainItem{evmAddrUncomp, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}},
+            CTransferDomainItem{dvmP2pkhUncomp, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+        BOOST_CHECK_EQUAL(runTD(evmToDvmWrongAuth, txBech32A, 100).msg, DeFiErrors::InvalidAuth().msg);
+
+        // EVM->DVM with PkHash src matching txP2pkhUncomp (Wait: HasAuth Mapped checks ERC55; for PkHash src
+        // we also verify that non-ERC55 src fails Mapped auth cleanly)
+        CTransferDomainMessage nonErc55Src;
+        nonErc55Src.transfers.emplace_back(
+            CTransferDomainItem{dvmP2pkhA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}},
+            CTransferDomainItem{dvmP2pkhA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+        BOOST_CHECK(!runTD(nonErc55Src, txP2pkhUncomp, 100).ok);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(xvm_consensus_template_execution_error_paths) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF22MetachainHeight = 100;
+
+    const CKey keyA = MakeDeterministicKey(0x61, /*compressed=*/true);
+    const CScript dvmAddrA = MakeBech32Script(keyA);
+    const CScript evmAddrA = MakeERC55Script(keyA);
+    const CTransaction txA(MakeBech32AuthTx(coins, keyA, uint256S("0x5001")));
+
+    EnableTransferDomainAttributes(mnview, /*featureEnabled=*/true);
+
+    auto tmpl = CScopedTemplate::Create(100, "", 0u, 1000, reinterpret_cast<std::size_t>(&mnview));
+    if (!tmpl) {
+        // Rust EVM template unavailable in this test environment; skip template-dependent checks.
+        return;
+    }
+
+    auto runTDWithTemplate = [&](const CTransferDomainMessage &msg, bool preValidate = false) -> Res {
+        BlockContext blockCtx{100, 1000, consensus, &mnview, /*enabled=*/true, tmpl, preValidate};
+        TransactionContext txCtx{coins, txA, blockCtx};
+        return CXVMConsensus{blockCtx, txCtx}(msg);
+    };
+
+    // 1. DVM -> EVM with insufficient DVM balance fails SubBalance
+    {
+        CTransferDomainMessage msg;
+        msg.transfers.emplace_back(
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, 10 * COIN}, static_cast<uint8_t>(VMDomain::DVM), {}},
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, 10 * COIN}, static_cast<uint8_t>(VMDomain::EVM), {}});
+        auto res = runTDWithTemplate(msg);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("amount") != std::string::npos || res.msg.find("less than") != std::string::npos);
+    }
+
+    // Fund DVM balance for subsequent checks
+    BOOST_REQUIRE(mnview.AddBalance(dvmAddrA, {DCT_ID{0}, 100 * COIN}).ok);
+
+    // 2. DVM -> EVM with dst.data > MAX_TRANSFERDOMAIN_EVM_DATA_LEN (1024)
+    {
+        CTransferDomainMessage msg;
+        std::vector<uint8_t> oversizedData(1025, 0xAB);
+        msg.transfers.emplace_back(
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}},
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), oversizedData});
+        auto res = runTDWithTemplate(msg);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::TransferDomainInvalidDataSize(1024).msg);
+    }
+
+    // 3. DVM -> EVM with malformed EVM tx data fails pre-validation in template
+    {
+        CTransferDomainMessage msg;
+        msg.transfers.emplace_back(
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}},
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {0xDE, 0xAD}});
+        auto res = runTDWithTemplate(msg, /*preValidate=*/true);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("failed to pre-validate") != std::string::npos);
+    }
+
+    // 4. EVM -> DVM with src.data > MAX_TRANSFERDOMAIN_EVM_DATA_LEN (1024)
+    {
+        CTransferDomainMessage msg;
+        std::vector<uint8_t> oversizedData(1025, 0xCD);
+        msg.transfers.emplace_back(
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), oversizedData},
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+        auto res = runTDWithTemplate(msg);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::TransferDomainInvalidDataSize(1024).msg);
+    }
+
+    // 5. EVM -> DVM with malformed EVM tx data fails pre-validation in template
+    {
+        CTransferDomainMessage msg;
+        msg.transfers.emplace_back(
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {0xBE, 0xEF}},
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+        auto res = runTDWithTemplate(msg, /*preValidate=*/true);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("failed to pre-validate") != std::string::npos);
+    }
+
+    // 6. CEvmTxMessage with evmEnabledForBlock=true, evmPreValidate=true and false on malformed raw tx
+    {
+        CEvmTxMessage evmMsg;
+        evmMsg.evmTx = {0x01, 0x02, 0x03};
+
+        BlockContext preValCtx{100, 1000, consensus, &mnview, /*enabled=*/true, tmpl, /*prevalidate=*/true};
+        TransactionContext preValTxCtx{coins, txA, preValCtx};
+        auto resPre = CXVMConsensus{preValCtx, preValTxCtx}(evmMsg);
+        BOOST_CHECK(!resPre.ok);
+        BOOST_CHECK(resPre.msg.find("failed to pre-validate") != std::string::npos);
+
+        BlockContext queueCtx{100, 1000, consensus, &mnview, /*enabled=*/true, tmpl, /*prevalidate=*/false};
+        TransactionContext queueTxCtx{coins, txA, queueCtx};
+        auto resQueue = CXVMConsensus{queueCtx, queueTxCtx}(evmMsg);
+        BOOST_CHECK(!resQueue.ok);
+        BOOST_CHECK(resQueue.msg.find("failed to queue") != std::string::npos);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

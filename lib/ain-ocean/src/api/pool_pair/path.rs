@@ -626,4 +626,116 @@ mod tests {
         assert_eq!(res_ba.estimated_return, dec!(0.5));
         assert_eq!(res_ba.estimated_return_less_dex_fees, dec!(0.499));
     }
+
+    #[test]
+    fn test_get_dex_fees_pct_variants() {
+        use defichain_rpc::json::poolpair::PoolPairInfo;
+        use serde_json::json;
+
+        let mut base: PoolPairInfo = serde_json::from_value(
+            crate::api::test_helpers::sample_pool_pair_json("BTC-DFI", "1", "0", 10.0, 20.0),
+        )
+        .unwrap();
+        assert!(super::get_dex_fees_pct(base.clone(), &"1".into(), &"0".into()).is_none());
+
+        base.dex_fee_in_pct_token_a = Some(0.01);
+        base.dex_fee_out_pct_token_a = Some(0.02);
+        base.dex_fee_in_pct_token_b = Some(0.03);
+        base.dex_fee_out_pct_token_b = Some(0.04);
+
+        // Direction A -> B
+        let ab = super::get_dex_fees_pct(base.clone(), &"1".into(), &"0".into()).unwrap();
+        assert_eq!(ab.ba, "0.01000000");
+        assert_eq!(ab.ab, "0.04000000");
+
+        // Direction B -> A
+        let ba = super::get_dex_fees_pct(base, &"0".into(), &"1".into()).unwrap();
+        assert_eq!(ba.ba, "0.02000000");
+        assert_eq!(ba.ab, "0.03000000");
+        let _ = json!({});
+    }
+
+    #[tokio::test]
+    async fn test_all_simple_paths_and_best_swap_path() {
+        use serde_json::json;
+
+        use crate::{
+            api::{
+                cache::test_cache,
+                test_helpers::{sample_pool_pair_json, sample_token_json, MockApp},
+            },
+            network::Network,
+        };
+
+        let _cache_guard = test_cache::lock_and_clear().await;
+
+        // Use unique token/pool IDs (101, 102, 103 and pools 201, 202, 203) to avoid global cache collisions
+        let app = MockApp::new("path-graph", Network::Mainnet, |method, params| {
+            let arg0 = params.get(0).and_then(|v| v.as_str()).unwrap_or_default();
+            match method {
+                "gettoken" => match arg0 {
+                    "101" => Ok(json!({ "101": sample_token_json("TKA", true, false) })),
+                    "102" => Ok(json!({ "102": sample_token_json("TKB", true, false) })),
+                    "103" => Ok(json!({ "103": sample_token_json("TKC", true, false) })),
+                    "104" => Ok(json!({ "104": sample_token_json("TKD", true, false) })),
+                    _ => Err((-5, "Token not found".to_string())),
+                },
+                "getpoolpair" => match arg0 {
+                    "201" => Ok(json!({
+                        "201": sample_pool_pair_json("TKA-TKB", "101", "102", 100.0, 200.0)
+                    })),
+                    "202" => Ok(json!({
+                        "202": sample_pool_pair_json("TKB-TKC", "102", "103", 100.0, 300.0)
+                    })),
+                    "203" => Ok(json!({
+                        "203": sample_pool_pair_json("TKA-TKC", "101", "103", 100.0, 500.0)
+                    })),
+                    _ => Err((-5, "Pool not found".to_string())),
+                },
+                _ => Ok(json!({})),
+            }
+        })
+        .await;
+
+        // Populate token graph: 101 --(201)-- 102 --(202)-- 103, and direct 101 --(203)-- 103
+        {
+            let mut g = app.ctx.services.token_graph.lock();
+            g.add_edge(101, 102, "201".to_string());
+            g.add_edge(102, 103, "202".to_string());
+            g.add_edge(101, 103, "203".to_string());
+        }
+
+        // Same token error
+        assert!(super::get_all_swap_paths(&app.ctx, &"101".into(), &"101".into())
+            .await
+            .is_err());
+
+        // Missing node in graph returns empty paths
+        let empty = super::get_all_swap_paths(&app.ctx, &"101".into(), &"104".into())
+            .await
+            .unwrap();
+        assert!(empty.paths.is_empty());
+
+        // Direct + 2-hop paths between 101 and 103
+        let all = super::get_all_swap_paths(&app.ctx, &"101".into(), &"103".into())
+            .await
+            .unwrap();
+        assert_eq!(all.paths.len(), 2);
+
+        // Best path picks the direct path (101 -> 103, rate 5.0)
+        let best = super::get_best_path(&app.ctx, &"101".into(), &"103".into())
+            .await
+            .unwrap();
+        assert!(!best.best_path.is_empty());
+        assert!(best.estimated_return > dec!(0));
+
+        // 2-hop only: remove direct edge 101-103 and compute best path 101 -> 102 -> 103
+        app.ctx.services.token_graph.lock().remove_edge(101, 103);
+        let best_2hop = super::get_best_path(&app.ctx, &"101".into(), &"103".into())
+            .await
+            .unwrap();
+        assert_eq!(best_2hop.best_path.len(), 2);
+        // 101->102 is 2.0, 102->103 is 3.0 => product 6.0
+        assert_eq!(best_2hop.estimated_return, dec!(6.0));
+    }
 }

@@ -759,3 +759,269 @@ pub async fn check_swap_type(ctx: &Arc<AppContext>, swap: &PoolSwap) -> Result<O
 
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use ain_dftx::{
+        common::{CompactVec, VarInt},
+        pool::{CompositeSwap, MaxPrice, PoolId, PoolSwap as DfTxPoolSwap},
+        COIN,
+    };
+    use bitcoin::{consensus::Encodable, hashes::Hash, ScriptBuf, Txid};
+    use defichain_rpc::json::poolpair::PoolPairInfo;
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    use super::{
+        calculate_rewards, call_dftx, check_swap_type, find_composite_swap_dftx, find_swap_from,
+        find_swap_to, get_block_subsidy, get_daily_dfi_reward, get_loan_emission,
+        get_loan_token_splits, get_pool_pair, get_pool_swap_type, get_usd_per_dfi,
+        get_yearly_custom_reward_usd, get_yearly_reward_loan_usd, get_yearly_reward_pct_usd,
+        SwapType,
+    };
+    use crate::{
+        api::test_helpers::{sample_pool_pair_json, sample_token_json, MockApp},
+        indexer::test_helpers::make_block_ctx,
+        model::{PoolSwap, TransactionVout, TransactionVoutScript},
+        network::Network,
+        storage::RepositoryOps,
+    };
+
+    #[test]
+    fn test_calculate_rewards() {
+        let accounts = vec![
+            "1.5@DFI".to_string(),
+            "0.5@0".to_string(),
+            "10.0@BTC".to_string(), // ignored non-DFI
+        ];
+        // (1.5 + 0.5) * 2880 * 365 * 2.0 = 4,204,800
+        let res = calculate_rewards(&accounts, dec!(2)).unwrap();
+        assert_eq!(res, dec!(4204800));
+    }
+
+    #[tokio::test]
+    async fn test_get_block_subsidy_pre_and_post_eunos() {
+        let pre = get_block_subsidy(894_000, 100_000).await.unwrap();
+        assert_eq!(pre, dec!(405.04));
+
+        let at_eunos = get_block_subsidy(894_000, 894_000).await.unwrap();
+        assert!(at_eunos < dec!(405.04));
+        assert!(at_eunos > dec!(390));
+
+        // Very high height reduces subsidy all the way to 0
+        let far_future = get_block_subsidy(0, 50_000_000).await.unwrap();
+        assert_eq!(far_future, dec!(0));
+    }
+
+    #[tokio::test]
+    async fn test_pool_pair_service_rewards_emissions_and_swap_helpers() {
+        use cached::Cached;
+
+        let _cache_guard = crate::api::cache::test_cache::lock_and_clear().await;
+        super::GET_USD_PER_DFI.lock().await.cache_clear();
+        super::GET_DAILY_DFI_REWARD.lock().await.cache_clear();
+        super::GET_LOAN_EMISSION.lock().await.cache_clear();
+
+        let app = MockApp::new("pp-service", Network::Mainnet, |method, params| {
+            let arg0 = params.get(0).and_then(|v| v.as_str()).unwrap_or_default();
+            match method {
+                "getpoolpair" => match arg0 {
+                    "USDT-DFI" => Ok(json!({
+                        "5": sample_pool_pair_json("USDT-DFI", "3", "0", 2000.0, 1000.0)
+                    })),
+                    "USDC-DFI" => Err((-5, "Pool not found".to_string())),
+                    "DFI-USDC" => Ok(json!({
+                        "6": sample_pool_pair_json("DFI-USDC", "0", "13", 1000.0, 2000.0)
+                    })),
+                    "501" => Ok(json!({
+                        "501": sample_pool_pair_json("SVA-SVB", "501", "502", 100.0, 200.0)
+                    })),
+                    "502" => Ok(json!({
+                        "502": sample_pool_pair_json("SVB-SVC", "502", "503", 100.0, 300.0)
+                    })),
+                    "SVB-SVA" => Ok(json!({
+                        "501": sample_pool_pair_json("SVA-SVB", "501", "502", 100.0, 200.0)
+                    })),
+                    _ => Err((-5, "Pool not found".to_string())),
+                },
+                "gettoken" => match arg0 {
+                    "501" => Ok(json!({ "501": sample_token_json("SVA", true, false) })),
+                    "502" => Ok(json!({ "502": sample_token_json("SVB", true, false) })),
+                    _ => Err((-5, "Token not found".to_string())),
+                },
+                "getgov" => match arg0 {
+                    "LP_DAILY_DFI_REWARD" => Ok(json!({ "LP_DAILY_DFI_REWARD": 100.0 })),
+                    "LP_LOAN_TOKEN_SPLITS" => Ok(json!({ "LP_LOAN_TOKEN_SPLITS": { "501": 0.25 } })),
+                    _ => Ok(json!({})),
+                },
+                "getblockchaininfo" => Ok(json!({
+                    "chain": "main",
+                    "blocks": 894000,
+                    "headers": 894000,
+                    "bestblockhash": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "difficulty": 1.0,
+                    "mediantime": 1700000000,
+                    "verificationprogress": 1.0,
+                    "initialblockdownload": false,
+                    "chainwork": "00",
+                    "size_on_disk": 1000,
+                    "pruned": false,
+                    "softforks": {
+                        "eunos": {
+                            "type": "buried",
+                            "active": true,
+                            "height": 894000
+                        }
+                    },
+                    "warnings": ""
+                })),
+                _ => Ok(json!({})),
+            }
+        })
+        .await;
+
+        // get_usd_per_dfi: (2000 + 2000) / (1000 + 1000) = 2.0
+        let dfi_price = get_usd_per_dfi(&app.ctx).await.unwrap();
+        assert_eq!(dfi_price, dec!(2));
+
+        // get_daily_dfi_reward
+        assert_eq!(get_daily_dfi_reward(&app.ctx).await.unwrap(), dec!(100));
+
+        // get_loan_token_splits & get_loan_emission
+        assert!(get_loan_token_splits(&app.ctx).await.unwrap().is_some());
+        let emission = get_loan_emission(&app.ctx).await.unwrap();
+        assert!(emission > dec!(390));
+
+        // get_yearly_reward_pct_usd & get_yearly_custom_reward_usd & get_yearly_reward_loan_usd
+        let mut pp: PoolPairInfo = serde_json::from_value(sample_pool_pair_json(
+            "SVA-SVB", "501", "502", 100.0, 200.0,
+        ))
+        .unwrap();
+        // reward_pct=0.1 * daily=100 * 365 * dfi_price=2 = 7300
+        assert_eq!(
+            get_yearly_reward_pct_usd(&app.ctx, &pp).await.unwrap(),
+            dec!(7300)
+        );
+        assert_eq!(
+            get_yearly_custom_reward_usd(&app.ctx, &pp).await.unwrap(),
+            dec!(0)
+        );
+        pp.custom_rewards = Some(vec!["1@DFI".to_string()]);
+        assert_eq!(
+            get_yearly_custom_reward_usd(&app.ctx, &pp).await.unwrap(),
+            dec!(2102400)
+        );
+
+        assert!(
+            get_yearly_reward_loan_usd(&app.ctx, &"501".to_string())
+                .await
+                .unwrap()
+                > dec!(0)
+        );
+        assert_eq!(
+            get_yearly_reward_loan_usd(&app.ctx, &"999".to_string())
+                .await
+                .unwrap(),
+            dec!(0)
+        );
+
+        // get_pool_pair finds reverse order SVB-SVA
+        assert!(get_pool_pair(&app.ctx, "SVA", "SVB").await.unwrap().is_some());
+        assert!(get_pool_pair(&app.ctx, "NOPE1", "NOPE2")
+            .await
+            .unwrap()
+            .is_none());
+
+        // find_swap_from, find_swap_to, get_pool_swap_type, check_swap_type
+        let p2wpkh = ScriptBuf::from_bytes(vec![
+            0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        ]);
+        let txid = Txid::from_byte_array([77u8; 32]);
+        let swap = PoolSwap {
+            txid,
+            txno: 0,
+            from_amount: 2 * COIN,
+            from_token_id: 501,
+            to_token_id: 502,
+            to_amount: None,
+            pool_id: 501,
+            from: p2wpkh.clone(),
+            to: p2wpkh.clone(),
+            block: make_block_ctx(10, 1, 1000),
+        };
+        let from_data = find_swap_from(&app.ctx, &swap).await.unwrap().unwrap();
+        assert_eq!(from_data.symbol, "SVA");
+        assert_eq!(from_data.amount, "2.00000000");
+
+        let to_data = find_swap_to(&app.ctx, &(501, 10, 0), &swap)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(to_data.symbol, "SVB");
+        assert_eq!(to_data.amount, "0.00000000");
+
+        // No vout stored -> call_dftx returns None -> check_swap_type falls back to get_pool_swap_type
+        assert!(call_dftx(&app.ctx, txid).unwrap().is_none());
+        assert!(matches!(
+            get_pool_swap_type(&app.ctx, &swap).await.unwrap(),
+            Some(SwapType::SELL)
+        ));
+        assert!(matches!(
+            check_swap_type(&app.ctx, &swap).await.unwrap(),
+            Some(SwapType::SELL)
+        ));
+
+        // Store a CompositeSwap DfTx in vout_by_id and verify call_dftx + find_composite_swap_dftx + check_swap_type
+        let max_price: MaxPrice = ain_dftx::deserialize(&[0u8; 16]).unwrap();
+        let comp = CompositeSwap {
+            pool_swap: DfTxPoolSwap {
+                from_script: p2wpkh.clone(),
+                from_token_id: VarInt(501),
+                from_amount: 2 * COIN,
+                to_script: p2wpkh,
+                to_token_id: VarInt(503),
+                max_price,
+            },
+            pools: CompactVec::from(vec![
+                PoolId { id: VarInt(501) },
+                PoolId { id: VarInt(502) },
+            ]),
+        };
+        let mut payload = b"DfTx".to_vec();
+        payload.push(ain_dftx::custom_tx::CustomTxType::PoolSwapV2 as u8);
+        comp.consensus_encode(&mut payload).unwrap();
+        let mut op_ret = vec![0x6a, 0x4c, payload.len() as u8];
+        op_ret.extend_from_slice(&payload);
+
+        app.ctx
+            .services
+            .transaction
+            .vout_by_id
+            .put(
+                &(txid, 0),
+                &TransactionVout {
+                    vout: 0,
+                    txid,
+                    n: 0,
+                    value: 0.0,
+                    token_id: Some(0),
+                    script: TransactionVoutScript {
+                        r#type: "nulldata".to_string(),
+                        hex: op_ret,
+                    },
+                },
+            )
+            .unwrap();
+
+        assert!(find_composite_swap_dftx(&app.ctx, txid).unwrap().is_some());
+        // Swap on second pool (502: SVB-SVC) where prev becomes 502 == id_token_a -> SELL
+        let swap_hop2 = PoolSwap {
+            pool_id: 502,
+            ..swap
+        };
+        assert!(matches!(
+            check_swap_type(&app.ctx, &swap_hop2).await.unwrap(),
+            Some(SwapType::SELL)
+        ));
+    }
+}

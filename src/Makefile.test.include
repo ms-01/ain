@@ -185,9 +185,16 @@ DEFI_TESTS =\
   test/versionbits_tests.cpp \
   test/xvm_tests.cpp \
   test/gov_attributes_tests.cpp \
+  test/governance_proposals_consensus_tests.cpp \
+  test/govvariables_tests.cpp \
   test/loan_consensus_tests.cpp \
   test/dfi_validation_tests.cpp \
   test/vaults_poolpairs_consensus_tests.cpp \
+  test/tokens_oracles_consensus_tests.cpp \
+  test/smartcontracts_tokenlock_consensus_tests.cpp \
+  test/icxorders_consensus_tests.cpp \
+  test/masternodes_consensus_tests.cpp \
+  test/mn_checks_tests.cpp \
   test/empty_template_tests.cpp \
   test/evm_tests.cpp
 

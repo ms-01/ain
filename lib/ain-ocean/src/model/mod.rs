@@ -206,4 +206,254 @@ mod tests {
         let serialized = serde_json::to_string(&api_info).unwrap();
         assert!(serialized.contains("\"proposalId\":\"prop1\""));
     }
+
+    #[test]
+    fn test_all_model_types_serde_roundtrip() {
+        use std::collections::HashMap;
+
+        use bitcoin::ScriptBuf;
+
+        let block = BlockContext {
+            hash: BlockHash::from_byte_array([1u8; 32]),
+            height: 42,
+            time: 1_700_000_000,
+            median_time: 1_699_999_900,
+        };
+        let txid = Txid::from_byte_array([2u8; 32]);
+
+        let raw_block = raw_block::RawBlock {
+            id: "blk1".into(),
+            json: "{}".into(),
+        };
+        let rb_json = serde_json::to_string(&raw_block).unwrap();
+        let rb_back: raw_block::RawBlock = serde_json::from_str(&rb_json).unwrap();
+        assert_eq!(rb_back.id, "blk1");
+
+        let oracle = Oracle {
+            owner_address: "0014aa".into(),
+            weightage: 10,
+            price_feeds: vec![PriceFeed {
+                token: "BTC".into(),
+                currency: "USD".into(),
+            }],
+            block: block.clone(),
+        };
+        let _: Oracle = serde_json::from_str(&serde_json::to_string(&oracle).unwrap()).unwrap();
+
+        let next = OraclePriceActiveNext {
+            amount: dec!(100.5),
+            weightage: dec!(20),
+            oracles: OraclePriceActiveNextOracles {
+                active: dec!(2),
+                total: 3,
+            },
+        };
+        let opa = OraclePriceActive {
+            active: Some(next.clone()),
+            next: Some(next.clone()),
+            is_live: true,
+            block: block.clone(),
+        };
+        let _: OraclePriceActive =
+            serde_json::from_str(&serde_json::to_string(&opa).unwrap()).unwrap();
+
+        let op_agg = OraclePriceAggregated {
+            aggregated: next,
+            block: block.clone(),
+        };
+        let _: OraclePriceAggregated =
+            serde_json::from_str(&serde_json::to_string(&op_agg).unwrap()).unwrap();
+
+        let op_int = OraclePriceAggregatedInterval {
+            aggregated: OraclePriceAggregatedIntervalAggregated {
+                amount: dec!(100),
+                weightage: dec!(20),
+                count: 5,
+                oracles: OraclePriceAggregatedIntervalAggregatedOracles {
+                    active: dec!(2),
+                    total: 3,
+                },
+            },
+            block: block.clone(),
+        };
+        let _: OraclePriceAggregatedInterval =
+            serde_json::from_str(&serde_json::to_string(&op_int).unwrap()).unwrap();
+
+        let feed = OraclePriceFeed {
+            amount: 500,
+            time: 1_700_000_000,
+            block: block.clone(),
+        };
+        let _: OraclePriceFeed =
+            serde_json::from_str(&serde_json::to_string(&feed).unwrap()).unwrap();
+
+        let otc = OracleTokenCurrency {
+            weightage: 15,
+            block: block.clone(),
+        };
+        let _: OracleTokenCurrency =
+            serde_json::from_str(&serde_json::to_string(&otc).unwrap()).unwrap();
+
+        let ps = PoolSwap {
+            txid,
+            txno: 1,
+            from_amount: 100,
+            from_token_id: 0,
+            to_token_id: 1,
+            to_amount: Some(200),
+            pool_id: 5,
+            from: ScriptBuf::new(),
+            to: ScriptBuf::new(),
+            block: block.clone(),
+        };
+        let _: PoolSwap = serde_json::from_str(&serde_json::to_string(&ps).unwrap()).unwrap();
+
+        let mut amounts = HashMap::new();
+        amounts.insert(0u64, "1.00000000".to_string());
+        let psa = PoolSwapAggregated {
+            bucket: 1_700_000_000,
+            aggregated: PoolSwapAggregatedAggregated { amounts },
+            block: block.clone(),
+        };
+        let _: PoolSwapAggregated =
+            serde_json::from_str(&serde_json::to_string(&psa).unwrap()).unwrap();
+
+        let pt = PriceTicker { price: op_agg };
+        let _: PriceTicker = serde_json::from_str(&serde_json::to_string(&pt).unwrap()).unwrap();
+
+        let sa = ScriptActivity {
+            hid: [3u8; 32],
+            r#type: ScriptActivityType::Vout,
+            type_hex: ScriptActivityTypeHex::Vout,
+            txid,
+            block: block.clone(),
+            script: ScriptActivityScript {
+                r#type: "p2wpkh".into(),
+                hex: vec![0, 20],
+            },
+            vin: None,
+            vout: Some(ScriptActivityVout { txid, n: 0 }),
+            value: 10.0,
+            token_id: Some(0),
+        };
+        let _: ScriptActivity =
+            serde_json::from_str(&serde_json::to_string(&sa).unwrap()).unwrap();
+
+        let sagg = ScriptAggregation {
+            hid: [3u8; 32],
+            block: block.clone(),
+            script: ScriptAggregationScript {
+                r#type: "p2wpkh".into(),
+                hex: vec![0, 20],
+            },
+            statistic: ScriptAggregationStatistic::default(),
+            amount: ScriptAggregationAmount::default(),
+        };
+        let _: ScriptAggregation =
+            serde_json::from_str(&serde_json::to_string(&sagg).unwrap()).unwrap();
+
+        let su = ScriptUnspent {
+            id: (txid, 0usize.to_be_bytes()),
+            hid: [3u8; 32],
+            block: block.clone(),
+            script: ScriptUnspentScript {
+                r#type: "p2wpkh".into(),
+                hex: vec![0, 20],
+            },
+            vout: ScriptUnspentVout {
+                txid,
+                n: 0,
+                value: 10.0,
+                token_id: Some(0),
+            },
+        };
+        let _: ScriptUnspent =
+            serde_json::from_str(&serde_json::to_string(&su).unwrap()).unwrap();
+
+        let tx_model = Transaction {
+            id: txid,
+            txid,
+            order: 0,
+            hash: txid.to_string(),
+            block: block.clone(),
+            version: 4,
+            size: 100,
+            v_size: 100,
+            weight: 400,
+            total_vout_value: dec!(10),
+            lock_time: 0,
+            vin_count: 1,
+            vout_count: 1,
+        };
+        let _: Transaction =
+            serde_json::from_str(&serde_json::to_string(&tx_model).unwrap()).unwrap();
+
+        let tvout = TransactionVout {
+            vout: 0,
+            txid,
+            n: 0,
+            value: 10.0,
+            token_id: Some(0),
+            script: TransactionVoutScript {
+                r#type: "p2wpkh".into(),
+                hex: vec![0, 20],
+            },
+        };
+        let _: TransactionVout =
+            serde_json::from_str(&serde_json::to_string(&tvout).unwrap()).unwrap();
+
+        let tr = TxResult::PoolSwap(PoolSwapResult {
+            to_amount: 100,
+            pool_id: 2,
+        });
+        let _: TxResult = serde_json::from_str(&serde_json::to_string(&tr).unwrap()).unwrap();
+        let _: TxResult =
+            serde_json::from_str(&serde_json::to_string(&TxResult::None).unwrap()).unwrap();
+
+        let vabh = VaultAuctionBatchHistory {
+            from: ScriptBuf::new(),
+            amount: 500,
+            token_id: 1,
+            block: block.clone(),
+        };
+        let _: VaultAuctionBatchHistory =
+            serde_json::from_str(&serde_json::to_string(&vabh).unwrap()).unwrap();
+
+        let mut locked = HashMap::new();
+        locked.insert(
+            260u16,
+            TimelockStats {
+                count: 1,
+                tvl: dec!(20000),
+            },
+        );
+        let mn_stats = MasternodeStats {
+            stats: MasternodeStatsData {
+                count: 1,
+                tvl: dec!(20000),
+                locked,
+            },
+            block: block.clone(),
+        };
+        let _: MasternodeStats =
+            serde_json::from_str(&serde_json::to_string(&mn_stats).unwrap()).unwrap();
+
+        let mn = Masternode {
+            id: txid,
+            owner_address: "owner".into(),
+            operator_address: "op".into(),
+            creation_height: 10,
+            resign_height: None,
+            resign_tx: None,
+            minted_blocks: 0,
+            timelock: 260,
+            collateral: dec!(20000),
+            block,
+            history: vec![HistoryItem {
+                owner_address: "old_owner".into(),
+                operator_address: "old_op".into(),
+            }],
+        };
+        let _: Masternode = serde_json::from_str(&serde_json::to_string(&mn).unwrap()).unwrap();
+    }
 }

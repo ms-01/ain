@@ -38,3 +38,20 @@ impl MetachainNetRPCServer for MetachainNetRPCModule {
         Ok(format!("{:#x}", peer_count))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MetachainNetRPCModule, MetachainNetRPCServer};
+    use crate::tests::harness::TestServices;
+
+    #[test]
+    fn net_rpc_module_registers_expected_methods() {
+        let services = TestServices::new();
+        let rpc = MetachainNetRPCModule::new(services.evm.clone()).into_rpc();
+
+        let methods: Vec<&str> = rpc.method_names().collect();
+        assert!(methods.contains(&"net_version"));
+        assert!(methods.contains(&"net_peerCount"));
+        assert_eq!(methods.len(), 2);
+    }
+}

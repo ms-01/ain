@@ -119,3 +119,102 @@ where
 {
     serializer.serialize_str(&format!("0x{:x}", data))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+
+    use super::*;
+
+    #[derive(Serialize)]
+    struct SeqH256Wrap(#[serde(serialize_with = "seq_h256_serialize")] Option<Vec<H256>>);
+
+    #[derive(Serialize)]
+    struct BytesWrap(#[serde(serialize_with = "bytes_serialize")] Vec<u8>);
+
+    #[derive(Serialize)]
+    struct Bytes0xWrap(#[serde(serialize_with = "bytes_0x_serialize")] Vec<u8>);
+
+    #[derive(Serialize)]
+    struct OptBytes0xWrap(#[serde(serialize_with = "option_bytes_0x_serialize")] Option<Vec<u8>>);
+
+    #[derive(Serialize)]
+    struct OpcodeWrap(#[serde(serialize_with = "opcode_serialize")] Vec<u8>);
+
+    #[derive(Serialize)]
+    struct StringWrap(#[serde(serialize_with = "string_serialize")] Vec<u8>);
+
+    #[derive(Serialize)]
+    struct OptStringWrap(#[serde(serialize_with = "option_string_serialize")] Option<Vec<u8>>);
+
+    #[derive(Serialize)]
+    struct U256Wrap(#[serde(serialize_with = "u256_serialize")] U256);
+
+    #[derive(Serialize)]
+    struct H256Wrap(#[serde(serialize_with = "h256_serialize")] H256);
+
+    #[derive(Serialize)]
+    struct H2560xWrap(#[serde(serialize_with = "h256_0x_serialize")] H256);
+
+    #[test]
+    fn test_trace_serialization_helpers_success_and_error_paths() {
+        let h = H256::from_low_u64_be(0xAB);
+        assert_eq!(
+            serde_json::to_string(&SeqH256Wrap(Some(vec![h]))).unwrap(),
+            format!("[\"{:x}\"]", h)
+        );
+        assert_eq!(serde_json::to_string(&SeqH256Wrap(None)).unwrap(), "[]");
+
+        assert_eq!(
+            serde_json::to_string(&BytesWrap(vec![0xDE, 0xAD])).unwrap(),
+            "\"dead\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Bytes0xWrap(vec![0xBE, 0xEF])).unwrap(),
+            "\"0xbeef\""
+        );
+
+        assert_eq!(
+            serde_json::to_string(&OptBytes0xWrap(Some(vec![0x01, 0x02]))).unwrap(),
+            "\"0x0102\""
+        );
+        assert!(serde_json::to_string(&OptBytes0xWrap(None)).is_err());
+
+        assert_eq!(
+            serde_json::to_string(&OpcodeWrap(b"sstore".to_vec())).unwrap(),
+            "\"SSTORE\""
+        );
+        assert!(serde_json::to_string(&OpcodeWrap(vec![0xFF, 0xFE])).is_err());
+
+        assert_eq!(
+            serde_json::to_string(&StringWrap(b"reverted".to_vec())).unwrap(),
+            "\"reverted\""
+        );
+        assert!(serde_json::to_string(&StringWrap(vec![0xFF])).is_err());
+
+        assert_eq!(
+            serde_json::to_string(&OptStringWrap(Some(b"ok".to_vec()))).unwrap(),
+            "\"ok\""
+        );
+        assert!(serde_json::to_string(&OptStringWrap(Some(vec![0xFF]))).is_err());
+        assert!(serde_json::to_string(&OptStringWrap(None)).is_err());
+
+        assert_eq!(
+            serde_json::to_string(&U256Wrap(U256::from(1234u64))).unwrap(),
+            "1234"
+        );
+        assert_eq!(
+            serde_json::to_string(&U256Wrap(U256::MAX)).unwrap(),
+            format!("{}", u64::MAX)
+        );
+
+        assert_eq!(
+            serde_json::to_string(&H256Wrap(h)).unwrap(),
+            format!("\"{:x}\"", h)
+        );
+        assert_eq!(
+            serde_json::to_string(&H2560xWrap(h)).unwrap(),
+            format!("\"0x{:x}\"", h)
+        );
+    }
+}

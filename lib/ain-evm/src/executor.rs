@@ -938,4 +938,162 @@ mod tests {
 
         assert_eq!(tracker.borrow_mut().take_committed(), vec![m_commit]);
     }
+
+    #[test]
+    fn test_execute_tx_signed_and_system_paths_and_helpers() {
+        use std::sync::Arc;
+
+        use ethereum::{LegacyTransaction, TransactionAction, TransactionSignature, TransactionV2};
+        use ethereum_types::{H160, U256};
+
+        use super::*;
+        use crate::{
+            backend::{EVMBackend, Vicinity},
+            bytes::Bytes,
+            evm_unit_tests::{test_trie_store, vsdb_lock},
+            storage::Storage,
+            transaction::{
+                system::{DST20Data, ExecuteTx, SystemTx, TransferDirection, TransferDomainData},
+                SignedTx, LOWER_H256,
+            },
+            trie::GENESIS_STATE_ROOT,
+        };
+
+        let _guard = vsdb_lock();
+        let trie_store = test_trie_store();
+        let dir =
+            std::env::temp_dir().join(format!("ain_evm_executor_tx_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Arc::new(Storage::new(&dir).unwrap());
+        let mut backend = EVMBackend::from_root(
+            GENESIS_STATE_ROOT,
+            trie_store,
+            storage,
+            Vicinity {
+                block_gas_limit: U256::from(30_000_000),
+                block_base_fee_per_gas: U256::from(10_000_000_000u64),
+                ..Vicinity::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let base_fee = U256::from(10_000_000_000u64);
+        let mut executor = AinExecutor::new(&mut backend);
+
+        // Deploy a minimal STOP contract and update its storage
+        let contract_addr = H160::from_low_u64_be(0x7777);
+        executor
+            .deploy_contract(
+                contract_addr,
+                Bytes::from(vec![0x00]),
+                vec![(H256::zero(), H256::from_low_u64_be(1))],
+            )
+            .unwrap();
+        executor
+            .update_storage(
+                contract_addr,
+                vec![(H256::from_low_u64_be(1), H256::from_low_u64_be(2))],
+            )
+            .unwrap();
+        executor.update_total_gas_used(U256::from(1000));
+
+        // Direct call() to STOP contract succeeds
+        let call_res = executor.call(ExecutorContext {
+            caller: H160::from_low_u64_be(0x1234),
+            to: Some(contract_addr),
+            value: U256::zero(),
+            data: &[],
+            gas_limit: 50_000,
+            access_list: vec![],
+        });
+        assert!(call_res.exit_reason.is_succeed());
+
+        // SignedTx helper
+        let make_signed = |nonce: u64, input: Vec<u8>, action: TransactionAction| {
+            Box::new(
+                SignedTx::try_from(TransactionV2::Legacy(LegacyTransaction {
+                    nonce: U256::from(nonce),
+                    gas_price: base_fee,
+                    gas_limit: U256::from(100_000),
+                    action,
+                    value: U256::zero(),
+                    input,
+                    signature: TransactionSignature::new(27, LOWER_H256, LOWER_H256).unwrap(),
+                }))
+                .unwrap(),
+            )
+        };
+
+        // TransferDomain nonce mismatch & short calldata
+        let bad_nonce_td = make_signed(5, vec![0u8; 132], TransactionAction::Call(H160::zero()));
+        assert!(executor
+            .execute_tx(
+                ExecuteTx::SystemTx(SystemTx::TransferDomain(TransferDomainData {
+                    signed_tx: bad_nonce_td,
+                    direction: TransferDirection::EvmIn,
+                })),
+                base_fee,
+                None,
+            )
+            .is_err());
+
+        let short_td = make_signed(0, vec![0u8; 10], TransactionAction::Call(H160::zero()));
+        assert!(executor
+            .execute_tx(
+                ExecuteTx::SystemTx(SystemTx::TransferDomain(TransferDomainData {
+                    signed_tx: short_td,
+                    direction: TransferDirection::EvmIn,
+                })),
+                base_fee,
+                None,
+            )
+            .is_err());
+
+        // DST20Bridge nonce mismatch & short calldata
+        let dst20_addr = ain_contracts::dst20_address_from_token_id(1).unwrap();
+        let bad_nonce_dst = make_signed(5, vec![0u8; 132], TransactionAction::Call(dst20_addr));
+        assert!(executor
+            .execute_tx(
+                ExecuteTx::SystemTx(SystemTx::DST20Bridge(DST20Data {
+                    signed_tx: bad_nonce_dst,
+                    contract_address: dst20_addr,
+                    direction: TransferDirection::EvmIn,
+                })),
+                base_fee,
+                None,
+            )
+            .is_err());
+
+        let short_dst = make_signed(0, vec![0u8; 10], TransactionAction::Call(dst20_addr));
+        assert!(executor
+            .execute_tx(
+                ExecuteTx::SystemTx(SystemTx::DST20Bridge(DST20Data {
+                    signed_tx: short_dst,
+                    contract_address: dst20_addr,
+                    direction: TransferDirection::EvmIn,
+                })),
+                base_fee,
+                None,
+            )
+            .is_err());
+
+        // Regular SignedTx: fund sender and execute a simple value-0 call
+        let tx = make_signed(0, vec![], TransactionAction::Call(contract_addr));
+        executor
+            .add_balance(tx.sender, U256::from(1_000_000_000_000_000_000u64))
+            .unwrap();
+        let res = executor
+            .execute_tx(ExecuteTx::SignedTx(tx), base_fee, None)
+            .unwrap();
+        assert!(res.exec_flag);
+        assert_eq!(res.used_gas, U256::from(21_000));
+        assert_eq!(res.gas_fee, U256::from(21_000) * base_fee);
+
+        let root = executor.commit(false).unwrap();
+        assert_ne!(root, GENESIS_STATE_ROOT);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

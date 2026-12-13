@@ -744,3 +744,327 @@ pub fn invalidate_block(services: &Arc<Services>, block: Block<Transaction>) -> 
 
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use bitcoin::{hashes::Hash, BlockHash, Txid};
+    use defichain_rpc::json::blockchain::{
+        ScriptPubKey, ScriptSig, Transaction, Vin, VinCoinbase, VinStandard, Vout,
+    };
+    use serde_json::json;
+
+    use super::Context;
+    use crate::{model::BlockContext, storage::OceanStore, Services};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) struct TestServices {
+        dir: PathBuf,
+        pub(crate) services: Arc<Services>,
+    }
+
+    impl TestServices {
+        pub(crate) fn new(prefix: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ain-ocean-indexer-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let store = Arc::new(OceanStore::new_for_test(&dir).unwrap());
+            let services = Arc::new(Services::new(store));
+            Self { dir, services }
+        }
+    }
+
+    impl Drop for TestServices {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    pub(crate) fn make_block_ctx(height: u32, hash_byte: u8, time: i64) -> BlockContext {
+        BlockContext {
+            hash: BlockHash::from_byte_array([hash_byte; 32]),
+            height,
+            time,
+            median_time: time,
+        }
+    }
+
+    pub(crate) fn make_script_sig() -> ScriptSig {
+        serde_json::from_value(json!({ "asm": "", "hex": "00" })).unwrap()
+    }
+
+    pub(crate) fn make_vout(
+        n: usize,
+        value: f64,
+        hex_str: &str,
+        script_type: &str,
+        addresses: Option<Vec<&str>>,
+    ) -> Vout {
+        let mut obj = json!({
+            "asm": "",
+            "hex": hex_str,
+            "type": script_type,
+        });
+        if let Some(addrs) = addresses {
+            obj["addresses"] = json!(addrs);
+        }
+        let script_pub_key: ScriptPubKey = serde_json::from_value(obj).unwrap();
+        Vout {
+            value,
+            n,
+            script_pub_key,
+            token_id: Some(0),
+        }
+    }
+
+    pub(crate) fn make_tx(txid_byte: u8, vin: Vec<Vin>, vout: Vec<Vout>) -> Transaction {
+        let txid = Txid::from_byte_array([txid_byte; 32]);
+        Transaction {
+            txid,
+            hash: txid.to_string(),
+            version: 4,
+            size: 150,
+            vsize: 150,
+            weight: 600,
+            locktime: 0,
+            vin,
+            vout,
+            hex: String::new(),
+        }
+    }
+
+    pub(crate) fn make_coinbase_vin() -> Vin {
+        Vin::Coinbase(VinCoinbase {
+            coinbase: "010203".to_string(),
+            sequence: 0,
+        })
+    }
+
+    pub(crate) fn make_standard_vin(prev_txid: Txid, vout: usize) -> Vin {
+        Vin::Standard(VinStandard {
+            txid: prev_txid,
+            vout,
+            script_sig: make_script_sig(),
+            txinwitness: None,
+            sequence: 0,
+        })
+    }
+
+    pub(crate) fn make_ctx(block: BlockContext, tx: Transaction, tx_idx: usize) -> Context {
+        Context { block, tx, tx_idx }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::{hashes::Hash, BlockHash, Txid};
+    use defichain_rpc::json::blockchain::{ScriptPubKey, VinStandard, Vout};
+    use serde_json::json;
+
+    use super::{
+        find_tx_vout, get_block_height, get_vin_standard, index_script, invalidate_script,
+        test_helpers::{
+            make_block_ctx, make_coinbase_vin, make_ctx, make_script_sig, make_standard_vin,
+            make_tx, make_vout, TestServices,
+        },
+    };
+    use crate::{
+        hex_encoder::as_sha256,
+        index_transaction,
+        model::{Block as BlockMapper, ScriptActivityTypeHex},
+        storage::RepositoryOps,
+    };
+
+    #[test]
+    fn test_get_vin_standard_and_get_block_height() {
+        let env = TestServices::new("height");
+        assert_eq!(get_block_height(&env.services).unwrap(), 0);
+
+        let hash = BlockHash::from_byte_array([9u8; 32]);
+        let blk = BlockMapper {
+            hash,
+            id: hash,
+            previous_hash: None,
+            height: 77,
+            version: 1,
+            time: 1000,
+            median_time: 1000,
+            transaction_count: 1,
+            difficulty: 1.0,
+            masternode: None,
+            minter: None,
+            minter_block_count: 0,
+            stake_modifier: String::new(),
+            merkleroot: String::new(),
+            size: 100,
+            size_stripped: 100,
+            weight: 400,
+        };
+        env.services.block.by_id.put(&hash, &blk).unwrap();
+        env.services.block.by_height.put(&77, &hash).unwrap();
+        assert_eq!(get_block_height(&env.services).unwrap(), 77);
+
+        assert!(get_vin_standard(&make_coinbase_vin()).is_none());
+        let txid = Txid::from_byte_array([1u8; 32]);
+        let std_vin = make_standard_vin(txid, 2);
+        let parsed = get_vin_standard(&std_vin).unwrap();
+        assert_eq!(parsed.txid, txid);
+        assert_eq!(parsed.vout, 2);
+    }
+
+    #[test]
+    fn test_index_and_invalidate_script_lifecycle() {
+        let env = TestServices::new("script");
+        let b1 = make_block_ctx(10, 1, 10_000);
+        let b2 = make_block_ctx(11, 2, 10_030);
+
+        // Block 1: coinbase tx creating a P2WPKH output + OP_RETURN output
+        let tx1 = make_tx(
+            1,
+            vec![make_coinbase_vin()],
+            vec![
+                make_vout(0, 50.0, "0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "witness_v0_keyhash", None),
+                make_vout(1, 0.0, "6a04deadbeef", "nulldata", None),
+            ],
+        );
+        let ctx1 = make_ctx(b1.clone(), tx1.clone(), 0);
+        index_script(&env.services, &ctx1, &[tx1.clone()]).unwrap();
+        index_transaction(&env.services, &ctx1).unwrap();
+
+        let hid = as_sha256(&tx1.vout[0].script_pub_key.hex);
+        let agg1 = env
+            .services
+            .script_aggregation
+            .by_id
+            .get(&(hid, b1.height.to_be_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(agg1.statistic.tx_in_count, 1);
+        assert_eq!(agg1.statistic.tx_out_count, 0);
+        assert_eq!(agg1.statistic.tx_count, 1);
+        assert!((agg1.amount.unspent - 50.0).abs() < 1e-9);
+
+        // OP_RETURN output should NOT create script activity
+        let op_ret_hid = as_sha256(&tx1.vout[1].script_pub_key.hex);
+        assert!(env
+            .services
+            .script_activity
+            .by_id
+            .get(&(
+                op_ret_hid,
+                b1.height.to_be_bytes(),
+                ScriptActivityTypeHex::Vout,
+                tx1.txid,
+                1usize.to_be_bytes()
+            ))
+            .unwrap()
+            .is_none());
+
+        // Block 2: spend tx1 vout 0 (found via DB) and create new output to same script
+        let tx2 = make_tx(
+            2,
+            vec![make_standard_vin(tx1.txid, 0)],
+            vec![make_vout(
+                0,
+                30.0,
+                "0014aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "witness_v0_keyhash",
+                None,
+            )],
+        );
+        let ctx2 = make_ctx(b2.clone(), tx2.clone(), 0);
+
+        // find_tx_vout finds from in-block txs as well as DB
+        let vin2 = VinStandard {
+            txid: tx1.txid,
+            vout: 0,
+            script_sig: make_script_sig(),
+            txinwitness: None,
+            sequence: 0,
+        };
+        assert!(find_tx_vout(&env.services, &vin2, &[tx1.clone()])
+            .unwrap()
+            .is_some());
+        assert!(find_tx_vout(&env.services, &vin2, &[]).unwrap().is_some());
+
+        index_script(&env.services, &ctx2, &[tx2.clone()]).unwrap();
+        index_transaction(&env.services, &ctx2).unwrap();
+
+        let agg2 = env
+            .services
+            .script_aggregation
+            .by_id
+            .get(&(hid, b2.height.to_be_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(agg2.statistic.tx_in_count, 2);
+        assert_eq!(agg2.statistic.tx_out_count, 1);
+        assert_eq!(agg2.statistic.tx_count, 3);
+        assert!((agg2.amount.unspent - 30.0).abs() < 1e-9);
+
+        // Invalidate block 2 script: restores tx1 unspent & removes block 2 activity/aggregation
+        invalidate_script(&env.services, &ctx2, &[tx2.clone()]).unwrap();
+        assert!(env
+            .services
+            .script_aggregation
+            .by_id
+            .get(&(hid, b2.height.to_be_bytes()))
+            .unwrap()
+            .is_none());
+        let restored_unspent_key = (b1.height.to_be_bytes(), tx1.txid, 0usize.to_be_bytes());
+        assert!(env
+            .services
+            .script_unspent
+            .by_key
+            .get(&restored_unspent_key)
+            .unwrap()
+            .is_some());
+
+        // Missing vout error on index_script
+        let missing_tx = make_tx(
+            3,
+            vec![make_standard_vin(Txid::from_byte_array([99u8; 32]), 0)],
+            vec![],
+        );
+        let missing_ctx = make_ctx(b2.clone(), missing_tx.clone(), 1);
+        assert!(index_script(&env.services, &missing_ctx, &[missing_tx.clone()]).is_err());
+        assert!(invalidate_script(&env.services, &missing_ctx, &[missing_tx]).is_err());
+
+        // EVM tx skips vins on both index_script and invalidate_script
+        let evm_spk: ScriptPubKey = serde_json::from_value(json!({
+            "asm": "OP_RETURN 4466547839deadbeef",
+            "hex": "6a04deadbeef",
+            "type": "nulldata"
+        }))
+        .unwrap();
+        let evm_tx = make_tx(
+            4,
+            vec![
+                make_coinbase_vin(),
+                make_standard_vin(Txid::all_zeros(), 0),
+            ],
+            vec![Vout {
+                value: 0.0,
+                n: 0,
+                script_pub_key: evm_spk,
+                token_id: Some(0),
+            }],
+        );
+        let evm_ctx = make_ctx(b2, evm_tx.clone(), 2);
+        index_script(&env.services, &evm_ctx, &[evm_tx.clone()]).unwrap();
+        invalidate_script(&env.services, &evm_ctx, &[evm_tx]).unwrap();
+    }
+}

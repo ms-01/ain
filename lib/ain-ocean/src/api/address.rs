@@ -627,4 +627,211 @@ mod tests {
         assert_eq!(txid, Txid::from_byte_array([0u8; 32]));
         assert_eq!(n, [0, 0, 0, 0, 0, 0, 0, 3]);
     }
+
+    #[tokio::test]
+    async fn test_address_endpoints_end_to_end() {
+        use bitcoin::ScriptBuf;
+        use serde_json::json;
+
+        use crate::{
+            api::{
+                cache::test_cache,
+                common::from_script,
+                test_helpers::{sample_token_json, MockApp},
+            },
+            indexer::test_helpers::make_block_ctx,
+            model::{
+                ScriptActivityScript, ScriptActivityType, ScriptActivityVin, ScriptActivityVout,
+                ScriptAggregationAmount, ScriptAggregationScript, ScriptAggregationStatistic,
+                ScriptUnspentScript, ScriptUnspentVout,
+            },
+            network::Network,
+            storage::RepositoryOps,
+        };
+
+        let _cache_guard = test_cache::lock_and_clear().await;
+
+        let txid_hex = "11".repeat(32);
+        let bhash_hex = "22".repeat(32);
+        let app = MockApp::new("address-api", Network::Mainnet, move |method, params| {
+            let arg0 = params.get(0).and_then(|v| v.as_str()).unwrap_or_default();
+            match method {
+                "getaccounthistory" => Ok(json!({
+                    "owner": arg0,
+                    "blockHeight": 100,
+                    "blockHash": bhash_hex,
+                    "blockTime": 1700000000,
+                    "type": "AccountToAccount",
+                    "txn": 1,
+                    "txid": txid_hex,
+                    "amounts": ["1.00000000@DFI"]
+                })),
+                "getaccount" => Ok(json!({ "901": 12.5 })),
+                "gettoken" => match arg0 {
+                    "901" => Ok(json!({ "901": sample_token_json("ADDRTOK", true, false) })),
+                    _ => Err((-5, "Token not found".to_string())),
+                },
+                "listvaults" => Ok(json!([])),
+                _ => Ok(json!({})),
+            }
+        })
+        .await;
+
+        let script = ScriptBuf::from_bytes(vec![
+            0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        ]);
+        let address = from_script(&script, Network::Mainnet).unwrap();
+        let hid = address_to_hid(&address, Network::Mainnet).unwrap();
+        let block = make_block_ctx(100, 3, 1_700_000_000);
+        let txid = Txid::from_byte_array([0x33u8; 32]);
+
+        let srv = crate::api::test_helpers::TestRouterServer::start(router(Arc::clone(&app.ctx))).await;
+
+        // Balance before seeding -> 0.00000000
+        let (st, bal0) = srv.get_json(&format!("/{address}/balance")).await;
+        assert_eq!(st, 200);
+        assert_eq!(bal0["data"], "0.00000000");
+
+        // Seed ScriptAggregation, ScriptActivity (Vin + Vout), ScriptUnspent
+        app.ctx
+            .services
+            .script_aggregation
+            .by_id
+            .put(
+                &(hid, block.height.to_be_bytes()),
+                &ScriptAggregation {
+                    hid,
+                    block: block.clone(),
+                    script: ScriptAggregationScript {
+                        r#type: "witness_v0_keyhash".into(),
+                        hex: script.to_bytes(),
+                    },
+                    statistic: ScriptAggregationStatistic {
+                        tx_count: 2,
+                        tx_in_count: 1,
+                        tx_out_count: 1,
+                    },
+                    amount: ScriptAggregationAmount {
+                        tx_in: 50.0,
+                        tx_out: 20.0,
+                        unspent: 30.0,
+                    },
+                },
+            )
+            .unwrap();
+        app.ctx
+            .services
+            .script_activity
+            .by_id
+            .put(
+                &(
+                    hid,
+                    block.height.to_be_bytes(),
+                    ScriptActivityTypeHex::Vout,
+                    txid,
+                    0usize.to_be_bytes(),
+                ),
+                &ScriptActivity {
+                    hid,
+                    r#type: ScriptActivityType::Vout,
+                    type_hex: ScriptActivityTypeHex::Vout,
+                    txid,
+                    block: block.clone(),
+                    script: ScriptActivityScript {
+                        r#type: "witness_v0_keyhash".into(),
+                        hex: script.to_bytes(),
+                    },
+                    vin: None,
+                    vout: Some(ScriptActivityVout { txid, n: 0 }),
+                    value: 50.0,
+                    token_id: Some(0),
+                },
+            )
+            .unwrap();
+        app.ctx
+            .services
+            .script_activity
+            .by_id
+            .put(
+                &(
+                    hid,
+                    block.height.to_be_bytes(),
+                    ScriptActivityTypeHex::Vin,
+                    txid,
+                    0usize.to_be_bytes(),
+                ),
+                &ScriptActivity {
+                    hid,
+                    r#type: ScriptActivityType::Vin,
+                    type_hex: ScriptActivityTypeHex::Vin,
+                    txid,
+                    block: block.clone(),
+                    script: ScriptActivityScript {
+                        r#type: "witness_v0_keyhash".into(),
+                        hex: script.to_bytes(),
+                    },
+                    vin: Some(ScriptActivityVin { txid, n: 0 }),
+                    vout: None,
+                    value: 20.0,
+                    token_id: Some(0),
+                },
+            )
+            .unwrap();
+        app.ctx
+            .services
+            .script_unspent
+            .by_id
+            .put(
+                &(hid, block.height.to_be_bytes(), txid, 0usize.to_be_bytes()),
+                &ScriptUnspent {
+                    id: (txid, 0usize.to_be_bytes()),
+                    hid,
+                    block,
+                    script: ScriptUnspentScript {
+                        r#type: "witness_v0_keyhash".into(),
+                        hex: script.to_bytes(),
+                    },
+                    vout: ScriptUnspentVout {
+                        txid,
+                        n: 0,
+                        value: 30.0,
+                        token_id: Some(0),
+                    },
+                },
+            )
+            .unwrap();
+
+        let (st, bal) = srv.get_json(&format!("/{address}/balance")).await;
+        assert_eq!(st, 200);
+        assert_eq!(bal["data"], "30.00000000");
+
+        let (st, agg) = srv.get_json(&format!("/{address}/aggregation")).await;
+        assert_eq!(st, 200);
+        assert_eq!(agg["data"]["statistic"]["txCount"], 2);
+
+        let (st, txs) = srv.get_json(&format!("/{address}/transactions?size=10")).await;
+        assert_eq!(st, 200);
+        assert_eq!(txs["data"].as_array().unwrap().len(), 2);
+
+        let (st, unspents) = srv
+            .get_json(&format!("/{address}/transactions/unspent?size=10"))
+            .await;
+        assert_eq!(st, 200);
+        assert_eq!(unspents["data"].as_array().unwrap().len(), 1);
+        assert_eq!(unspents["data"][0]["vout"]["value"], "30.00000000");
+
+        let (st, hist) = srv.get_json(&format!("/{address}/history/100/1")).await;
+        assert_eq!(st, 200);
+        assert_eq!(hist["data"]["type"], "AccountToAccount");
+
+        let (st, tokens) = srv.get_json(&format!("/{address}/tokens?size=10")).await;
+        assert_eq!(st, 200);
+        assert_eq!(tokens["data"].as_array().unwrap().len(), 1);
+        assert_eq!(tokens["data"][0]["symbol"], "ADDRTOK");
+        assert_eq!(tokens["data"][0]["amount"], "12.50000000");
+
+        let (st, vaults) = srv.get_json(&format!("/{address}/vaults?size=10")).await;
+        assert_eq!(st, 200);
+        assert!(vaults["data"].as_array().unwrap().is_empty());
+    }
 }

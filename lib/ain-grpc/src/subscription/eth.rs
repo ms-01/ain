@@ -344,4 +344,232 @@ mod tests {
             "Custom error: error calling EVM : \"exceed max topics\""
         );
     }
+
+    #[test]
+    fn log_criteria_none_returns_default() {
+        let criteria = log_criteria(None);
+        assert!(criteria.addresses.is_none());
+        assert!(criteria.topics.is_none());
+        criteria.verify_topics().unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribe_new_heads_streams_block_headers_and_stops_on_missing_block() {
+        use std::time::Duration;
+
+        use ain_evm::subscription::Notification;
+        use ethereum_types::H256;
+
+        use super::{MetachainPubSubModule, MetachainPubSubServer};
+        use crate::tests::harness::{make_block, TestServices};
+
+        let services = TestServices::new();
+        let b0 = make_block(0, H256::zero(), H256::zero(), vec![]);
+        services.store_block(&b0);
+
+        let rpc =
+            MetachainPubSubModule::new(services.evm.clone(), tokio::runtime::Handle::current())
+                .into_rpc();
+
+        let mut sub = rpc
+            .subscribe_unbounded("eth_subscribe", ["newHeads"])
+            .await
+            .expect("subscribe newHeads");
+
+        // Non-block notification is ignored
+        services
+            .evm
+            .subscriptions
+            .send(Notification::Transaction(H256::from_low_u64_be(99)))
+            .unwrap();
+        // Stored block notification yields header JSON
+        services
+            .evm
+            .subscriptions
+            .send(Notification::Block(b0.header.hash()))
+            .unwrap();
+
+        let (item, _) =
+            tokio::time::timeout(Duration::from_secs(2), sub.next::<serde_json::Value>())
+                .await
+                .expect("header notification timeout")
+                .expect("header item")
+                .expect("valid header json");
+        assert_eq!(item["number"], "0x0");
+        assert_eq!(item["hash"], format!("{:#x}", b0.header.hash()));
+
+        // Missing block hash terminates the subscription task cleanly
+        services
+            .evm
+            .subscriptions
+            .send(Notification::Block(H256::from_low_u64_be(0xdead)))
+            .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), sub.next::<serde_json::Value>())
+            .await
+            .expect("close timeout");
+        assert!(closed.is_none());
+    }
+
+    #[tokio::test]
+    async fn subscribe_new_pending_transactions_streams_tx_hashes() {
+        use std::time::Duration;
+
+        use ain_evm::subscription::Notification;
+        use ethereum_types::H256;
+
+        use super::{MetachainPubSubModule, MetachainPubSubServer};
+        use crate::tests::harness::TestServices;
+
+        let services = TestServices::new();
+        let rpc =
+            MetachainPubSubModule::new(services.evm.clone(), tokio::runtime::Handle::current())
+                .into_rpc();
+
+        let mut sub = rpc
+            .subscribe_unbounded("eth_subscribe", ["newPendingTransactions"])
+            .await
+            .expect("subscribe newPendingTransactions");
+
+        let tx_hash = H256::from_low_u64_be(0x123456);
+        // Block notification is ignored by pending tx subscription
+        services
+            .evm
+            .subscriptions
+            .send(Notification::Block(H256::from_low_u64_be(1)))
+            .unwrap();
+        services
+            .evm
+            .subscriptions
+            .send(Notification::Transaction(tx_hash))
+            .unwrap();
+
+        let (item, _) = tokio::time::timeout(Duration::from_secs(2), sub.next::<H256>())
+            .await
+            .expect("tx notification timeout")
+            .expect("tx item")
+            .expect("valid tx hash");
+        assert_eq!(item, tx_hash);
+    }
+
+    #[tokio::test]
+    async fn subscribe_logs_filters_block_and_removed_logs_and_rejects_invalid_topics() {
+        use std::{collections::HashMap, time::Duration};
+
+        use ain_evm::subscription::Notification;
+        use ethereum_types::{H160, H256, U256};
+
+        use super::{MetachainPubSubModule, MetachainPubSubServer};
+        use crate::tests::harness::{make_block, make_log, TestServices};
+
+        let services = TestServices::new();
+        let rpc =
+            MetachainPubSubModule::new(services.evm.clone(), tokio::runtime::Handle::current())
+                .into_rpc();
+
+        // 1. Reject subscription with >4 topic positions before accepting
+        let rejected = rpc
+            .subscribe_unbounded(
+                "eth_subscribe",
+                (
+                    "logs",
+                    json!({"topics": [TOPIC_A, TOPIC_B, TOPIC_C, TOPIC_D, TOPIC_E]}),
+                ),
+            )
+            .await;
+        assert!(rejected.is_err());
+
+        // 2. Accept valid filtered log subscription
+        let addr_match = H160::from_low_u64_be(0xaaaa);
+        let addr_other = H160::from_low_u64_be(0xbbbb);
+        let topic_match = H256::from_low_u64_be(0xaa);
+
+        let mut sub = rpc
+            .subscribe_unbounded(
+                "eth_subscribe",
+                (
+                    "logs",
+                    json!({
+                        "address": format!("{:#x}", addr_match),
+                        "topics": [TOPIC_A]
+                    }),
+                ),
+            )
+            .await
+            .expect("subscribe logs");
+
+        let b0 = make_block(0, H256::zero(), H256::zero(), vec![]);
+        services.store_block(&b0);
+        let matching_log = make_log(
+            &b0,
+            addr_match,
+            vec![topic_match],
+            vec![0xde, 0xad],
+            H256::from_low_u64_be(10),
+            0,
+        );
+        let non_matching_log = make_log(
+            &b0,
+            addr_other,
+            vec![topic_match],
+            vec![0xbe, 0xef],
+            H256::from_low_u64_be(11),
+            1,
+        );
+        services.store_logs(addr_match, vec![matching_log.clone()], U256::zero());
+        services.store_logs(addr_other, vec![non_matching_log.clone()], U256::zero());
+
+        // Transaction notification is skipped
+        services
+            .evm
+            .subscriptions
+            .send(Notification::Transaction(H256::from_low_u64_be(1)))
+            .unwrap();
+        // Block notification emits only matching log
+        services
+            .evm
+            .subscriptions
+            .send(Notification::Block(b0.header.hash()))
+            .unwrap();
+
+        let (item, _) =
+            tokio::time::timeout(Duration::from_secs(2), sub.next::<serde_json::Value>())
+                .await
+                .expect("log notification timeout")
+                .expect("log item")
+                .expect("valid log json");
+        assert_eq!(item["address"], format!("{:#x}", addr_match));
+        assert_eq!(item["removed"], false);
+
+        // LogsRemoved notification filters and emits matching removed log
+        let mut removed_log = matching_log;
+        removed_log.removed = true;
+        let mut removed_map = HashMap::new();
+        removed_map.insert(addr_match, vec![removed_log]);
+        removed_map.insert(addr_other, vec![non_matching_log]);
+        services
+            .evm
+            .subscriptions
+            .send(Notification::LogsRemoved(removed_map))
+            .unwrap();
+
+        let (item, _) =
+            tokio::time::timeout(Duration::from_secs(2), sub.next::<serde_json::Value>())
+                .await
+                .expect("removed log notification timeout")
+                .expect("removed log item")
+                .expect("valid removed log json");
+        assert_eq!(item["address"], format!("{:#x}", addr_match));
+        assert_eq!(item["removed"], true);
+
+        // Missing block hash closes stream
+        services
+            .evm
+            .subscriptions
+            .send(Notification::Block(H256::from_low_u64_be(0x9999)))
+            .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), sub.next::<serde_json::Value>())
+            .await
+            .expect("close timeout");
+        assert!(closed.is_none());
+    }
 }

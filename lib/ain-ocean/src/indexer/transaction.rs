@@ -142,3 +142,146 @@ pub fn invalidate_transaction(services: &Arc<Services>, ctx: &Context) -> Result
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::{hashes::Hash, Txid};
+    use defichain_rpc::json::blockchain::{ScriptPubKey, Vout};
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    use super::{index_transaction, invalidate_transaction};
+    use crate::{
+        indexer::test_helpers::{
+            make_block_ctx, make_coinbase_vin, make_ctx, make_standard_vin, make_tx, make_vout,
+            TestServices,
+        },
+        storage::RepositoryOps,
+    };
+
+    #[test]
+    fn test_index_and_invalidate_coinbase_and_standard_transactions() {
+        let env = TestServices::new("tx");
+        let block = make_block_ctx(50, 3, 1_700_000_000);
+
+        // Coinbase tx
+        let cb_tx = make_tx(
+            1,
+            vec![make_coinbase_vin()],
+            vec![make_vout(0, 12.5, "0014aa", "witness_v0_keyhash", None)],
+        );
+        let cb_ctx = make_ctx(block.clone(), cb_tx.clone(), 0);
+        index_transaction(&env.services, &cb_ctx).unwrap();
+
+        let stored = env.services.transaction.by_id.get(&cb_tx.txid).unwrap().unwrap();
+        assert_eq!(stored.total_vout_value, dec!(12.5));
+        assert_eq!(stored.vin_count, 1);
+        assert_eq!(stored.vout_count, 1);
+        assert_eq!(
+            env.services
+                .transaction
+                .by_block_hash
+                .get(&(block.hash, 0))
+                .unwrap(),
+            Some(cb_tx.txid)
+        );
+        assert!(env
+            .services
+            .transaction
+            .vin_by_id
+            .get(&format!("{}00", cb_tx.txid))
+            .unwrap()
+            .is_some());
+        assert!(env
+            .services
+            .transaction
+            .vout_by_id
+            .get(&(cb_tx.txid, 0))
+            .unwrap()
+            .is_some());
+
+        // Standard tx spending cb_tx
+        let std_tx = make_tx(
+            2,
+            vec![make_standard_vin(cb_tx.txid, 0)],
+            vec![
+                make_vout(0, 7.25, "0014bb", "witness_v0_keyhash", None),
+                make_vout(1, 5.0, "0014cc", "witness_v0_keyhash", None),
+            ],
+        );
+        let std_ctx = make_ctx(block.clone(), std_tx.clone(), 1);
+        index_transaction(&env.services, &std_ctx).unwrap();
+
+        let stored_std = env.services.transaction.by_id.get(&std_tx.txid).unwrap().unwrap();
+        assert_eq!(stored_std.total_vout_value, dec!(12.25));
+        let std_vin_id = format!("{}{}{:x}", std_tx.txid, cb_tx.txid, 0usize);
+        assert!(env
+            .services
+            .transaction
+            .vin_by_id
+            .get(&std_vin_id)
+            .unwrap()
+            .is_some());
+
+        // Invalidate both
+        invalidate_transaction(&env.services, &std_ctx).unwrap();
+        assert!(env.services.transaction.by_id.get(&std_tx.txid).unwrap().is_none());
+        assert!(env.services.transaction.vin_by_id.get(&std_vin_id).unwrap().is_none());
+        assert!(env
+            .services
+            .transaction
+            .vout_by_id
+            .get(&(std_tx.txid, 1))
+            .unwrap()
+            .is_none());
+
+        invalidate_transaction(&env.services, &cb_ctx).unwrap();
+        assert!(env.services.transaction.by_id.get(&cb_tx.txid).unwrap().is_none());
+        assert!(env
+            .services
+            .transaction
+            .vin_by_id
+            .get(&format!("{}00", cb_tx.txid))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_index_and_invalidate_evm_transaction_skips_vins() {
+        let env = TestServices::new("tx-evm");
+        let block = make_block_ctx(51, 4, 1_700_000_030);
+        let evm_spk: ScriptPubKey = serde_json::from_value(json!({
+            "asm": "OP_RETURN 4466547839deadbeef",
+            "hex": "6a04deadbeef",
+            "type": "nulldata"
+        }))
+        .unwrap();
+        let evm_tx = make_tx(
+            5,
+            vec![
+                make_coinbase_vin(),
+                make_standard_vin(Txid::all_zeros(), 0),
+            ],
+            vec![Vout {
+                value: 0.0,
+                n: 0,
+                script_pub_key: evm_spk,
+                token_id: Some(0),
+            }],
+        );
+        let ctx = make_ctx(block, evm_tx.clone(), 0);
+
+        index_transaction(&env.services, &ctx).unwrap();
+        assert!(env.services.transaction.by_id.get(&evm_tx.txid).unwrap().is_some());
+        assert!(env
+            .services
+            .transaction
+            .vin_by_id
+            .get(&format!("{}00", evm_tx.txid))
+            .unwrap()
+            .is_none());
+
+        invalidate_transaction(&env.services, &ctx).unwrap();
+        assert!(env.services.transaction.by_id.get(&evm_tx.txid).unwrap().is_none());
+    }
+}

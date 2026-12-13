@@ -3,14 +3,20 @@
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
 #include <ain_rs_exports.h>
+#include <chain.h>
 #include <chainparams.h>
+#include <coins.h>
 #include <dfi/govvariables/attributes.h>
+#include <dfi/icxorder.h>
 #include <dfi/loan.h>
 #include <dfi/masternodes.h>
 #include <dfi/mn_checks.h>
+#include <dfi/poolpairs.h>
+#include <dfi/proposals.h>
 #include <dfi/validation.h>
 #include <ffi/ffiexports.h>
 #include <key.h>
+#include <primitives/block.h>
 #include <script/standard.h>
 #include <test/setup_common.h>
 #include <validation.h>
@@ -324,6 +330,162 @@ BOOST_AUTO_TEST_CASE(collect_auction_batches_splits_proportionally) {
         BOOST_CHECK_EQUAL(sumDfi, 7500 * COIN);
         BOOST_CHECK_EQUAL(sumUsdt, 10000 * COIN);
         BOOST_CHECK_EQUAL(sumLoan, 15000 * COIN);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(process_defi_event_masternode_updates_grand_central_and_dex_stats) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF20GrandCentralHeight = 2000;
+    consensus.DF21GrandCentralEpilogueHeight = 2100;
+
+    // 1. Enable DexStats and call ProcessDeFiEvent at DF20GrandCentralHeight
+    mnview.SetDexStatsEnabled(true);
+
+    // Prepare a masternode with pending collateral/owner update and a pending height
+    CKey oldKey, newKey, operKey;
+    std::vector<unsigned char> s1(32, 0x71), s2(32, 0x72), s3(32, 0x73);
+    oldKey.Set(s1.begin(), s1.end(), true);
+    newKey.Set(s2.begin(), s2.end(), true);
+    operKey.Set(s3.begin(), s3.end(), true);
+    const CKeyID oldOwner = oldKey.GetPubKey().GetID();
+    const CKeyID newOwner = newKey.GetPubKey().GetID();
+    const CKeyID operId = operKey.GetPubKey().GetID();
+
+    const uint256 mnId = NextValTestTx();
+    CMasternode mn;
+    mn.ownerType = 1;
+    mn.ownerAuthAddress = oldOwner;
+    mn.operatorType = 1;
+    mn.operatorAuthAddress = operId;
+    mn.creationHeight = 10;
+    mn.version = CMasternode::VERSION0;
+    BOOST_REQUIRE(mnview.CreateMasternode(mnId, mn, 0).ok);
+
+    const uint256 newCollTx = NextValTestTx();
+    coins.AddCoin(COutPoint(newCollTx, 1),
+                  Coin(CTxOut(GetMnCollateralAmount(2000), GetScriptForDestination(PKHash(newOwner)), DCT_ID{0}), 1, false),
+                  true);
+    mnview.UpdateMasternodeCollateral(mnId, mn, newCollTx, 1990);
+    const auto newColl = mnview.GetNewCollateral(newCollTx);
+    BOOST_REQUIRE(newColl.has_value());
+
+    // Add a pending height for oldOwner expiring at DF20GrandCentralHeight
+    mnview.SetForcedRewardAddress(mnId, mn, PKHashType, newOwner, 2000 - GetMnResignDelay(2000));
+    const auto pendingH = mnview.GetPendingHeight(oldOwner);
+    BOOST_REQUIRE(pendingH.has_value());
+
+    // Build block + block index at DF20GrandCentralHeight
+    CBlock block;
+    CBlockIndex idx;
+    idx.nHeight = consensus.DF20GrandCentralHeight;
+    idx.nTime = 1700000000;
+    const CreationTxs creationTxs;
+
+    {
+        BlockContext blockCtx{static_cast<uint32_t>(idx.nHeight),
+                              static_cast<uint64_t>(idx.nTime),
+                              consensus,
+                              &mnview,
+                              /*enabled=*/false};
+        ProcessDeFiEvent(block, &idx, coins, creationTxs, blockCtx);
+    }
+
+    // GrandCentral migrated foundation members to attributes & updated DexStatsLastHeight
+    BOOST_CHECK_EQUAL(mnview.GetDexStatsLastHeight().value_or(0), consensus.DF20GrandCentralHeight);
+    {
+        auto attrs = mnview.GetAttributes();
+        CDataStructureV0 membersKey{AttributeTypes::Param, ParamIDs::Foundation, DFIPKeys::Members};
+        BOOST_CHECK(attrs->CheckKey(membersKey));
+    }
+    // Block undo entry was created
+    BOOST_CHECK(mnview.GetUndo(UndoKey{static_cast<uint32_t>(idx.nHeight), uint256()}).has_value());
+
+    // Now run ProcessDeFiEvent at newColl->blockHeight -> applies UpdateMasternodeOwner
+    {
+        CBlockIndex idx2;
+        idx2.nHeight = static_cast<int>(newColl->blockHeight);
+        idx2.nTime = 1700001000;
+        BlockContext blockCtx{static_cast<uint32_t>(idx2.nHeight),
+                              static_cast<uint64_t>(idx2.nTime),
+                              consensus,
+                              &mnview,
+                              /*enabled=*/false};
+        ProcessDeFiEvent(block, &idx2, coins, creationTxs, blockCtx);
+    }
+    auto updatedMn = mnview.GetMasternode(mnId);
+    BOOST_REQUIRE(updatedMn.has_value());
+    BOOST_CHECK(updatedMn->ownerAuthAddress == newOwner);
+    BOOST_CHECK(!mnview.GetMasternodeIdByOwner(oldOwner).has_value());
+    BOOST_CHECK(mnview.GetMasternodeIdByOwner(newOwner).value_or(uint256()) == mnId);
+}
+
+BOOST_AUTO_TEST_CASE(process_defi_event_fallible_and_for_each_lock_token_and_pool) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    const Consensus::Params &consensus = Params().GetConsensus();
+
+    // 1. ProcessDeFiEventFallible with EVM disabled runs ProcessTokenLock, ProcessTokenSplits, and FlushCacheCreateUndo
+    {
+        CBlock block;
+        CBlockIndex idx;
+        idx.nHeight = 500;
+        idx.nTime = 1700002000;
+        const CreationTxs creationTxs;
+        BlockContext blockCtx{static_cast<uint32_t>(idx.nHeight),
+                              static_cast<uint64_t>(idx.nTime),
+                              consensus,
+                              &mnview,
+                              /*enabled=*/false};
+        auto res = ProcessDeFiEventFallible(block, &idx, Params(), creationTxs, blockCtx);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+    }
+
+    // 2. ForEachLockTokenAndPool iterates loan tokens and poolpairs
+    {
+        const DCT_ID dusdId = CreateValToken(mnview, "DUSD", /*isDAT=*/true, /*isLoan=*/true);
+        const DCT_ID tslaId = CreateValToken(mnview, "TSLA", /*isDAT=*/true, /*isLoan=*/true);
+
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"TSLA", "USD"});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::LoanMintingEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::LoanMintingInterest},
+                        CAmount{COIN / 100});
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+        const DCT_ID lpId = CreateValToken(mnview, "TSLA-DUSD", /*isDAT=*/true, /*isLoan=*/false, /*isLPS=*/true);
+        CPoolPair pool;
+        pool.idTokenA = tslaId;
+        pool.idTokenB = dusdId;
+        pool.commission = COIN / 1000;
+        pool.ownerAddress = MakeOwnerScript(0x88);
+        pool.status = true;
+        pool.creationTx = NextValTestTx();
+        pool.creationHeight = 10;
+        BOOST_REQUIRE(mnview.SetPoolPair(lpId, 10, pool).ok);
+
+        int tokenHits = 0;
+        int poolHits = 0;
+        ForEachLockTokenAndPool(
+            [&](const DCT_ID &id, const CLoanSetLoanTokenImplementation &) {
+                if (id == tslaId) {
+                    ++tokenHits;
+                }
+                return true;
+            },
+            [&](const DCT_ID &id, const CPoolPair &) {
+                if (id == lpId) {
+                    ++poolHits;
+                }
+                return true;
+            },
+            mnview);
+        BOOST_CHECK_EQUAL(tokenHits, 1);
+        BOOST_CHECK_EQUAL(poolHits, 1);
     }
 }
 

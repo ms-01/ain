@@ -178,3 +178,108 @@ impl<T> CompactVec<T> {
         self.0.iter()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingReader;
+
+    impl io::Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::Other, "simulated read error"))
+        }
+    }
+
+    #[test]
+    fn test_compact_vec_helpers_and_roundtrip() {
+        let cv = CompactVec::from(vec![1u32, 2, 3]);
+        assert_eq!(cv.as_ref(), &vec![1u32, 2, 3]);
+        assert_eq!(cv.iter().copied().collect::<Vec<_>>(), vec![1u32, 2, 3]);
+
+        let mut buf = Vec::new();
+        let written = cv.consensus_encode(&mut buf).unwrap();
+        assert_eq!(written, buf.len());
+        let decoded = CompactVec::<u32>::consensus_decode(&mut buf.as_slice()).unwrap();
+        assert_eq!(decoded, cv);
+
+        let empty = CompactVec::<u32>::from(vec![]);
+        let mut empty_buf = Vec::new();
+        empty.consensus_encode(&mut empty_buf).unwrap();
+        let decoded_empty = CompactVec::<u32>::consensus_decode(&mut empty_buf.as_slice()).unwrap();
+        assert_eq!(decoded_empty, empty);
+    }
+
+    #[test]
+    fn test_maybe_some_none_and_non_eof_error() {
+        let some_val = Maybe::from(Some(42u32));
+        let mut buf = Vec::new();
+        let written = some_val.consensus_encode(&mut buf).unwrap();
+        assert_eq!(written, 4);
+        assert_eq!(
+            Maybe::<u32>::consensus_decode(&mut buf.as_slice()).unwrap(),
+            some_val
+        );
+
+        let none_val = Maybe::<u32>::from(None);
+        let mut empty_buf = Vec::new();
+        assert_eq!(none_val.consensus_encode(&mut empty_buf).unwrap(), 0);
+        assert!(empty_buf.is_empty());
+        assert_eq!(
+            Maybe::<u32>::consensus_decode(&mut empty_buf.as_slice()).unwrap(),
+            none_val
+        );
+
+        let err = Maybe::<u32>::consensus_decode(&mut FailingReader).unwrap_err();
+        assert!(matches!(err, bitcoin::consensus::encode::Error::Io(_)));
+    }
+
+    #[test]
+    fn test_raw_bytes_roundtrip() {
+        let raw = RawBytes(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut buf = Vec::new();
+        let written = raw.consensus_encode(&mut buf).unwrap();
+        assert_eq!(written, 4);
+        let decoded = RawBytes::consensus_decode(&mut buf.as_slice()).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn test_varint_roundtrip_and_overflow_errors() {
+        for value in [
+            0u64,
+            1,
+            0x7F,
+            0x80,
+            0xFF,
+            0x3FFF,
+            0x4000,
+            u32::MAX as u64,
+            u64::MAX,
+        ] {
+            let v = VarInt(value);
+            let mut buf = Vec::new();
+            let written = v.consensus_encode(&mut buf).unwrap();
+            assert_eq!(written, buf.len());
+            let decoded = VarInt::consensus_decode(&mut buf.as_slice()).unwrap();
+            assert_eq!(decoded, v, "roundtrip failed for {value}");
+        }
+
+        // Overflow when n > u64::MAX >> 7
+        let too_large = [0xFFu8; 10];
+        let err = VarInt::consensus_decode(&mut too_large.as_slice()).unwrap_err();
+        assert!(matches!(err, bitcoin::consensus::encode::Error::Io(_)));
+
+        // Overflow when n == u64::MAX and continuation bit is still set:
+        // Encode u64::MAX and flip the last byte's continuation bit on.
+        let mut max_buf = Vec::new();
+        VarInt(u64::MAX).consensus_encode(&mut max_buf).unwrap();
+        *max_buf.last_mut().unwrap() |= 0x80;
+        let err = VarInt::consensus_decode(&mut max_buf.as_slice()).unwrap_err();
+        assert!(matches!(err, bitcoin::consensus::encode::Error::Io(_)));
+
+        // Truncated VarInt (EOF)
+        let truncated = [0x80u8];
+        assert!(VarInt::consensus_decode(&mut truncated.as_slice()).is_err());
+    }
+}

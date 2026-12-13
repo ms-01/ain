@@ -1611,4 +1611,574 @@ mod tests {
         let signed_1559 = SignedTx::try_from(eip1559).expect("valid SignedTx");
         assert_eq!(signed_1559.sender, expected_sender);
     }
+
+    #[test]
+    fn static_mining_and_uncle_rpc_methods_return_defaults() {
+        use super::{MetachainRPCModule, MetachainRPCServer};
+        use crate::tests::harness::TestServices;
+        use ethereum_types::U256;
+
+        let services = TestServices::new();
+        let rpc = MetachainRPCModule::new(services.evm.clone());
+
+        assert_eq!(rpc.hash_rate().unwrap(), "0x0");
+        let work = rpc.get_work().unwrap();
+        assert_eq!(work.len(), 3);
+        assert!(work
+            .iter()
+            .all(|w| w == "0x0000000000000000000000000000000000000000000000000000000000000000"));
+        assert!(!rpc
+            .submit_work("0x0".into(), "0x0".into(), "0x0".into())
+            .unwrap());
+        assert!(!rpc.submit_hashrate("0x0".into(), "0x0".into()).unwrap());
+        assert_eq!(rpc.get_uncle_count_by_block_number().unwrap(), U256::zero());
+        assert_eq!(rpc.get_uncle_count_by_block_hash().unwrap(), U256::zero());
+        assert_eq!(rpc.get_uncle_by_block_number().unwrap(), None);
+        assert_eq!(rpc.get_uncle_by_block_hash().unwrap(), None);
+    }
+
+    #[test]
+    fn block_queries_and_transaction_counts() {
+        use super::{MetachainRPCModule, MetachainRPCServer};
+        use crate::block::BlockTransactions;
+        use crate::tests::harness::{make_block, signed_legacy_tx, TestServices};
+        use ethereum_types::{H160, U256};
+
+        let services = TestServices::new();
+        let rpc = MetachainRPCModule::new(services.evm.clone());
+
+        // Empty storage
+        assert_eq!(rpc.block_number().unwrap(), U256::zero());
+        assert!(rpc.get_block_by_hash(H256::zero(), None).unwrap().is_none());
+        assert!(rpc.get_block_by_number(BlockNumber::Latest, None).is_err());
+        assert_eq!(
+            rpc.get_block_transaction_count_by_hash(H256::zero())
+                .unwrap(),
+            0
+        );
+        assert!(rpc
+            .get_block_transaction_count_by_number(BlockNumber::Latest)
+            .is_err());
+
+        // Store blocks 0 (empty) and 1 (2 transactions)
+        let b0 = make_block(0, H256::zero(), H256::zero(), vec![]);
+        let tx0 = signed_legacy_tx([0x11; 32], 0, H160::from_low_u64_be(0xaa), 100);
+        let tx1 = signed_legacy_tx([0x11; 32], 1, H160::from_low_u64_be(0xbb), 200);
+        let b1 = make_block(
+            1,
+            b0.header.hash(),
+            H256::zero(),
+            vec![tx0.clone(), tx1.clone()],
+        );
+        services.store_block(&b0);
+        services.store_block(&b1);
+
+        assert_eq!(rpc.block_number().unwrap(), U256::from(1));
+        assert_eq!(
+            rpc.get_block_transaction_count_by_hash(b0.header.hash())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rpc.get_block_transaction_count_by_hash(b1.header.hash())
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            rpc.get_block_transaction_count_by_number(BlockNumber::Earliest)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            rpc.get_block_transaction_count_by_number(BlockNumber::Latest)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            rpc.get_block_transaction_count_by_number(BlockNumber::Num(1))
+                .unwrap(),
+            2
+        );
+
+        // getBlockByHash with hashes only vs full transactions
+        let b1_hashes = rpc
+            .get_block_by_hash(b1.header.hash(), Some(false))
+            .unwrap()
+            .expect("block 1");
+        assert!(matches!(
+            b1_hashes.transactions,
+            BlockTransactions::Hashes(ref hashes) if hashes.len() == 2
+        ));
+        let b1_full = rpc
+            .get_block_by_hash(b1.header.hash(), Some(true))
+            .unwrap()
+            .expect("block 1 full");
+        assert!(matches!(
+            b1_full.transactions,
+            BlockTransactions::Full(ref txs) if txs.len() == 2
+        ));
+
+        // getBlockByNumber with Earliest, Latest, Num, Hash
+        let earliest = rpc
+            .get_block_by_number(BlockNumber::Earliest, None)
+            .unwrap()
+            .expect("earliest");
+        assert_eq!(earliest.header.number, U256::zero());
+
+        let latest = rpc
+            .get_block_by_number(BlockNumber::Latest, Some(true))
+            .unwrap()
+            .expect("latest");
+        assert_eq!(latest.header.number, U256::from(1));
+        assert!(matches!(
+            latest.transactions,
+            BlockTransactions::Full(ref txs) if txs.len() == 2
+        ));
+
+        let by_hash = rpc
+            .get_block_by_number(
+                BlockNumber::Hash {
+                    hash: b1.header.hash(),
+                    require_canonical: false,
+                },
+                Some(false),
+            )
+            .unwrap()
+            .expect("by hash");
+        assert_eq!(by_hash.header.hash, b1.header.hash());
+    }
+
+    #[test]
+    fn transaction_and_receipt_queries() {
+        use super::{MetachainRPCModule, MetachainRPCServer};
+        use crate::tests::harness::{make_block, make_receipt, signed_legacy_tx, TestServices};
+        use ethereum_types::{H160, U256};
+
+        let services = TestServices::new();
+        let rpc = MetachainRPCModule::new(services.evm.clone());
+
+        let tx0 = signed_legacy_tx([0x22; 32], 0, H160::from_low_u64_be(0xaa), 100);
+        let tx1 = signed_legacy_tx([0x22; 32], 1, H160::from_low_u64_be(0xbb), 200);
+        let b0 = make_block(
+            0,
+            H256::zero(),
+            H256::zero(),
+            vec![tx0.clone(), tx1.clone()],
+        );
+        services.store_block(&b0);
+
+        // Missing tx & receipt
+        assert!(rpc.get_transaction_by_hash(H256::zero()).unwrap().is_none());
+        assert!(rpc.get_receipt(H256::zero()).unwrap().is_none());
+        assert!(rpc
+            .get_transaction_by_block_hash_and_index(H256::zero(), U256::zero())
+            .unwrap()
+            .is_none());
+        assert!(rpc
+            .get_transaction_by_block_number_and_index(U256::from(99), U256::zero())
+            .is_err());
+        assert!(rpc
+            .get_transaction_by_block_number_and_index(U256::zero(), U256::from(99))
+            .unwrap()
+            .is_none());
+
+        // Overflowing index returns error
+        assert!(rpc
+            .get_transaction_by_block_hash_and_index(b0.header.hash(), U256::MAX)
+            .is_err());
+        assert!(rpc
+            .get_transaction_by_block_number_and_index(U256::zero(), U256::MAX)
+            .is_err());
+
+        // Before receipt is stored: block_hash/block_number/transaction_index are None
+        let info_no_receipt = rpc
+            .get_transaction_by_hash(tx0.hash())
+            .unwrap()
+            .expect("tx0");
+        assert!(info_no_receipt.block_hash.is_none());
+        assert!(info_no_receipt.block_number.is_none());
+
+        let by_hash_no_receipt = rpc
+            .get_transaction_by_block_hash_and_index(b0.header.hash(), U256::zero())
+            .unwrap()
+            .expect("tx0 by hash");
+        assert!(by_hash_no_receipt.block_hash.is_none());
+
+        let by_num_no_receipt = rpc
+            .get_transaction_by_block_number_and_index(U256::zero(), U256::from(1))
+            .unwrap()
+            .expect("tx1 by num");
+        assert!(by_num_no_receipt.block_hash.is_none());
+
+        // Store receipts and verify enrichment
+        let r0 = make_receipt(&tx0, &b0, 0, 12_345);
+        let r1 = make_receipt(&tx1, &b0, 1, 67_890);
+        services.store_receipts(vec![r0, r1]);
+
+        let info = rpc
+            .get_transaction_by_hash(tx0.hash())
+            .unwrap()
+            .expect("tx0 with receipt");
+        assert!(info.block_hash.is_some());
+        assert_eq!(info.block_number.as_deref(), Some("0x0"));
+        assert_eq!(info.transaction_index.as_deref(), Some("0x0"));
+        assert_eq!(info.gas_price, "0x3039");
+
+        let by_hash = rpc
+            .get_transaction_by_block_hash_and_index(b0.header.hash(), U256::from(1))
+            .unwrap()
+            .expect("tx1 by hash with receipt");
+        assert_eq!(by_hash.transaction_index.as_deref(), Some("0x1"));
+        assert_eq!(by_hash.gas_price, "0x10932");
+
+        let by_num = rpc
+            .get_transaction_by_block_number_and_index(U256::zero(), U256::from(1))
+            .unwrap()
+            .expect("tx1 by num with receipt");
+        assert_eq!(by_num.transaction_index.as_deref(), Some("0x1"));
+        assert_eq!(by_num.gas_price, "0x10932");
+
+        let receipt = rpc.get_receipt(tx0.hash()).unwrap().expect("receipt0");
+        assert_eq!(receipt.transaction_hash, tx0.hash());
+        assert_eq!(receipt.block_number, U256::zero());
+        assert_eq!(receipt.effective_gas_price, U256::from(12_345));
+    }
+
+    #[test]
+    fn account_state_queries_read_committed_trie_state() {
+        use std::collections::BTreeMap;
+
+        use super::{MetachainRPCModule, MetachainRPCServer};
+        use crate::tests::harness::{make_block, TestAccountState, TestServices};
+        use ethereum_types::{H160, U256};
+
+        let services = TestServices::new();
+        let rpc = MetachainRPCModule::new(services.evm.clone());
+
+        let eoa = H160::from_low_u64_be(0x1001);
+        let contract = H160::from_low_u64_be(0x2002);
+        let unknown = H160::from_low_u64_be(0x3003);
+        let slot = H256::from_low_u64_be(7);
+        let slot_value = H256::from_low_u64_be(0xdeadbeef);
+        let bytecode = vec![0x60, 0x01, 0x60, 0x02, 0x01];
+
+        let mut storage_map = BTreeMap::new();
+        storage_map.insert(slot, slot_value);
+
+        let state_root = services.commit_accounts(vec![
+            TestAccountState {
+                address: eoa,
+                balance: U256::from(5_000_000u64),
+                nonce: U256::from(3u64),
+                code: None,
+                storage: BTreeMap::new(),
+            },
+            TestAccountState {
+                address: contract,
+                balance: U256::from(42u64),
+                nonce: U256::from(1u64),
+                code: Some(bytecode.clone()),
+                storage: storage_map,
+            },
+        ]);
+
+        // Empty storage returns BlockNotFound
+        assert!(rpc.get_balance(eoa, None).is_err());
+        assert!(rpc.get_code(contract, None).is_err());
+        assert!(rpc.get_storage_at(contract, U256::from(7), None).is_err());
+        assert!(rpc
+            .get_transaction_count(eoa, Some(BlockNumber::Num(0)))
+            .is_err());
+
+        let b0 = make_block(0, H256::zero(), state_root, vec![]);
+        services.store_block(&b0);
+
+        // getBalance
+        assert_eq!(
+            rpc.get_balance(eoa, Some(BlockNumber::Latest)).unwrap(),
+            U256::from(5_000_000u64)
+        );
+        assert_eq!(
+            rpc.get_balance(unknown, Some(BlockNumber::Earliest))
+                .unwrap(),
+            U256::zero()
+        );
+
+        // getCode
+        assert_eq!(rpc.get_code(eoa, Some(BlockNumber::Num(0))).unwrap(), "0x");
+        assert_eq!(
+            rpc.get_code(contract, None).unwrap(),
+            format!("0x{}", hex::encode(&bytecode))
+        );
+
+        // getStorageAt
+        assert_eq!(
+            rpc.get_storage_at(contract, U256::from(7), Some(BlockNumber::Latest))
+                .unwrap(),
+            slot_value
+        );
+        assert_eq!(
+            rpc.get_storage_at(contract, U256::from(8), Some(BlockNumber::Latest))
+                .unwrap(),
+            H256::zero()
+        );
+
+        // getTransactionCount for historical selectors (does not invoke C++ FFI)
+        assert_eq!(
+            rpc.get_transaction_count(eoa, Some(BlockNumber::Num(0)))
+                .unwrap(),
+            U256::from(3u64)
+        );
+        assert_eq!(
+            rpc.get_transaction_count(eoa, Some(BlockNumber::Earliest))
+                .unwrap(),
+            U256::from(3u64)
+        );
+        assert_eq!(
+            rpc.get_transaction_count(
+                eoa,
+                Some(BlockNumber::Hash {
+                    hash: b0.header.hash(),
+                    require_canonical: true,
+                })
+            )
+            .unwrap(),
+            U256::from(3u64)
+        );
+        assert_eq!(
+            rpc.get_transaction_count(unknown, Some(BlockNumber::Num(0)))
+                .unwrap(),
+            U256::zero()
+        );
+    }
+
+    #[test]
+    fn early_validation_errors_in_call_estimate_access_list_and_send_raw_tx() {
+        use super::{MetachainRPCModule, MetachainRPCServer};
+        use crate::call_request::CallRequest;
+        use crate::tests::harness::TestServices;
+        use ain_evm::bytes::Bytes;
+
+        let services = TestServices::new();
+        let rpc = MetachainRPCModule::new(services.evm.clone());
+
+        let conflicting = CallRequest {
+            data: Some(Bytes::new(vec![0x01])),
+            input: Some(Bytes::new(vec![0x02])),
+            ..Default::default()
+        };
+
+        let err = rpc.call(conflicting.clone(), None, None).unwrap_err();
+        assert_eq!(err.code(), -32001);
+        assert!(err.message().contains("mutually exclusive"));
+
+        let err = rpc
+            .estimate_gas(conflicting.clone(), None, None)
+            .unwrap_err();
+        assert_eq!(err.code(), -32001);
+
+        let err = rpc.create_access_list(conflicting, None).unwrap_err();
+        assert_eq!(err.code(), -32001);
+
+        // Invalid hex in sendRawTransaction fails before C++ publish FFI
+        assert!(rpc.send_raw_transaction("0xzzzz").is_err());
+        assert!(rpc.send_raw_transaction("not-hex").is_err());
+    }
+
+    #[test]
+    fn logs_and_filter_lifecycle_end_to_end() {
+        use super::{MetachainRPCModule, MetachainRPCServer};
+        use crate::filters::{GetFilterChangesResult, NewFilterRequest};
+        use crate::logs::{GetLogsRequest, LogRequestTopics};
+        use crate::tests::harness::{make_block, make_log, TestServices};
+        use ethereum_types::{H160, U256};
+
+        let services = TestServices::new();
+        let rpc = MetachainRPCModule::new(services.evm.clone());
+
+        let addr_a = H160::from_low_u64_be(0xaaa1);
+        let addr_b = H160::from_low_u64_be(0xbbb2);
+        let topic_1 = H256::from_low_u64_be(0x1111);
+        let topic_2 = H256::from_low_u64_be(0x2222);
+
+        // Empty storage -> getLogs fails with BlockNotFound
+        assert!(rpc
+            .get_logs(GetLogsRequest {
+                address: None,
+                block_hash: None,
+                from_block: None,
+                to_block: None,
+                topics: None,
+            })
+            .is_err());
+
+        // Populate blocks 0 and 1 with logs
+        let b0 = make_block(0, H256::zero(), H256::zero(), vec![]);
+        let b1 = make_block(1, b0.header.hash(), H256::zero(), vec![]);
+        services.store_block(&b0);
+        services.store_block(&b1);
+
+        let log_a0 = make_log(
+            &b0,
+            addr_a,
+            vec![topic_1, topic_2],
+            vec![0xaa],
+            H256::from_low_u64_be(1),
+            0,
+        );
+        let log_b1 = make_log(
+            &b1,
+            addr_b,
+            vec![topic_2],
+            vec![0xbb],
+            H256::from_low_u64_be(2),
+            0,
+        );
+        services.store_logs(addr_a, vec![log_a0], U256::from(0));
+        services.store_logs(addr_b, vec![log_b1], U256::from(1));
+
+        // getLogs across range [Earliest, Latest]
+        let all_logs = rpc
+            .get_logs(GetLogsRequest {
+                address: None,
+                block_hash: None,
+                from_block: Some(BlockNumber::Earliest),
+                to_block: Some(BlockNumber::Latest),
+                topics: None,
+            })
+            .unwrap();
+        assert_eq!(all_logs.len(), 2);
+
+        // getLogs filtered by address + topic with Num range
+        let filtered = rpc
+            .get_logs(GetLogsRequest {
+                address: Some(vec![addr_a]),
+                block_hash: None,
+                from_block: Some(BlockNumber::Num(0)),
+                to_block: Some(BlockNumber::Num(1)),
+                topics: Some(LogRequestTopics::VecOfHashes(vec![Some(topic_1)])),
+            })
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].address, addr_a);
+
+        // getLogs by blockHash
+        let by_hash = rpc
+            .get_logs(GetLogsRequest {
+                address: None,
+                block_hash: Some(b1.header.hash()),
+                from_block: None,
+                to_block: None,
+                topics: None,
+            })
+            .unwrap();
+        assert_eq!(by_hash.len(), 1);
+        assert_eq!(by_hash[0].address, addr_b);
+
+        // getLogs with invalid criteria (>4 topics) fails
+        assert!(rpc
+            .get_logs(GetLogsRequest {
+                address: None,
+                block_hash: None,
+                from_block: Some(BlockNumber::Num(0)),
+                to_block: Some(BlockNumber::Num(1)),
+                topics: Some(LogRequestTopics::VecOfHashes(vec![
+                    Some(topic_1),
+                    Some(topic_1),
+                    Some(topic_1),
+                    Some(topic_1),
+                    Some(topic_1),
+                ])),
+            })
+            .is_err());
+
+        // newFilter + getFilterLogs + getFilterChanges + uninstallFilter
+        let filter_id = rpc
+            .new_filter(NewFilterRequest {
+                address: Some(vec![addr_a]),
+                from_block: Some(BlockNumber::Num(0)),
+                to_block: Some(BlockNumber::Latest),
+                topics: None,
+            })
+            .unwrap();
+        let filter_logs = rpc.get_filter_logs(filter_id).unwrap();
+        assert_eq!(filter_logs.len(), 1);
+
+        // Store block 2 with a new log for addr_a and poll getFilterChanges
+        let b2 = make_block(2, b1.header.hash(), H256::zero(), vec![]);
+        services.store_block(&b2);
+        let log_a2 = make_log(
+            &b2,
+            addr_a,
+            vec![topic_1],
+            vec![0xcc],
+            H256::from_low_u64_be(3),
+            0,
+        );
+        services.store_logs(addr_a, vec![log_a2], U256::from(2));
+
+        let changes = rpc.get_filter_changes(filter_id).unwrap();
+        assert!(matches!(changes, GetFilterChangesResult::Logs(ref l) if !l.is_empty()));
+
+        // Uninstall twice: true then false
+        assert!(rpc.uninstall_filter(filter_id).unwrap());
+        assert!(!rpc.uninstall_filter(filter_id).unwrap());
+        assert!(rpc.get_filter_logs(filter_id).is_err());
+        assert!(rpc.get_filter_changes(filter_id).is_err());
+
+        // newBlockFilter + getFilterChanges + getFilterLogs error + uninstall
+        let block_filter = rpc.new_block_filter().unwrap();
+        let b3 = make_block(3, b2.header.hash(), H256::zero(), vec![]);
+        services.store_block(&b3);
+        let block_changes = rpc.get_filter_changes(block_filter).unwrap();
+        assert!(matches!(
+            block_changes,
+            GetFilterChangesResult::NewBlock(ref hashes) if hashes.contains(&b3.header.hash())
+        ));
+        assert!(rpc.get_filter_logs(block_filter).is_err());
+        assert!(rpc.uninstall_filter(block_filter).unwrap());
+
+        // newPendingTransactionFilter + uninstall
+        let tx_filter = rpc.new_pending_transaction_filter().unwrap();
+        assert!(rpc.uninstall_filter(tx_filter).unwrap());
+
+        // Overflowing filter IDs return error
+        assert!(rpc.get_filter_changes(U256::MAX).is_err());
+        assert!(rpc.get_filter_logs(U256::MAX).is_err());
+        assert!(rpc.uninstall_filter(U256::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn eth_rpc_module_serves_jsonrpc_requests() {
+        use super::{MetachainRPCModule, MetachainRPCServer};
+        use crate::tests::harness::{make_block, TestServices};
+
+        let services = TestServices::new();
+        let b0 = make_block(0, H256::zero(), H256::zero(), vec![]);
+        let b1 = make_block(1, b0.header.hash(), H256::zero(), vec![]);
+        services.store_block(&b0);
+        services.store_block(&b1);
+
+        let rpc = MetachainRPCModule::new(services.evm.clone()).into_rpc();
+
+        let (resp, _) = rpc
+            .raw_json_request(
+                r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#,
+                1,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["result"], "0x1");
+
+        let (resp, _) = rpc
+            .raw_json_request(
+                r#"{"jsonrpc":"2.0","id":2,"method":"eth_hashrate","params":[]}"#,
+                1,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["result"], "0x0");
+    }
 }

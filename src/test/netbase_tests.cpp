@@ -10,7 +10,10 @@
 #include <util/strencodings.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -814,6 +817,362 @@ BOOST_AUTO_TEST_CASE(netpermissions_test)
     BOOST_CHECK(std::find(strings.begin(), strings.end(), "relay") != strings.end());
     BOOST_CHECK(std::find(strings.begin(), strings.end(), "noban") != strings.end());
     BOOST_CHECK(std::find(strings.begin(), strings.end(), "mempool") != strings.end());
+}
+
+BOOST_AUTO_TEST_CASE(netbase_network_names_and_timeval)
+{
+    BOOST_CHECK_EQUAL(GetNetworkName(NET_UNROUTABLE), "not_publicly_routable");
+    BOOST_CHECK_EQUAL(GetNetworkName(NET_IPV4), "ipv4");
+    BOOST_CHECK_EQUAL(GetNetworkName(NET_IPV6), "ipv6");
+    BOOST_CHECK_EQUAL(GetNetworkName(NET_ONION), "onion");
+    BOOST_CHECK_EQUAL(GetNetworkName(NET_I2P), "i2p");
+    BOOST_CHECK_EQUAL(GetNetworkName(NET_INTERNAL), "internal");
+    BOOST_CHECK_EQUAL(GetNetworkName(NET_MAX), "not_publicly_routable");
+
+    const auto public_names = GetNetworkNames(false);
+    BOOST_CHECK(std::find(public_names.begin(), public_names.end(), "ipv4") != public_names.end());
+    BOOST_CHECK(std::find(public_names.begin(), public_names.end(), "ipv6") != public_names.end());
+    BOOST_CHECK(std::find(public_names.begin(), public_names.end(), "onion") != public_names.end());
+    BOOST_CHECK(std::find(public_names.begin(), public_names.end(), "i2p") != public_names.end());
+    BOOST_CHECK(std::find(public_names.begin(), public_names.end(), "not_publicly_routable") == public_names.end());
+    BOOST_CHECK(std::find(public_names.begin(), public_names.end(), "internal") == public_names.end());
+
+    const auto all_names = GetNetworkNames(true);
+    BOOST_CHECK_EQUAL(all_names.size(), public_names.size() + 1);
+    BOOST_CHECK_EQUAL(all_names.back(), "not_publicly_routable");
+
+    const timeval tv0 = MillisToTimeval(0);
+    BOOST_CHECK_EQUAL(tv0.tv_sec, 0);
+    BOOST_CHECK_EQUAL(tv0.tv_usec, 0);
+
+    const timeval tv500 = MillisToTimeval(500);
+    BOOST_CHECK_EQUAL(tv500.tv_sec, 0);
+    BOOST_CHECK_EQUAL(tv500.tv_usec, 500000);
+
+    const timeval tv1234 = MillisToTimeval(1234);
+    BOOST_CHECK_EQUAL(tv1234.tv_sec, 1);
+    BOOST_CHECK_EQUAL(tv1234.tv_usec, 234000);
+
+    const timeval tv5000 = MillisToTimeval(5000);
+    BOOST_CHECK_EQUAL(tv5000.tv_sec, 5);
+    BOOST_CHECK_EQUAL(tv5000.tv_usec, 0);
+
+    BOOST_CHECK(!NetworkErrorString(0).empty());
+    BOOST_CHECK(!NetworkErrorString(ECONNREFUSED).empty());
+    BOOST_CHECK(!NetworkErrorString(ETIMEDOUT).empty());
+}
+
+BOOST_AUTO_TEST_CASE(netbase_lookup_and_subnet_edge_cases)
+{
+    std::vector<CNetAddr> ips;
+    BOOST_CHECK(!LookupHost("", ips, 1, false));
+    BOOST_CHECK(!LookupHost("not-an-ip.invalid", ips, 1, false));
+    BOOST_CHECK(LookupHost("192.0.2.1", ips, 1, false));
+    BOOST_REQUIRE_EQUAL(ips.size(), 1U);
+    BOOST_CHECK_EQUAL(ips[0].ToString(), "192.0.2.1");
+
+    CNetAddr single;
+    BOOST_CHECK(!LookupHost("", single, false));
+    BOOST_CHECK(LookupHost("2001:db8::1", single, false));
+    BOOST_CHECK(single.IsIPv6());
+
+    // Tor v3 and I2P special addresses resolve without DNS
+    BOOST_CHECK(LookupHost("pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion", single, false));
+    BOOST_CHECK(single.IsTor());
+    BOOST_CHECK(LookupHost("udhdrtrcetjm5sxzskjyr5ztpeszydbh4dpl3pl4utgqqw2v4jna.b32.i2p", single, false));
+    BOOST_CHECK(single.IsI2P());
+
+    // Lookup with ports (explicit, default, bracketed IPv6, invalid)
+    CService svc;
+    BOOST_CHECK(!Lookup("", svc, 8555, false));
+    BOOST_CHECK(!Lookup("192.0.2.1:99999", svc, 8555, false));
+    BOOST_CHECK(!Lookup("192.0.2.1:-1", svc, 8555, false));
+    BOOST_CHECK(!Lookup("192.0.2.1:abc", svc, 8555, false));
+    BOOST_CHECK(Lookup("192.0.2.1", svc, 8555, false));
+    BOOST_CHECK_EQUAL(svc.GetPort(), 8555);
+    BOOST_CHECK(Lookup("192.0.2.1:1234", svc, 8555, false));
+    BOOST_CHECK_EQUAL(svc.GetPort(), 1234);
+    BOOST_CHECK(Lookup("[2001:db8::2]:4321", svc, 8555, false));
+    BOOST_CHECK_EQUAL(svc.GetPort(), 4321);
+
+    std::vector<CService> svcs;
+    BOOST_CHECK(!Lookup("", svcs, 8555, false, 4));
+    BOOST_CHECK(Lookup("192.0.2.5:8555", svcs, 9999, false, 4));
+    BOOST_REQUIRE_EQUAL(svcs.size(), 1U);
+    BOOST_CHECK_EQUAL(svcs[0].GetPort(), 8555);
+
+    // LookupSubNet edge cases
+    CSubNet sub;
+    BOOST_CHECK(!LookupSubNet("", sub));
+    BOOST_CHECK(!LookupSubNet("192.0.2.0/33", sub));
+    BOOST_CHECK(!LookupSubNet("192.0.2.0/-1", sub));
+    BOOST_CHECK(!LookupSubNet("192.0.2.0/notamask", sub));
+    BOOST_CHECK(!LookupSubNet("2001:db8::/129", sub));
+    BOOST_CHECK(LookupSubNet("192.0.2.10", sub));
+    BOOST_CHECK(sub.IsValid());
+    BOOST_CHECK(sub.Match(ResolveIP("192.0.2.10")));
+    BOOST_CHECK(!sub.Match(ResolveIP("192.0.2.11")));
+    BOOST_CHECK(LookupSubNet("192.0.2.0/255.255.255.0", sub));
+    BOOST_CHECK(sub.Match(ResolveIP("192.0.2.42")));
+    BOOST_CHECK(!sub.Match(ResolveIP("192.0.3.42")));
+    BOOST_CHECK(LookupSubNet("2001:470::/32", sub));
+    BOOST_CHECK(sub.Match(ResolveIP("2001:470::dead:beef")));
+    BOOST_CHECK(!sub.Match(ResolveIP("2001:471::1")));
+}
+
+BOOST_AUTO_TEST_CASE(netbase_proxy_configuration_and_socket_utils)
+{
+    proxyType invalid_proxy;
+    BOOST_CHECK(!invalid_proxy.IsValid());
+    BOOST_CHECK(!SetProxy(NET_INTERNAL, invalid_proxy));
+    BOOST_CHECK(!SetNameProxy(invalid_proxy));
+
+    // Use NET_INTERNAL so routable network proxy globals remain untouched for other suites.
+    const CService proxy_svc(LookupNumeric("127.0.0.1", 9050));
+    const proxyType valid_proxy(proxy_svc, true);
+    BOOST_CHECK(valid_proxy.IsValid());
+    BOOST_CHECK(SetProxy(NET_INTERNAL, valid_proxy));
+    proxyType fetched;
+    BOOST_CHECK(GetProxy(NET_INTERNAL, fetched));
+    BOOST_CHECK(fetched.proxy == proxy_svc);
+    BOOST_CHECK(fetched.randomize_credentials);
+    BOOST_CHECK(IsProxy(proxy_svc));
+    BOOST_CHECK(!IsProxy(ResolveIP("198.51.100.7")));
+
+    // Socket utility lifecycle on a local IPv4 socket
+    SOCKET sock = CreateSocket(LookupNumeric("127.0.0.1", 1));
+    BOOST_REQUIRE(sock != INVALID_SOCKET);
+    BOOST_CHECK(SetSocketNonBlocking(sock, true));
+    BOOST_CHECK(SetSocketNonBlocking(sock, false));
+    BOOST_CHECK(SetSocketNoDelay(sock));
+    BOOST_CHECK(CloseSocket(sock));
+    BOOST_CHECK_EQUAL(sock, INVALID_SOCKET);
+    BOOST_CHECK(!CloseSocket(sock));
+    BOOST_CHECK(!SetSocketNoDelay(INVALID_SOCKET));
+}
+
+namespace {
+
+// Minimal deterministic loopback mock SOCKS5 server for single-connection tests.
+struct LoopbackSocksServer {
+    SOCKET listen_sock{INVALID_SOCKET};
+    uint16_t port{0};
+    std::thread worker;
+
+    explicit LoopbackSocksServer(std::function<void(SOCKET)> handler)
+    {
+        listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        BOOST_REQUIRE(listen_sock != INVALID_SOCKET);
+        int opt = 1;
+        setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+        struct sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        BOOST_REQUIRE_EQUAL(bind(listen_sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+        BOOST_REQUIRE_EQUAL(listen(listen_sock, 1), 0);
+
+        socklen_t len = sizeof(addr);
+        BOOST_REQUIRE_EQUAL(getsockname(listen_sock, reinterpret_cast<struct sockaddr*>(&addr), &len), 0);
+        port = ntohs(addr.sin_port);
+
+        worker = std::thread([this, fn = std::move(handler)]() {
+            struct sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            SOCKET client = accept(listen_sock, reinterpret_cast<struct sockaddr*>(&peer), &peer_len);
+            if (client != INVALID_SOCKET) {
+                fn(client);
+                CloseSocket(client);
+            }
+        });
+    }
+
+    ~LoopbackSocksServer()
+    {
+        if (worker.joinable()) {
+            worker.join();
+        }
+        CloseSocket(listen_sock);
+    }
+
+    static bool RecvExact(SOCKET s, size_t n)
+    {
+        std::vector<uint8_t> buf(n);
+        size_t got = 0;
+        while (got < n) {
+            ssize_t r = recv(s, reinterpret_cast<char*>(buf.data() + got), n - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
+    static void SendBytes(SOCKET s, const std::vector<uint8_t>& data)
+    {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            ssize_t r = send(s, reinterpret_cast<const char*>(data.data() + sent), data.size() - sent, MSG_NOSIGNAL);
+            if (r <= 0) break;
+            sent += static_cast<size_t>(r);
+        }
+    }
+};
+
+bool RunProxyTest(const std::string& dest, int dest_port, bool randomize_creds,
+                  std::function<void(SOCKET)> server_handler, bool* proxy_conn_failed = nullptr)
+{
+    LoopbackSocksServer srv(std::move(server_handler));
+    const proxyType proxy(LookupNumeric("127.0.0.1", srv.port), randomize_creds);
+    SOCKET s = CreateSocket(proxy.proxy);
+    BOOST_REQUIRE(s != INVALID_SOCKET);
+    const bool ok = ConnectThroughProxy(proxy, dest, dest_port, s, 2000, proxy_conn_failed);
+    CloseSocket(s);
+    return ok;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(netbase_connect_through_proxy_socks5)
+{
+    // Reset global interrupt flag (may have been set by CConnman::Interrupt in earlier suites).
+    InterruptSocks5(false);
+
+    // 1. Success: NOAUTH + IPv4 reply
+    BOOST_CHECK(RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 3)) return; // 05 01 00
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00});
+        if (!LoopbackSocksServer::RecvExact(c, 4 + 1 + 11 + 2)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x21, 0x6b});
+    }));
+
+    // 2. Success: NOAUTH + IPv6 reply
+    BOOST_CHECK(RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 3)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00});
+        if (!LoopbackSocksServer::RecvExact(c, 4 + 1 + 11 + 2)) return;
+        std::vector<uint8_t> reply = {0x05, 0x00, 0x00, 0x04};
+        reply.insert(reply.end(), 16, 0x00);
+        reply.push_back(0x21);
+        reply.push_back(0x6b);
+        LoopbackSocksServer::SendBytes(c, reply);
+    }));
+
+    // 3. Success: NOAUTH + DOMAINNAME reply
+    BOOST_CHECK(RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 3)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00});
+        if (!LoopbackSocksServer::RecvExact(c, 4 + 1 + 11 + 2)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00, 0x00, 0x03, 0x04, 't', 'e', 's', 't', 0x21, 0x6b});
+    }));
+
+    // 4. Success: USER_PASS auth with randomized credentials
+    BOOST_CHECK(RunProxyTest("example.com", 8555, true, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 4)) return; // 05 02 00 02
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x02});
+        uint8_t hdr[2];
+        if (recv(c, reinterpret_cast<char*>(hdr), 2, MSG_WAITALL) != 2) return;
+        if (!LoopbackSocksServer::RecvExact(c, hdr[1])) return;
+        uint8_t plen = 0;
+        if (recv(c, reinterpret_cast<char*>(&plen), 1, MSG_WAITALL) != 1) return;
+        if (!LoopbackSocksServer::RecvExact(c, plen)) return;
+        LoopbackSocksServer::SendBytes(c, {0x01, 0x00});
+        if (!LoopbackSocksServer::RecvExact(c, 4 + 1 + 11 + 2)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x21, 0x6b});
+    }));
+
+    // 5. Failure: USER_PASS auth rejected (status != 0x00)
+    BOOST_CHECK(!RunProxyTest("example.com", 8555, true, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 4)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x02});
+        uint8_t hdr[2];
+        if (recv(c, reinterpret_cast<char*>(hdr), 2, MSG_WAITALL) != 2) return;
+        if (!LoopbackSocksServer::RecvExact(c, hdr[1])) return;
+        uint8_t plen = 0;
+        if (recv(c, reinterpret_cast<char*>(&plen), 1, MSG_WAITALL) != 1) return;
+        if (!LoopbackSocksServer::RecvExact(c, plen)) return;
+        LoopbackSocksServer::SendBytes(c, {0x01, 0x01});
+    }));
+
+    // 6. Failure: Hostname > 255 bytes rejected before handshake
+    BOOST_CHECK(!RunProxyTest(std::string(256, 'a'), 8555, false, [](SOCKET) {}));
+
+    // 7. Failure: Wrong SOCKS version in greeting
+    BOOST_CHECK(!RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 3)) return;
+        LoopbackSocksServer::SendBytes(c, {0x04, 0x00});
+    }));
+
+    // 8. Failure: Unsupported auth method (0xFF)
+    BOOST_CHECK(!RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 3)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0xFF});
+    }));
+
+    // 9. Failure: Wrong SOCKS version in connect reply
+    BOOST_CHECK(!RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 3)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00});
+        if (!LoopbackSocksServer::RecvExact(c, 4 + 1 + 11 + 2)) return;
+        LoopbackSocksServer::SendBytes(c, {0x04, 0x00, 0x00, 0x01});
+    }));
+
+    // 10. Failure: Non-zero RSV byte in connect reply
+    BOOST_CHECK(!RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 3)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00});
+        if (!LoopbackSocksServer::RecvExact(c, 4 + 1 + 11 + 2)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00, 0x01, 0x01});
+    }));
+
+    // 11. Failure: Unknown ATYP in connect reply
+    BOOST_CHECK(!RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        if (!LoopbackSocksServer::RecvExact(c, 3)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00});
+        if (!LoopbackSocksServer::RecvExact(c, 4 + 1 + 11 + 2)) return;
+        LoopbackSocksServer::SendBytes(c, {0x05, 0x00, 0x00, 0x99});
+    }));
+
+    // 12. Failure: Exercise all SOCKS5Reply error codes (0x01..0x08 + unknown 0x09)
+    for (uint8_t code : std::vector<uint8_t>{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09}) {
+        BOOST_CHECK(!RunProxyTest("example.com", 8555, false, [code](SOCKET c) {
+            if (!LoopbackSocksServer::RecvExact(c, 3)) return;
+            LoopbackSocksServer::SendBytes(c, {0x05, 0x00});
+            if (!LoopbackSocksServer::RecvExact(c, 4 + 1 + 11 + 2)) return;
+            LoopbackSocksServer::SendBytes(c, {0x05, code, 0x00, 0x01});
+        }));
+    }
+
+    // 13. Failure: Premature EOF during greeting / reply
+    BOOST_CHECK(!RunProxyTest("example.com", 8555, false, [](SOCKET) {}));
+
+    // 14. Failure: InterruptSocks5 aborts recv cleanly
+    InterruptSocks5(true);
+    BOOST_CHECK(!RunProxyTest("example.com", 8555, false, [](SOCKET c) {
+        LoopbackSocksServer::RecvExact(c, 3);
+    }));
+    InterruptSocks5(false);
+
+    // 15. Failure: Unreachable proxy port sets outProxyConnectionFailed = true
+    SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    BOOST_REQUIRE(probe != INVALID_SOCKET);
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    BOOST_REQUIRE_EQUAL(bind(probe, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)), 0);
+    socklen_t len = sizeof(addr);
+    BOOST_REQUIRE_EQUAL(getsockname(probe, reinterpret_cast<struct sockaddr*>(&addr), &len), 0);
+    const uint16_t unused_port = ntohs(addr.sin_port);
+    CloseSocket(probe);
+
+    bool proxy_failed = false;
+    const proxyType dead_proxy(LookupNumeric("127.0.0.1", unused_port), false);
+    SOCKET s = CreateSocket(dead_proxy.proxy);
+    BOOST_REQUIRE(s != INVALID_SOCKET);
+    BOOST_CHECK(!ConnectThroughProxy(dead_proxy, "example.com", 8555, s, 500, &proxy_failed));
+    BOOST_CHECK(proxy_failed);
+    CloseSocket(s);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

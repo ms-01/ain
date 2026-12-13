@@ -128,4 +128,72 @@ mod tests {
         assert!(is_untradable_token(&make_token("BURN", true, false, true)));
         assert!(is_untradable_token(&make_token("BTC", true, false, false)));
     }
+
+    #[tokio::test]
+    async fn test_list_dex_prices_success_and_untradable_error() {
+        use rust_decimal_macros::dec;
+        use serde_json::json;
+
+        use crate::{
+            api::{
+                cache::test_cache,
+                test_helpers::{sample_pool_pair_json, sample_token_json, MockApp},
+            },
+            network::Network,
+        };
+
+        let _cache_guard = test_cache::lock_and_clear().await;
+
+        let app = MockApp::new("dex-prices", Network::Mainnet, |method, params| {
+            let arg0 = params.get(0).and_then(|v| v.as_str()).unwrap_or_default();
+            match method {
+                "gettoken" => match arg0 {
+                    "301" | "PXUSD" => Ok(json!({ "301": sample_token_json("PXUSD", true, false) })),
+                    "302" | "PXBTC" => Ok(json!({ "302": sample_token_json("PXBTC", true, false) })),
+                    "303" | "PXLPS" => Ok(json!({ "303": sample_token_json("PXLPS", true, true) })),
+                    _ => Err((-5, "Token not found".to_string())),
+                },
+                "listtokens" => Ok(json!({
+                    "301": sample_token_json("PXUSD", true, false),
+                    "302": sample_token_json("PXBTC", true, false),
+                    "303": sample_token_json("PXLPS", true, true),
+                })),
+                "getpoolpair" => match arg0 {
+                    "401" => Ok(json!({
+                        "401": sample_pool_pair_json("PXBTC-PXUSD", "302", "301", 10.0, 50000.0)
+                    })),
+                    _ => Err((-5, "Pool not found".to_string())),
+                },
+                _ => Ok(json!({})),
+            }
+        })
+        .await;
+
+        app.ctx
+            .services
+            .token_graph
+            .lock()
+            .add_edge(302, 301, "401".to_string());
+
+        // Untradable LPS token is rejected
+        assert!(super::list_dex_prices(&app.ctx, "PXLPS".to_string())
+            .await
+            .is_err());
+
+        // Missing token is rejected
+        assert!(super::list_dex_prices(&app.ctx, "NO_SUCH_TOKEN".to_string())
+            .await
+            .is_err());
+
+        // Valid denomination computes price for PXBTC in PXUSD
+        let res = super::list_dex_prices(&app.ctx, "PXUSD".to_string())
+            .await
+            .unwrap();
+        assert_eq!(res.denomination.symbol, "PXUSD");
+        assert_eq!(res.dex_prices.len(), 1);
+        assert_eq!(
+            res.dex_prices.get("PXBTC").unwrap().denomination_price,
+            dec!(5000)
+        );
+    }
 }
