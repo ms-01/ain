@@ -192,6 +192,7 @@ DEFI_TESTS =\
   test/vaults_poolpairs_consensus_tests.cpp \
   test/tokens_oracles_consensus_tests.cpp \
   test/smartcontracts_tokenlock_consensus_tests.cpp \
+  test/icxorders_consensus_tests.cpp \
   test/empty_template_tests.cpp \
   test/evm_tests.cpp
 
