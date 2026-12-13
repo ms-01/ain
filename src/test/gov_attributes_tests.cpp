@@ -805,4 +805,305 @@ BOOST_AUTO_TEST_CASE(governance_member_removal_and_live_helpers) {
     BOOST_CHECK_EQUAL(storedUnsets.at("ATTRIBUTES")[0], "v0/params/feature/evm");
 }
 
+BOOST_AUTO_TEST_CASE(export_filtered_live_stats_and_all_value_types) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    const DCT_ID datId = CreateTestToken(mnview, "DATX", /*isDAT=*/true);
+
+    ATTRIBUTES attrs;
+    BOOST_CHECK(attrs.IsEmpty());
+
+    // 1. Live CBalances
+    const CDataStructureV0 liveLoansKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::Loans};
+    attrs.SetValue(liveLoansKey, CBalances{{{DCT_ID{0}, 5 * COIN}}});
+
+    // 2. Live CTokenPayback
+    const CDataStructureV0 livePaybackKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::PaybackDFITokens};
+    CTokenPayback payback;
+    payback.tokensFee.balances[DCT_ID{0}] = 1 * COIN;
+    payback.tokensPayback.balances[datId] = 2 * COIN;
+    attrs.SetValue(livePaybackKey, payback);
+
+    // 3. Live CDexBalances
+    const CDataStructureV0 liveDexKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::DexTokens};
+    CDexBalances dexBal;
+    dexBal[DCT_ID{1}].totalTokenA = {10, 20, 30};
+    dexBal[DCT_ID{1}].totalTokenB = {40, 50, 60};
+    attrs.SetValue(liveDexKey, dexBal);
+
+    // 4. Live CTransferDomainStatsLive
+    const CDataStructureV0 liveTdKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::TransferDomainStatsLive};
+    CTransferDomainStatsLive tdStats;
+    tdStats.dvmEvmTotal.balances[DCT_ID{0}] = 100;
+    tdStats.evmDvmTotal.balances[DCT_ID{0}] = 200;
+    tdStats.dvmCurrent.balances[DCT_ID{0}] = 300;
+    tdStats.dvmIn.balances[DCT_ID{0}] = 400;
+    tdStats.dvmOut.balances[DCT_ID{0}] = 500;
+    tdStats.evmCurrent.balances[DCT_ID{0}] = 600;
+    tdStats.evmIn.balances[DCT_ID{0}] = 700;
+    tdStats.evmOut.balances[DCT_ID{0}] = 800;
+    attrs.SetValue(liveTdKey, tdStats);
+
+    // 5. Live CEvmBlockStatsLive
+    const CDataStructureV0 liveEvmKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::EVMBlockStatsLive};
+    CEvmBlockStatsLive evmStats;
+    evmStats.feeBurnt = 1000;
+    evmStats.feeBurntMin = 100;
+    evmStats.feeBurntMax = 500;
+    evmStats.feeBurntMinHash = uint256S("01");
+    evmStats.feeBurntMaxHash = uint256S("02");
+    evmStats.feePriority = 2000;
+    evmStats.feePriorityMin = 200;
+    evmStats.feePriorityMax = 800;
+    evmStats.feePriorityMinHash = uint256S("03");
+    evmStats.feePriorityMaxHash = uint256S("04");
+    attrs.SetValue(liveEvmKey, evmStats);
+
+    // 6. OracleSplits (int32) & OracleSplits64 (fractional)
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Oracles, OracleIDs::Splits, 500}, OracleSplits{{datId.v, 2}});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Oracles, OracleIDs::Splits, OracleKeys::FractionalSplits},
+                   OracleSplits64{{datId.v, COIN / 2}});
+
+    // 7. DescendantValue, AscendantValue, CTokenCurrencyPair
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Token, datId.v, TokenKeys::Descendant},
+                   DescendantValue{datId.v, 1000});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Token, datId.v, TokenKeys::Ascendant},
+                   AscendantValue{datId.v, "split"});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Token, datId.v, TokenKeys::FixedIntervalPriceId},
+                   CTokenCurrencyPair{"DATX", "USD"});
+
+    // 8. CFeeDir: Both, In, Out
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Poolpairs, 1, PoolKeys::TokenAFeeDir}, CFeeDir{FeeDirValues::Both});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Poolpairs, 1, PoolKeys::TokenBFeeDir}, CFeeDir{FeeDirValues::In});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Poolpairs, 2, PoolKeys::TokenAFeeDir}, CFeeDir{FeeDirValues::Out});
+
+    // 9. std::set<CScript>, std::set<std::string>, XVmAddressFormatItems
+    const std::string addr1 = MakeP2PKHAddress(0x31);
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::Foundation, DFIPKeys::Members},
+                   std::set<CScript>{GetScriptForDestination(DecodeDestination(addr1))});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::GovernanceParam, DFIPKeys::Members},
+                   std::set<std::string>{addr1});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::AuthFormats},
+                   XVmAddressFormatItems{XVmAddressFormatTypes::Bech32,
+                                         XVmAddressFormatTypes::Bech32ProxyErc55,
+                                         XVmAddressFormatTypes::PkHash,
+                                         XVmAddressFormatTypes::PkHashProxyErc55,
+                                         XVmAddressFormatTypes::Erc55});
+
+    // 10. CAmount: reward_pct (creates fee_pct alias) and BlockPeriod (integer export)
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2203, DFIPKeys::RewardPct}, CAmount{5000000});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2203, DFIPKeys::BlockPeriod}, CAmount{20160});
+    // Numeric types (int32, uint32, uint64, bool)
+    attrs.SetValue(CDataStructureV0{AttributeTypes::EVMType, EVMIDs::Block, EVMKeys::GasTargetFactor}, uint64_t{8});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::EVMEnabled}, true);
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Rules, RulesIDs::TXRules, RulesKeys::CoreOPReturn}, uint64_t{1024});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Vaults, VaultIDs::DUSDVault, VaultKeys::DUSDVaultEnabled}, true);
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::CFPFee},
+                   CAmount{1000000});
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Locks, ParamIDs::TokenID, datId.v}, true);
+
+    BOOST_CHECK(!attrs.IsEmpty());
+
+    // Export All with view
+    const UniValue exportedAll = attrs.ExportFiltered(GovVarsFilter::All, "", &mnview);
+    BOOST_CHECK(exportedAll.exists("v0/live/economy/loans"));
+    BOOST_CHECK(exportedAll.exists("v0/live/economy/dfi_payback_tokens"));
+    BOOST_CHECK(exportedAll.exists("v0/live/economy/dex/1/total_commission_a"));
+    BOOST_CHECK(exportedAll.exists("v0/live/economy/transferdomain/dvm-evm/0/total"));
+    BOOST_CHECK(exportedAll.exists("v0/live/economy/evm/block/fee_burnt"));
+    BOOST_CHECK(exportedAll.exists("v0/params/dfip2203/reward_pct"));
+    BOOST_CHECK(exportedAll.exists("v0/params/dfip2203/fee_pct"));
+    BOOST_CHECK_EQUAL(exportedAll["v0/params/dfip2203/block_period"].get_str(), "20160");
+    BOOST_CHECK_EQUAL(exportedAll["v0/poolpairs/1/token_a_fee_direction"].get_str(), "both");
+    BOOST_CHECK_EQUAL(exportedAll["v0/poolpairs/1/token_b_fee_direction"].get_str(), "in");
+    BOOST_CHECK_EQUAL(exportedAll["v0/poolpairs/2/token_a_fee_direction"].get_str(), "out");
+    BOOST_CHECK_EQUAL(exportedAll["v0/transferdomain/evm-dvm/auth-formats"].size(), 5u);
+
+    // Export LiveAttributes excludes non-live entries
+    const UniValue exportedLive = attrs.ExportFiltered(GovVarsFilter::LiveAttributes, "", &mnview);
+    BOOST_CHECK(exportedLive.exists("v0/live/economy/loans"));
+    BOOST_CHECK(!exportedLive.exists("v0/params/feature/evm"));
+
+    // Export PrefixedAttributes filters by prefix
+    const UniValue exportedPrefixed = attrs.ExportFiltered(GovVarsFilter::PrefixedAttributes, "v0/poolpairs/", &mnview);
+    BOOST_CHECK(exportedPrefixed.exists("v0/poolpairs/1/token_a_fee_direction"));
+    BOOST_CHECK(!exportedPrefixed.exists("v0/params/feature/evm"));
+
+    // Export Version2Dot7 hides hidden token attributes
+    const UniValue exportedV27 = attrs.ExportFiltered(GovVarsFilter::Version2Dot7, "", &mnview);
+    BOOST_CHECK(!exportedV27.exists("v0/token/" + std::to_string(datId.v) + "/descendant"));
+    BOOST_CHECK(!exportedV27.exists("v0/token/" + std::to_string(datId.v) + "/ascendant"));
+    BOOST_CHECK(!exportedV27.exists("v0/token/" + std::to_string(datId.v) + "/fixed_interval_price_id"));
+    BOOST_CHECK(exportedV27.exists("v0/params/feature/evm"));
+}
+
+BOOST_AUTO_TEST_CASE(refund_futures_contracts_and_dusd) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+
+    // GetFutureSwapContractAddress: unknown fails; DFIP2203 & DFIP2206F succeed
+    BOOST_CHECK(!GetFutureSwapContractAddress("NON_EXISTENT_CONTRACT").ok);
+    const auto dfip2203Contract = GetFutureSwapContractAddress(SMART_CONTRACT_DFIP_2203);
+    const auto dfip2206fContract = GetFutureSwapContractAddress(SMART_CONTRACT_DFIP2206F);
+    BOOST_REQUIRE(dfip2203Contract.ok);
+    BOOST_REQUIRE(dfip2206fContract.ok);
+
+    const DCT_ID tokA = CreateTestToken(mnview, "FUTA");
+    const DCT_ID tokB = CreateTestToken(mnview, "FUTB");
+    const CScript user1 = GetScriptForDestination(DecodeDestination(MakeP2PKHAddress(0x41)));
+    const CScript user2 = GetScriptForDestination(DecodeDestination(MakeP2PKHAddress(0x42)));
+
+    ATTRIBUTES attrs;
+    const uint32_t height = 100;
+
+    // 1. blockPeriod == 0 -> early Res::Ok() no-op
+    BOOST_CHECK(attrs.RefundFuturesContracts(mnview, height).ok);
+
+    // 2. RefundFuturesContracts: single-token filter then wildcard refund
+    const CDataStructureV0 dfip2203PeriodKey{AttributeTypes::Param, ParamIDs::DFIP2203, DFIPKeys::BlockPeriod};
+    const CDataStructureV0 dfip2203LiveKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::DFIP2203Current};
+    attrs.SetValue(dfip2203PeriodKey, CAmount{100});
+    attrs.SetValue(dfip2203LiveKey, CBalances{{{tokA, 10 * COIN}, {tokB, 20 * COIN}}});
+
+    BOOST_REQUIRE(mnview.AddBalance(*dfip2203Contract.val, {tokA, 10 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddBalance(*dfip2203Contract.val, {tokB, 20 * COIN}).ok);
+
+    const CFuturesUserKey key1{height, user1, 1};
+    const CFuturesUserKey key2{height, user2, 2};
+    BOOST_REQUIRE(mnview.StoreFuturesUserValues(key1, CFuturesUserValue{{tokA, 10 * COIN}, tokB.v}).ok);
+    BOOST_REQUIRE(mnview.StoreFuturesUserValues(key2, CFuturesUserValue{{tokB, 20 * COIN}, 999}).ok);
+
+    // Refund only tokA-related contracts (key1 has source tokA; key2 has source tokB, dest 999)
+    auto resTokA = attrs.RefundFuturesContracts(mnview, height, tokA.v);
+    BOOST_REQUIRE_MESSAGE(resTokA.ok, resTokA.msg);
+    BOOST_CHECK_EQUAL(mnview.GetBalance(user1, tokA).nValue, 10 * COIN);
+    BOOST_CHECK_EQUAL(mnview.GetBalance(user2, tokB).nValue, 0);
+
+    // Refund remaining contracts with wildcard tokenID
+    auto resAll = attrs.RefundFuturesContracts(mnview, height);
+    BOOST_REQUIRE_MESSAGE(resAll.ok, resAll.msg);
+    BOOST_CHECK_EQUAL(mnview.GetBalance(user2, tokB).nValue, 20 * COIN);
+    const auto remaining2203 = attrs.GetValue(dfip2203LiveKey, CBalances{});
+    BOOST_CHECK(remaining2203.balances.empty());
+
+    // 3. RefundFuturesDUSD triggered via Apply(mnview, height) when dfip2206f/active is set to false
+    const CDataStructureV0 dfip2206fPeriodKey{AttributeTypes::Param, ParamIDs::DFIP2206F, DFIPKeys::BlockPeriod};
+    const CDataStructureV0 dfip2206fActiveKey{AttributeTypes::Param, ParamIDs::DFIP2206F, DFIPKeys::Active};
+    const CDataStructureV0 dfip2206fLiveKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::DFIP2206FCurrent};
+    auto liveAttrs = mnview.GetAttributes();
+    liveAttrs->SetValue(dfip2206fPeriodKey, CAmount{100});
+    liveAttrs->SetValue(dfip2206fActiveKey, true);
+    liveAttrs->SetValue(dfip2206fLiveKey, CBalances{{{DCT_ID{0}, 15 * COIN}}});
+    BOOST_REQUIRE(mnview.SetVariable(*liveAttrs).ok);
+
+    BOOST_REQUIRE(mnview.AddBalance(*dfip2206fContract.val, {DCT_ID{0}, 15 * COIN}).ok);
+    const CFuturesUserKey dusdKey{height, user1, 3};
+    BOOST_REQUIRE(mnview.StoreFuturesDUSD(dusdKey, 15 * COIN).ok);
+
+    ATTRIBUTES deactivateAttrs = *mnview.GetAttributes();
+    BOOST_REQUIRE(deactivateAttrs.Import(MakeObj("v0/params/dfip2206f/active", "false")).ok);
+    auto resDusd = deactivateAttrs.Apply(mnview, height);
+    BOOST_REQUIRE_MESSAGE(resDusd.ok, resDusd.msg);
+    BOOST_REQUIRE(mnview.SetVariable(deactivateAttrs).ok);
+    BOOST_CHECK_EQUAL(mnview.GetBalance(user1, DCT_ID{0}).nValue, 15 * COIN);
+    const auto remaining2206f = mnview.GetAttributes()->GetValue(dfip2206fLiveKey, CBalances{});
+    BOOST_CHECK(remaining2206f.balances.empty());
+}
+
+BOOST_AUTO_TEST_CASE(store_gov_vars_negative_interest_and_import_edges) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+
+    // IsEVMEnabled(nullptr) -> false
+    BOOST_CHECK(!IsEVMEnabled(std::shared_ptr<ATTRIBUTES>{}));
+
+    // StoreGovVars: store and overwrite existing entry at same height
+    {
+        auto var1 = GovVariable::Create("ATTRIBUTES");
+        BOOST_REQUIRE(var1 != nullptr);
+        BOOST_REQUIRE(var1->Import(MakeObj("v0/params/feature/evm", "true")).ok);
+        CGovernanceHeightMessage msg1;
+        msg1.govName = "ATTRIBUTES";
+        msg1.govVar = var1;
+        msg1.startHeight = 1234;
+        BOOST_REQUIRE(StoreGovVars(msg1, mnview).ok);
+
+        auto var2 = GovVariable::Create("ATTRIBUTES");
+        BOOST_REQUIRE(var2 != nullptr);
+        BOOST_REQUIRE(var2->Import(MakeObj("v0/params/feature/evm", "false")).ok);
+        CGovernanceHeightMessage msg2;
+        msg2.govName = "ATTRIBUTES";
+        msg2.govVar = var2;
+        msg2.startHeight = 1234;
+        BOOST_REQUIRE(StoreGovVars(msg2, mnview).ok);
+
+        const auto stored = mnview.GetStoredVariables(1234);
+        BOOST_REQUIRE_EQUAL(stored.size(), 1u);
+        auto storedAttrs = std::dynamic_pointer_cast<ATTRIBUTES>(*stored.begin());
+        BOOST_REQUIRE(storedAttrs != nullptr);
+        BOOST_CHECK(!IsEVMEnabled(storedAttrs));
+    }
+
+    // TrackNegativeInterest: disabled vs enabled
+    {
+        const bool prevVal = gArgs.GetBoolArg("-negativeinterest", DEFAULT_NEGATIVE_INTEREST);
+
+        gArgs.ForceSetArg("-negativeinterest", "0");
+        TrackNegativeInterest(mnview, {DCT_ID{0}, 5 * COIN});
+        {
+            auto attrs = mnview.GetAttributes();
+            auto negInt = attrs->GetValue(
+                CDataStructureV0{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::NegativeInt}, CBalances{});
+            BOOST_CHECK_EQUAL(negInt.balances[DCT_ID{0}], 0);
+        }
+
+        gArgs.ForceSetArg("-negativeinterest", "1");
+        TrackNegativeInterest(mnview, {DCT_ID{0}, 5 * COIN});
+        {
+            auto attrs = mnview.GetAttributes();
+            auto negInt = attrs->GetValue(
+                CDataStructureV0{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::NegativeInt}, CBalances{});
+            BOOST_CHECK_EQUAL(negInt.balances[DCT_ID{0}], 5 * COIN);
+        }
+
+        gArgs.ForceSetArg("-negativeinterest", prevVal ? "1" : "0");
+    }
+
+    // Import & Validate across EVM, Transfer, Vaults, Rules, Governance, and DFIP2203/2206F attributes
+    {
+        ATTRIBUTES attrs;
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("v0/evm/block/gas_target_factor", "8");
+        obj.pushKV("v0/evm/block/gas_limit", "30000000");
+        obj.pushKV("v0/evm/block/finality_count", "64");
+        obj.pushKV("v0/transferdomain/dvm-evm/enabled", "true");
+        obj.pushKV("v0/transferdomain/dvm-evm/src-formats", MakeStrArr({"bech32", "p2pkh"}));
+        obj.pushKV("v0/transferdomain/evm-dvm/auth-formats", MakeStrArr({"bech32-erc55", "p2pkh-erc55"}));
+        obj.pushKV("v0/vaults/dusd-vault/enabled", "true");
+        obj.pushKV("v0/rules/tx/core_op_return_max_size_bytes", "512");
+        obj.pushKV("v0/gov/proposals/cfp_fee", "0.01");
+        obj.pushKV("v0/gov/proposals/voc_approval_threshold", "0.5");
+        obj.pushKV("v0/params/dfip2203/active", "false");
+        obj.pushKV("v0/params/dfip2203/reward_pct", "0.05");
+        obj.pushKV("v0/params/dfip2203/block_period", "20160");
+        obj.pushKV("v0/params/dfip2206f/active", "false");
+        obj.pushKV("v0/params/dfip2206f/reward_pct", "0.05");
+        obj.pushKV("v0/params/dfip2206f/block_period", "20160");
+
+        auto impRes = attrs.Import(obj);
+        BOOST_REQUIRE_MESSAGE(impRes.ok, impRes.msg);
+        mnview.SetLastHeight(static_cast<uint32_t>(Params().GetConsensus().DF22MetachainHeight + 100));
+        attrs.time = 10000;
+        attrs.evmTemplate = nullptr;
+        auto valRes = attrs.Validate(mnview);
+        BOOST_CHECK_MESSAGE(valRes.ok, valRes.msg);
+
+        // Invalid XVM address format & invalid EVM auth format rejected at Import
+        ATTRIBUTES badXvm;
+        BOOST_CHECK(!badXvm.Import(MakeObj("v0/transferdomain/dvm-evm/src-formats", MakeStrArr({"invalid-fmt"}))).ok);
+        ATTRIBUTES badAuth;
+        BOOST_CHECK(!badAuth.Import(MakeObj("v0/transferdomain/evm-dvm/auth-formats", MakeStrArr({"erc55"}))).ok);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
