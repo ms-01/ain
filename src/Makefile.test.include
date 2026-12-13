@@ -185,6 +185,8 @@ DEFI_TESTS =\
   test/versionbits_tests.cpp \
   test/xvm_tests.cpp \
   test/gov_attributes_tests.cpp \
+  test/governance_proposals_consensus_tests.cpp \
+  test/govvariables_tests.cpp \
   test/loan_consensus_tests.cpp \
   test/dfi_validation_tests.cpp \
   test/vaults_poolpairs_consensus_tests.cpp \
