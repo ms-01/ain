@@ -1,15 +1,157 @@
-// Copyright (c) 2023 DeFiChain Developers
+// Copyright (c) 2023-2026 DeFiChain Developers
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
-#include <test/setup_common.h>
-#include <boost/test/unit_test.hpp>
+#include <chainparams.h>
+#include <coins.h>
+#include <dfi/accounts.h>
+#include <dfi/consensus/txvisitor.h>
+#include <dfi/consensus/xvm.h>
+#include <dfi/errors.h>
+#include <dfi/govvariables/attributes.h>
+#include <dfi/masternodes.h>
 #include <dfi/mn_checks.h>
+#include <key.h>
+#include <script/standard.h>
+#include <test/setup_common.h>
+#include <validation.h>
 
-BOOST_FIXTURE_TEST_SUITE(xvm_tests, BasicTestingSetup)
+#include <boost/test/unit_test.hpp>
 
-BOOST_AUTO_TEST_CASE(xvm_test_case_1)
-{
+#include <algorithm>
+#include <limits>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+CKey MakeDeterministicKey(unsigned char seed, bool compressed = true) {
+    CKey key;
+    std::vector<unsigned char> secret(32, seed);
+    key.Set(secret.begin(), secret.end(), compressed);
+    return key;
+}
+
+CScript MakeERC55Script(const CKey &key) {
+    CPubKey pub = key.GetPubKey();
+    BOOST_REQUIRE(pub.Decompress());
+    return GetScriptForDestination(WitnessV16EthHash(pub));
+}
+
+CScript MakeP2PKHScript(const CKey &key) {
+    return GetScriptForDestination(PKHash(key.GetPubKey()));
+}
+
+CScript MakeBech32Script(const CKey &key) {
+    return GetScriptForDestination(WitnessV0KeyHash(key.GetPubKey()));
+}
+
+/// Build a transaction with a single input spending a P2WPKH coin with valid witness pubkey.
+CMutableTransaction MakeBech32AuthTx(CCoinsViewCache &coins,
+                                     const CKey &key,
+                                     const uint256 &prevHash,
+                                     uint32_t vout = 0) {
+    COutPoint outpoint(prevHash, vout);
+    const CScript spk = MakeBech32Script(key);
+    coins.AddCoin(outpoint, Coin(CTxOut(COIN, spk, DCT_ID{0}), 1, false), false);
+
+    CMutableTransaction mtx;
+    CTxIn in(outpoint);
+    const CPubKey pub = key.GetPubKey();
+    in.scriptWitness.stack = {std::vector<unsigned char>(71, 0x30),
+                              std::vector<unsigned char>(pub.begin(), pub.end())};
+    mtx.vin.push_back(std::move(in));
+    mtx.vout.emplace_back(0, CScript() << OP_RETURN);
+    return mtx;
+}
+
+/// Build a transaction with a single input spending a P2PKH coin with scriptSig containing dummy sig + pubkey.
+CMutableTransaction MakeP2PKHAuthTx(CCoinsViewCache &coins,
+                                    const CKey &key,
+                                    const uint256 &prevHash,
+                                    uint32_t vout = 0) {
+    COutPoint outpoint(prevHash, vout);
+    const CScript spk = MakeP2PKHScript(key);
+    coins.AddCoin(outpoint, Coin(CTxOut(COIN, spk, DCT_ID{0}), 1, false), false);
+
+    CMutableTransaction mtx;
+    CTxIn in(outpoint);
+    const CPubKey pub = key.GetPubKey();
+    std::vector<unsigned char> dummySig(71, 0x30);
+    in.scriptSig << dummySig << std::vector<unsigned char>(pub.begin(), pub.end());
+    mtx.vin.push_back(std::move(in));
+    mtx.vout.emplace_back(0, CScript() << OP_RETURN);
+    return mtx;
+}
+
+void EnableTransferDomainAttributes(CCustomCSView &mnview,
+                                    bool featureEnabled = true,
+                                    bool dvmToEvm = true,
+                                    bool evmToDvm = true,
+                                    bool dvmToEvmNative = true,
+                                    bool dvmToEvmDat = true,
+                                    bool evmToDvmNative = true,
+                                    bool evmToDvmDat = true) {
+    auto attrs = mnview.GetAttributes();
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::EVMEnabled}, true);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::TransferDomain},
+                    featureEnabled);
+    TransferDomainConfig cfg = TransferDomainConfig::Default();
+    cfg.dvmToEvmEnabled = dvmToEvm;
+    cfg.evmToDvmEnabled = evmToDvm;
+    cfg.dvmToEvmNativeTokenEnabled = dvmToEvmNative;
+    cfg.dvmToEvmDatEnabled = dvmToEvmDat;
+    cfg.evmToDvmNativeTokenEnabled = evmToDvmNative;
+    cfg.evmToDvmDatEnabled = evmToDvmDat;
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::TransferEnabled},
+                    cfg.dvmToEvmEnabled);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::SrcFormats},
+                    cfg.dvmToEvmSrcAddresses);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::DestFormats},
+                    cfg.dvmToEvmDestAddresses);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::NativeEnabled},
+                    cfg.dvmToEvmNativeTokenEnabled);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::DATEnabled},
+                    cfg.dvmToEvmDatEnabled);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::TransferEnabled},
+                    cfg.evmToDvmEnabled);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::SrcFormats},
+                    cfg.evmToDvmSrcAddresses);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::DestFormats},
+                    cfg.evmToDvmDestAddresses);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::AuthFormats},
+                    cfg.evmToDvmAuthFormats);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::NativeEnabled},
+                    cfg.evmToDvmNativeTokenEnabled);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::DATEnabled},
+                    cfg.evmToDvmDatEnabled);
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+}
+
+DCT_ID CreateXvmToken(CCustomCSView &mnview, const std::string &symbol, bool isDAT, bool isLPS, const uint256 &txid) {
+    CTokenImplementation token;
+    token.flags = static_cast<uint8_t>(CToken::TokenFlags::Default);
+    if (isDAT) {
+        token.flags |= static_cast<uint8_t>(CToken::TokenFlags::DAT);
+    }
+    if (isLPS) {
+        token.flags |= static_cast<uint8_t>(CToken::TokenFlags::LPS);
+    }
+    token.creationTx = txid;
+    token.symbol = symbol;
+    token.name = symbol;
+    BlockContext ctx{std::numeric_limits<uint32_t>::max(), 0, Params().GetConsensus(), &mnview};
+    auto res = mnview.CreateToken(token, ctx);
+    BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+    return *res.val;
+}
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_SUITE(xvm_tests, TestingSetup)
+
+BOOST_AUTO_TEST_CASE(xvm_test_case_1) {
     auto zero = uint256S("0x0");
     auto one = uint256S("0x1");
     auto oneArr = uint256S("0x1").GetByteArray();
@@ -30,19 +172,328 @@ BOOST_AUTO_TEST_CASE(xvm_test_case_1)
     XVM xvm4;
     xvm4.evm.blockHash = uint256(oneVecReversed).GetHex();
 
-    for (const auto& [result, expected]: std::vector<std::tuple<std::string, std::string>> {
-        { zero.GetHex(), "0000000000000000000000000000000000000000000000000000000000000000" },
-        { one.GetHex(), "0000000000000000000000000000000000000000000000000000000000000001" },
-        { xvm.evm.blockHash, "0000000000000000000000000000000000000000000000000000000000000001" },
-        { xvm2->evm.blockHash, "0000000000000000000000000000000000000000000000000000000000000001" },
-        { xvm3.evm.blockHash, "0100000000000000000000000000000000000000000000000000000000000000" },
-        { xvm4.evm.blockHash, "0000000000000000000000000000000000000000000000000000000000000001" },
-        { xvm.evm.beneficiary, "00000000000000000002" },
-        { xvm2->evm.beneficiary, "00000000000000000002" },
-    }) {
-        // BOOST_TEST_MESSAGE("expected: " + expected + ", result: " + result);
+    for (const auto &[result, expected] : std::vector<std::tuple<std::string, std::string>>{
+             {zero.GetHex(),          "0000000000000000000000000000000000000000000000000000000000000000"},
+             {one.GetHex(),           "0000000000000000000000000000000000000000000000000000000000000001"},
+             {xvm.evm.blockHash,      "0000000000000000000000000000000000000000000000000000000000000001"},
+             {xvm2->evm.blockHash,    "0000000000000000000000000000000000000000000000000000000000000001"},
+             {xvm3.evm.blockHash,     "0100000000000000000000000000000000000000000000000000000000000000"},
+             {xvm4.evm.blockHash,     "0000000000000000000000000000000000000000000000000000000000000001"},
+             {xvm.evm.beneficiary,    "00000000000000000002"                                            },
+             {xvm2->evm.beneficiary,  "00000000000000000002"                                            },
+         }) {
         BOOST_CHECK(result == expected);
     };
+}
+
+BOOST_AUTO_TEST_CASE(xvm_script_try_from_rejects_malformed_scripts) {
+    // Non-OP_RETURN script
+    BOOST_CHECK(!XVM::TryFrom(CScript() << OP_TRUE).ok);
+    // Empty OP_RETURN
+    BOOST_CHECK(!XVM::TryFrom(CScript() << OP_RETURN).ok);
+    // Wrong marker payload
+    BOOST_CHECK(!XVM::TryFrom(CScript() << OP_RETURN << std::vector<unsigned char>{'b', 'a', 'd'}).ok);
+    // Truncated XVM payload after valid script header
+    XVM xvm;
+    xvm.version = 0;
+    xvm.evm.version = 0;
+    xvm.evm.blockHash = uint256S("0x1234").GetHex();
+    xvm.evm.burntFee = 100;
+    xvm.evm.priorityFee = 50;
+    xvm.evm.beneficiary = "00000000000000000001";
+    const CScript valid = xvm.ToScript();
+    BOOST_REQUIRE(XVM::TryFrom(valid).ok);
+
+    CScript truncated(valid.begin(), valid.begin() + 6);
+    BOOST_CHECK(!XVM::TryFrom(truncated).ok);
+}
+
+BOOST_AUTO_TEST_CASE(transferdomain_config_defaults_and_overrides) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+
+    const auto defaults = TransferDomainConfig::Default();
+    BOOST_CHECK(defaults.dvmToEvmNativeTokenEnabled);
+    BOOST_CHECK(defaults.evmToDvmNativeTokenEnabled);
+    BOOST_CHECK(defaults.dvmToEvmSrcAddresses.count(XVmAddressFormatTypes::Bech32) == 1u);
+    BOOST_CHECK(defaults.dvmToEvmDestAddresses.count(XVmAddressFormatTypes::Erc55) == 1u);
+    BOOST_CHECK(defaults.evmToDvmSrcAddresses.count(XVmAddressFormatTypes::Erc55) == 1u);
+    BOOST_CHECK(defaults.evmToDvmDestAddresses.count(XVmAddressFormatTypes::Bech32) == 1u);
+
+    ATTRIBUTES attrs;
+    defaults.SetToAttributesIfNotExists(attrs);
+    // Calling again should not overwrite explicit attribute overrides
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::TransferEnabled},
+                   true);
+    attrs.SetValue(CDataStructureV0{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::DATEnabled}, true);
+    defaults.SetToAttributesIfNotExists(attrs);
+    BOOST_REQUIRE(mnview.SetVariable(attrs).ok);
+
+    const auto loaded = TransferDomainConfig::From(mnview);
+    BOOST_CHECK(loaded.dvmToEvmEnabled);
+    BOOST_CHECK(loaded.evmToDvmDatEnabled);
+}
+
+BOOST_AUTO_TEST_CASE(has_auth_and_get_erc55_from_auth_variants) {
+    LOCK(cs_main);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    const CKey keyA = MakeDeterministicKey(0x11, /*compressed=*/true);
+    const CKey keyB = MakeDeterministicKey(0x22, /*compressed=*/true);
+    const CKey keyUncomp = MakeDeterministicKey(0x33, /*compressed=*/false);
+
+    // 1. DirectPubKeyMatch on Bech32 input
+    const CTransaction bech32Tx(MakeBech32AuthTx(coins, keyA, uint256S("0x1001")));
+    BOOST_CHECK(HasAuth(bech32Tx, coins, MakeBech32Script(keyA), AuthStrategy::DirectPubKeyMatch).ok);
+    BOOST_CHECK(!HasAuth(bech32Tx, coins, MakeBech32Script(keyB), AuthStrategy::DirectPubKeyMatch).ok);
+
+    // 2. Mapped auth (Bech32 -> ERC55) requires Bech32InSource flag
+    const CScript erc55A = MakeERC55Script(keyA);
+    const CScript erc55B = MakeERC55Script(keyB);
+    BOOST_CHECK(!HasAuth(bech32Tx, coins, erc55A, AuthStrategy::Mapped, AuthFlags::None).ok);
+    BOOST_CHECK(!HasAuth(bech32Tx, coins, erc55A, AuthStrategy::Mapped, AuthFlags::PKHashInSource).ok);
+    BOOST_CHECK(HasAuth(bech32Tx, coins, erc55A, AuthStrategy::Mapped, AuthFlags::Bech32InSource).ok);
+    BOOST_CHECK(!HasAuth(bech32Tx, coins, erc55B, AuthStrategy::Mapped, AuthFlags::Bech32InSource).ok);
+
+    // 3. GetERC55AddressFromAuth from Bech32 input
+    CScript extracted;
+    BOOST_REQUIRE(GetERC55AddressFromAuth(bech32Tx, coins, extracted).ok);
+    BOOST_CHECK(extracted == erc55A);
+
+    // 4. Mapped auth (P2PKH -> ERC55) using uncompressed pubkey (matching Decompress() check)
+    const CTransaction p2pkhTx(MakeP2PKHAuthTx(coins, keyUncomp, uint256S("0x1002")));
+    const CScript erc55Uncomp = MakeERC55Script(keyUncomp);
+    BOOST_CHECK(!HasAuth(p2pkhTx, coins, erc55Uncomp, AuthStrategy::Mapped, AuthFlags::Bech32InSource).ok);
+    BOOST_CHECK(HasAuth(p2pkhTx, coins, erc55Uncomp, AuthStrategy::Mapped, AuthFlags::PKHashInSource).ok);
+
+    CScript extractedP2pkh;
+    BOOST_REQUIRE(GetERC55AddressFromAuth(p2pkhTx, coins, extractedP2pkh).ok);
+    BOOST_CHECK(extractedP2pkh == erc55Uncomp);
+
+    // 5. Empty inputs / missing coins fail auth
+    CMutableTransaction emptyTx;
+    BOOST_CHECK(!HasAuth(CTransaction(emptyTx), coins, erc55A, AuthStrategy::DirectPubKeyMatch).ok);
+    CScript unused;
+    BOOST_CHECK(!GetERC55AddressFromAuth(CTransaction(emptyTx), coins, unused).ok);
+}
+
+BOOST_AUTO_TEST_CASE(xvm_consensus_transferdomain_validation_paths) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF22MetachainHeight = 100;
+
+    const CKey keyA = MakeDeterministicKey(0x41, /*compressed=*/true);
+    const CKey keyB = MakeDeterministicKey(0x42, /*compressed=*/true);
+    const CScript dvmAddrA = MakeBech32Script(keyA);
+    const CScript p2pkhAddrA = MakeP2PKHScript(keyA);
+    const CScript evmAddrA = MakeERC55Script(keyA);
+    const CScript evmAddrB = MakeERC55Script(keyB);
+
+    const CTransaction txA(MakeBech32AuthTx(coins, keyA, uint256S("0x2001")));
+    const CTransaction txB(MakeBech32AuthTx(coins, keyB, uint256S("0x2002")));
+
+    const DCT_ID datToken = CreateXvmToken(mnview, "USDT", /*isDAT=*/true, /*isLPS=*/false, uint256S("0x3001"));
+    const DCT_ID nonDatToken = CreateXvmToken(mnview, "CUSTOM", /*isDAT=*/false, /*isLPS=*/false, uint256S("0x3002"));
+    const DCT_ID poolToken = CreateXvmToken(mnview, "DFI-USDT", /*isDAT=*/true, /*isLPS=*/true, uint256S("0x3003"));
+
+    auto runTD = [&](const CTransferDomainMessage &msg,
+                     const CTransaction &tx,
+                     uint32_t height,
+                     bool evmEnabledForBlock = true) -> Res {
+        BlockContext blockCtx{height, 1000, consensus, &mnview, evmEnabledForBlock};
+        TransactionContext txCtx{coins, tx, blockCtx};
+        return CXVMConsensus{blockCtx, txCtx}(msg);
+    };
+
+    auto makeValidDvmToEvm = [&](DCT_ID tokenId = DCT_ID{0}, CAmount amount = COIN) {
+        CTransferDomainMessage msg;
+        CTransferDomainItem src{dvmAddrA, {tokenId, amount}, static_cast<uint8_t>(VMDomain::DVM), {}};
+        CTransferDomainItem dst{evmAddrA, {tokenId, amount}, static_cast<uint8_t>(VMDomain::EVM), {}};
+        msg.transfers.emplace_back(src, dst);
+        return msg;
+    };
+
+    // 1. Pre-DF22MetachainHeight rejected even if feature attribute is enabled
+    EnableTransferDomainAttributes(mnview, /*featureEnabled=*/true);
+    {
+        auto res = runTD(makeValidDvmToEvm(), txA, 99);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::TransferDomainNotEnabled().msg);
+    }
+
+    // 2. Feature flag disabled at/after DF22MetachainHeight
+    EnableTransferDomainAttributes(mnview, /*featureEnabled=*/false);
+    {
+        auto res = runTD(makeValidDvmToEvm(), txA, 100);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::TransferDomainNotEnabled().msg);
+    }
+
+    // 3. EVM disabled for block
+    EnableTransferDomainAttributes(mnview, /*featureEnabled=*/true);
+    {
+        auto res = runTD(makeValidDvmToEvm(), txA, 100, /*evmEnabledForBlock=*/false);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::TransferDomainEVMNotEnabled().msg);
+    }
+
+    // 4. Empty or multiple transfers rejected
+    {
+        CTransferDomainMessage emptyMsg;
+        auto res = runTD(emptyMsg, txA, 100);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::TransferDomainMultipleTransfers().msg);
+
+        auto multiMsg = makeValidDvmToEvm();
+        multiMsg.transfers.push_back(multiMsg.transfers.front());
+        res = runTD(multiMsg, txA, 100);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::TransferDomainMultipleTransfers().msg);
+    }
+
+    // 5. Multiple tx inputs rejected
+    {
+        CMutableTransaction multiInTx(txA);
+        multiInTx.vin.push_back(CTxIn(COutPoint(uint256S("0x2002"), 0)));
+        auto res = runTD(makeValidDvmToEvm(), CTransaction(multiInTx), 100);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::TransferDomainInvalid().msg);
+    }
+
+    // 6. Edge-level amount / token / domain checks
+    {
+        auto sameDomain = makeValidDvmToEvm();
+        sameDomain.transfers[0].second.domain = static_cast<uint8_t>(VMDomain::DVM);
+        BOOST_CHECK_EQUAL(runTD(sameDomain, txA, 100).msg, DeFiErrors::TransferDomainSameDomain().msg);
+
+        auto unequalAmt = makeValidDvmToEvm();
+        unequalAmt.transfers[0].second.amount.nValue = 2 * COIN;
+        BOOST_CHECK_EQUAL(runTD(unequalAmt, txA, 100).msg, DeFiErrors::TransferDomainUnequalAmount().msg);
+
+        auto diffTokens = makeValidDvmToEvm();
+        diffTokens.transfers[0].second.amount.nTokenId = datToken;
+        BOOST_CHECK_EQUAL(runTD(diffTokens, txA, 100).msg, DeFiErrors::TransferDomainDifferentTokens().msg);
+
+        auto negAmt = makeValidDvmToEvm(DCT_ID{0}, -1);
+        BOOST_CHECK_EQUAL(runTD(negAmt, txA, 100).msg, DeFiErrors::TransferDomainInvalid().msg);
+
+        auto missingToken = makeValidDvmToEvm(DCT_ID{9999}, COIN);
+        BOOST_CHECK_EQUAL(runTD(missingToken, txA, 100).msg, DeFiErrors::TransferDomainIncorrectToken().msg);
+
+        auto nonDat = makeValidDvmToEvm(nonDatToken, COIN);
+        BOOST_CHECK_EQUAL(runTD(nonDat, txA, 100).msg, DeFiErrors::TransferDomainIncorrectToken().msg);
+
+        auto lpsToken = makeValidDvmToEvm(poolToken, COIN);
+        BOOST_CHECK_EQUAL(runTD(lpsToken, txA, 100).msg, DeFiErrors::TransferDomainIncorrectToken().msg);
+
+        auto unknownEdge = makeValidDvmToEvm();
+        unknownEdge.transfers[0].first.domain = static_cast<uint8_t>(VMDomain::UTXO);
+        BOOST_CHECK_EQUAL(runTD(unknownEdge, txA, 100).msg, DeFiErrors::TransferDomainUnknownEdge().msg);
+    }
+
+    // 7. Direction & token-type governance toggles (DVM->EVM and EVM->DVM)
+    {
+        EnableTransferDomainAttributes(mnview, true, /*dvmToEvm=*/false, true);
+        BOOST_CHECK_EQUAL(runTD(makeValidDvmToEvm(), txA, 100).msg, DeFiErrors::TransferDomainDVMEVMNotEnabled().msg);
+
+        EnableTransferDomainAttributes(mnview, true, true, true, /*dvmToEvmNative=*/false, true);
+        BOOST_CHECK_EQUAL(runTD(makeValidDvmToEvm(DCT_ID{0}), txA, 100).msg,
+                          DeFiErrors::TransferDomainDVMToEVMNativeTokenNotEnabled().msg);
+
+        EnableTransferDomainAttributes(mnview, true, true, true, true, /*dvmToEvmDat=*/false);
+        BOOST_CHECK_EQUAL(runTD(makeValidDvmToEvm(datToken), txA, 100).msg,
+                          DeFiErrors::TransferDomainDVMToEVMDATNotEnabled().msg);
+
+        CTransferDomainMessage evmToDvm;
+        evmToDvm.transfers.emplace_back(
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}},
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+
+        EnableTransferDomainAttributes(mnview, true, true, /*evmToDvm=*/false);
+        BOOST_CHECK_EQUAL(runTD(evmToDvm, txA, 100).msg, DeFiErrors::TransferDomainEVMDVMNotEnabled().msg);
+
+        EnableTransferDomainAttributes(mnview, true, true, true, true, true, /*evmToDvmNative=*/false, true);
+        BOOST_CHECK_EQUAL(runTD(evmToDvm, txA, 100).msg,
+                          DeFiErrors::TransferDomainEVMToDVMNativeTokenNotEnabled().msg);
+
+        CTransferDomainMessage evmToDvmDat;
+        evmToDvmDat.transfers.emplace_back(
+            CTransferDomainItem{evmAddrA, {datToken, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}},
+            CTransferDomainItem{dvmAddrA, {datToken, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+        EnableTransferDomainAttributes(mnview, true, true, true, true, true, true, /*evmToDvmDat=*/false);
+        BOOST_CHECK_EQUAL(runTD(evmToDvmDat, txA, 100).msg,
+                          DeFiErrors::TransferDomainEVMToDVMDATNotEnabled().msg);
+    }
+
+    // 8. Address format & script validation checks
+    EnableTransferDomainAttributes(mnview, true);
+    {
+        auto badSrcScript = makeValidDvmToEvm();
+        badSrcScript.transfers[0].first.address = CScript() << OP_RETURN;
+        BOOST_CHECK(!runTD(badSrcScript, txA, 100).ok);
+
+        auto badDstScript = makeValidDvmToEvm();
+        badDstScript.transfers[0].second.address = CScript() << OP_RETURN;
+        BOOST_CHECK(!runTD(badDstScript, txA, 100).ok);
+
+        auto wrongSrcFormat = makeValidDvmToEvm();
+        wrongSrcFormat.transfers[0].first.address = evmAddrA;  // ERC55 not allowed as DVM source
+        BOOST_CHECK_EQUAL(runTD(wrongSrcFormat, txA, 100).msg, DeFiErrors::TransferDomainDVMSourceAddress().msg);
+
+        auto wrongDstFormat = makeValidDvmToEvm();
+        wrongDstFormat.transfers[0].second.address = p2pkhAddrA;  // P2PKH not allowed as EVM dest
+        BOOST_CHECK_EQUAL(runTD(wrongDstFormat, txA, 100).msg, DeFiErrors::TransferDomainETHDestAddress().msg);
+
+        CTransferDomainMessage badEvmSrc;
+        badEvmSrc.transfers.emplace_back(
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}},
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+        BOOST_CHECK_EQUAL(runTD(badEvmSrc, txA, 100).msg, DeFiErrors::TransferDomainETHSourceAddress().msg);
+
+        CTransferDomainMessage badDvmDst;
+        badDvmDst.transfers.emplace_back(
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}},
+            CTransferDomainItem{evmAddrB, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+        BOOST_CHECK_EQUAL(runTD(badDvmDst, txA, 100).msg, DeFiErrors::TransferDomainDVMDestAddress().msg);
+    }
+
+    // 9. Authorization checks (wrong signer rejected before touching Rust EVM template)
+    {
+        auto resDvmToEvm = runTD(makeValidDvmToEvm(), txB, 100);
+        BOOST_CHECK(!resDvmToEvm.ok);
+        BOOST_CHECK_EQUAL(resDvmToEvm.msg, DeFiErrors::InvalidAuth().msg);
+
+        CTransferDomainMessage evmToDvm;
+        evmToDvm.transfers.emplace_back(
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::EVM), {}},
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+        auto resEvmToDvm = runTD(evmToDvm, txB, 100);
+        BOOST_CHECK(!resEvmToDvm.ok);
+        BOOST_CHECK_EQUAL(resEvmToDvm.msg, DeFiErrors::InvalidAuth().msg);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(xvm_consensus_evm_tx_rejects_when_evm_disabled) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+    const Consensus::Params &consensus = Params().GetConsensus();
+
+    CMutableTransaction mtx;
+    const CTransaction tx(mtx);
+
+    BlockContext blockCtx{200, 1000, consensus, &mnview, /*enabled=*/false};
+    TransactionContext txCtx{coins, tx, blockCtx};
+
+    CEvmTxMessage evmMsg;
+    evmMsg.evmTx = {0x01, 0x02, 0x03};
+
+    const auto res = CXVMConsensus{blockCtx, txCtx}(evmMsg);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK_EQUAL(res.msg, "Cannot create tx, EVM is not enabled");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

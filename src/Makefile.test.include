@@ -184,6 +184,7 @@ DEFI_TESTS =\
   test/validation_block_tests.cpp \
   test/versionbits_tests.cpp \
   test/xvm_tests.cpp \
+  test/gov_attributes_tests.cpp \
   test/empty_template_tests.cpp \
   test/evm_tests.cpp
 
