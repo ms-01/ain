@@ -245,3 +245,162 @@ fn get_default_successful_receipt() -> ReceiptV3 {
         logs: Vec::new(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{
+        backend::Vicinity,
+        evm_unit_tests::{test_trie_store, vsdb_lock},
+        storage::Storage,
+        trie::GENESIS_STATE_ROOT,
+    };
+
+    #[test]
+    fn test_encoding_and_storage_index_helpers() {
+        assert_eq!(u256_to_h256(U256::zero()), H256::zero());
+        assert_eq!(
+            u256_to_h256(U256::from(0x1234u64)),
+            H256::from_low_u64_be(0x1234)
+        );
+
+        let addr = H160::from_low_u64_be(0xABCD);
+        let padded = h160_to_h256(addr);
+        assert_eq!(&padded.0[..12], &[0u8; 12]);
+        assert_eq!(&padded.0[12..], &addr.0);
+
+        let encoded = get_abi_encoded_string("DFI");
+        assert_eq!(&encoded.0[..3], b"DFI");
+        assert_eq!(encoded.0[31], 6);
+
+        let slot = H256::from_low_u64_be(1);
+        let addr_idx_1 = get_address_storage_index(slot, addr);
+        let addr_idx_2 = get_address_storage_index(slot, H160::from_low_u64_be(0xABCE));
+        assert_ne!(addr_idx_1, H256::zero());
+        assert_ne!(addr_idx_1, addr_idx_2);
+
+        let uint_idx_0 = get_uint_storage_index(slot, 0);
+        let uint_idx_1 = get_uint_storage_index(slot, 1);
+        assert_ne!(uint_idx_0, H256::zero());
+        assert_ne!(uint_idx_0, uint_idx_1);
+    }
+
+    #[test]
+    fn test_deploy_info_and_system_contract_tx_builders() {
+        let a1 = H160::from_low_u64_be(1);
+        let a2 = H160::from_low_u64_be(2);
+        let reg = dfi_intrinsics_registry_deploy_info(vec![a1, a2]);
+        assert_eq!(
+            reg.address,
+            get_dfi_instrinics_registry_contract().fixed_address
+        );
+        assert!(!reg.bytecode.0.is_empty());
+        assert_eq!(reg.storage.len(), 2);
+        assert_eq!(
+            reg.storage[0],
+            (get_uint_storage_index(H256::zero(), 0), h160_to_h256(a1))
+        );
+        assert_eq!(
+            reg.storage[1],
+            (get_uint_storage_index(H256::zero(), 1), h160_to_h256(a2))
+        );
+
+        let v1 = dfi_intrinsics_v1_deploy_info(42, U256::from(7)).unwrap();
+        assert_eq!(v1.address, get_dfi_intrinsics_v1_contract().fixed_address);
+        assert_eq!(v1.storage.len(), 3);
+        assert_eq!(v1.storage[0].1, u256_to_h256(U256::one()));
+        assert_eq!(v1.storage[1].1, u256_to_h256(U256::from(7)));
+        assert_eq!(v1.storage[2].1, u256_to_h256(U256::from(42)));
+
+        let impl_addr = H160::from_low_u64_be(0x99);
+        let td = transfer_domain_deploy_info(impl_addr).unwrap();
+        assert_eq!(td.address, get_transfer_domain_contract().fixed_address);
+        assert_eq!(
+            td.storage,
+            vec![(IMPLEMENTATION_SLOT, h160_to_h256(impl_addr))]
+        );
+
+        let td_v1 = transfer_domain_v1_contract_deploy_info();
+        assert_eq!(
+            td_v1.address,
+            get_transfer_domain_v1_contract().fixed_address
+        );
+        assert!(td_v1.storage.is_empty());
+        assert!(!td_v1.bytecode.0.is_empty());
+
+        let base_fee = U256::from(10_000_000_000u64);
+        let (tx, receipt) = deploy_contract_tx(vec![0x60, 0x00], &base_fee).unwrap();
+        assert_eq!(tx.gas_price(), base_fee);
+        assert_eq!(tx.data(), &[0x60, 0x00]);
+        assert!(matches!(
+            receipt,
+            ReceiptV3::Legacy(EIP1559ReceiptData { status_code: 1, .. })
+        ));
+
+        let (rtx, rreceipt) = rename_contract_tx(55, &base_fee).unwrap();
+        assert_eq!(rtx.nonce(), U256::from(55));
+        assert_eq!(rtx.gas_price(), base_fee);
+        assert!(matches!(
+            rreceipt,
+            ReceiptV3::Legacy(EIP1559ReceiptData { status_code: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn test_bridge_dfi_and_reserve_intrinsics_namespace() {
+        let _guard = vsdb_lock();
+        let trie_store = test_trie_store();
+        let dir =
+            std::env::temp_dir().join(format!("ain_evm_contract_mod_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Arc::new(Storage::new(&dir).unwrap());
+        let mut backend = EVMBackend::from_root(
+            GENESIS_STATE_ROOT,
+            trie_store,
+            storage,
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+
+        let td_addr = get_transfer_domain_contract().fixed_address;
+        let supply_slot = H256::from_low_u64_be(1);
+
+        // Bridge in from 0 -> 100
+        let in_updates = bridge_dfi(&backend, U256::from(100), TransferDirection::EvmIn).unwrap();
+        assert_eq!(
+            in_updates,
+            vec![(supply_slot, u256_to_h256(U256::from(100)))]
+        );
+
+        // Underflow on EvmOut when supply is 0
+        assert!(bridge_dfi(&backend, U256::from(1), TransferDirection::EvmOut).is_err());
+
+        // Apply storage and test EvmOut success & EvmIn overflow
+        {
+            let mut executor = AinExecutor::new(&mut backend);
+            reserve_intrinsics_namespace(&mut executor).unwrap();
+            executor
+                .deploy_contract(td_addr, Bytes::from(vec![0x00]), in_updates)
+                .unwrap();
+        }
+
+        let out_updates = bridge_dfi(&backend, U256::from(40), TransferDirection::EvmOut).unwrap();
+        assert_eq!(
+            out_updates,
+            vec![(supply_slot, u256_to_h256(U256::from(60)))]
+        );
+        assert!(bridge_dfi(&backend, U256::MAX, TransferDirection::EvmIn).is_err());
+
+        // Verify reserved intrinsics namespace deployed
+        let first_reserved = ain_contracts::intrinsics_address_from_id(0).unwrap();
+        let last_reserved = ain_contracts::intrinsics_address_from_id(127).unwrap();
+        assert!(backend.get_account(&first_reserved).is_some());
+        assert!(backend.get_account(&last_reserved).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

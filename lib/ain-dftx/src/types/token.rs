@@ -83,3 +83,36 @@ pub struct BurnToken {
     pub burn_type: u8,
     pub variant_context: VariantScript,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_token_flags_default_and_encoding_roundtrip() {
+        assert_eq!(
+            TokenFlags::default(),
+            TokenFlags::MINTABLE | TokenFlags::TRADEABLE
+        );
+
+        let flags_cases = [
+            TokenFlags::NONE,
+            TokenFlags::DEFAULT,
+            TokenFlags::DAT | TokenFlags::LPS | TokenFlags::FINALIZED | TokenFlags::LOANTOKEN,
+            TokenFlags::from_bits_retain(0xFF),
+        ];
+
+        for flags in flags_cases {
+            let mut buf = Vec::new();
+            let written = flags.consensus_encode(&mut buf).unwrap();
+            assert_eq!(written, 1);
+            assert_eq!(buf, vec![flags.bits()]);
+
+            let decoded = TokenFlags::consensus_decode(&mut buf.as_slice()).unwrap();
+            assert_eq!(decoded, flags);
+        }
+
+        // Empty buffer triggers EOF error
+        assert!(TokenFlags::consensus_decode(&mut [].as_slice()).is_err());
+    }
+}

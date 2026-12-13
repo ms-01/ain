@@ -700,3 +700,238 @@ impl EVMServices {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ethereum::{
+        EIP1559ReceiptData, LegacyTransaction, ReceiptV3, TransactionAction, TransactionSignature,
+        TransactionV2,
+    };
+
+    use super::*;
+    use crate::{
+        bytes::Bytes,
+        evm_unit_tests::{test_trie_store, vsdb_lock},
+        transaction::{
+            cache::{SignedTxCache, TxValidationCache},
+            system::{DeployContractData, SystemTx},
+            LOWER_H256,
+        },
+    };
+
+    fn make_test_services() -> (
+        parking_lot::MutexGuard<'static, ()>,
+        EVMServices,
+        Arc<TrieDBStore>,
+        PathBuf,
+    ) {
+        let guard = vsdb_lock();
+        let trie_store = test_trie_store();
+        let dir =
+            std::env::temp_dir().join(format!("ain_evm_services_unit_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = Arc::new(Storage::new(&dir).unwrap());
+        let tx_cache = Arc::new(TransactionCache {
+            signed_tx_cache: SignedTxCache::new(64),
+            tx_validation_cache: TxValidationCache::new(64),
+        });
+
+        let (sub_tx, _sub_rx) = tokio::sync::broadcast::channel(16);
+        let services = EVMServices {
+            core: EVMCoreService::restore(
+                Arc::clone(&trie_store),
+                Arc::clone(&storage),
+                Arc::clone(&tx_cache),
+            ),
+            block: BlockService::new(Arc::clone(&storage)).unwrap(),
+            receipt: ReceiptService::new(Arc::clone(&storage)),
+            logs: LogService::new(Arc::clone(&storage)),
+            filters: FilterService::new(Arc::clone(&storage), Arc::clone(&tx_cache)),
+            subscriptions: SubscriptionService { tx: sub_tx },
+            tracer: TracerService::new(Arc::clone(&trie_store), Arc::clone(&storage)),
+            storage,
+            tx_cache,
+        };
+        (guard, services, trie_store, dir)
+    }
+
+    fn make_signed_tx(nonce: u64, gas_price: u64) -> SignedTx {
+        SignedTx::try_from(TransactionV2::Legacy(LegacyTransaction {
+            nonce: U256::from(nonce),
+            gas_price: U256::from(gas_price),
+            gas_limit: U256::from(21_000),
+            action: TransactionAction::Call(H160::from_low_u64_be(0x5555)),
+            value: U256::zero(),
+            input: vec![],
+            signature: TransactionSignature::new(27, LOWER_H256, LOWER_H256).unwrap(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_evm_services_block_template_construct_commit_fees_and_contract_check() {
+        let (_guard, services, trie_store, dir) = make_test_services();
+        let base_fee = U256::from(10_000_000_000u64);
+        let beneficiary = H160::from_low_u64_be(0xBEEF);
+
+        // Genesis template rejects pushing user tx
+        let genesis_vicinity = Vicinity {
+            beneficiary,
+            block_number: U256::zero(),
+            timestamp: 1_700_000_000,
+            block_gas_limit: U256::from(30_000_000),
+            block_base_fee_per_gas: base_fee,
+            dvm_block: Some(1),
+            ..Vicinity::default()
+        };
+        let genesis_backend = EVMBackend::from_root(
+            GENESIS_STATE_ROOT,
+            Arc::clone(&trie_store),
+            Arc::clone(&services.storage),
+            genesis_vicinity.clone(),
+            None,
+        )
+        .unwrap();
+        let mut genesis_template = BlockTemplate::new(
+            genesis_vicinity,
+            BlockContext::new_for_test(1, 30_000_000),
+            genesis_backend,
+        );
+        let low_tx = make_signed_tx(0, 1);
+        assert!(unsafe {
+            services.push_tx_in_block_template(
+                &mut genesis_template,
+                ExecuteTx::SignedTx(Box::new(low_tx.clone())),
+                [0u8; 32],
+            )
+        }
+        .is_err());
+
+        // Non-genesis block template
+        let vicinity = Vicinity {
+            beneficiary,
+            block_number: U256::one(),
+            timestamp: 1_700_000_010,
+            block_gas_limit: U256::from(30_000_000),
+            block_base_fee_per_gas: base_fee,
+            dvm_block: Some(2),
+            ..Vicinity::default()
+        };
+        let backend = EVMBackend::from_root(
+            GENESIS_STATE_ROOT,
+            Arc::clone(&trie_store),
+            Arc::clone(&services.storage),
+            vicinity.clone(),
+            None,
+        )
+        .unwrap();
+        let mut template =
+            BlockTemplate::new(vicinity, BlockContext::new_for_test(2, 30_000_000), backend);
+
+        // commit_block fails before construct_block_in_template
+        assert!(unsafe { services.commit_block(&template) }.is_err());
+
+        // verify_tx_fees rejects gas_price < base_fee, accepts gas_price >= base_fee and system tx
+        assert!(unsafe {
+            services.push_tx_in_block_template(
+                &mut template,
+                ExecuteTx::SignedTx(Box::new(low_tx)),
+                [1u8; 32],
+            )
+        }
+        .is_err());
+        let tx_ok = make_signed_tx(0, 12_000_000_000);
+        unsafe {
+            services
+                .verify_tx_fees(base_fee, &ExecuteTx::SignedTx(Box::new(tx_ok.clone())))
+                .unwrap();
+            services
+                .verify_tx_fees(
+                    base_fee,
+                    &ExecuteTx::SystemTx(SystemTx::DeployContract(DeployContractData {
+                        name: "Test".into(),
+                        symbol: "TST".into(),
+                        address: H160::from_low_u64_be(7),
+                        token_id: 7,
+                    })),
+                )
+                .unwrap();
+        }
+
+        // is_smart_contract_in_block_template: absent -> false, EOA -> false, contract -> true
+        let eoa = H160::from_low_u64_be(0x1111);
+        let contract_addr = H160::from_low_u64_be(0x2222);
+        assert!(!unsafe {
+            services
+                .is_smart_contract_in_block_template(eoa, &template)
+                .unwrap()
+        });
+        template
+            .backend
+            .add_balance(eoa, U256::from(1_000_000))
+            .unwrap();
+        assert!(!unsafe {
+            services
+                .is_smart_contract_in_block_template(eoa, &template)
+                .unwrap()
+        });
+        {
+            let mut exec = AinExecutor::new(&mut template.backend);
+            exec.deploy_contract(contract_addr, Bytes::from(vec![0x60, 0x00]), vec![])
+                .unwrap();
+        }
+        assert!(unsafe {
+            services
+                .is_smart_contract_in_block_template(contract_addr, &template)
+                .unwrap()
+        });
+
+        // Add executed tx state directly into template and construct + commit block
+        let gas_used = U256::from(21_000);
+        let gas_fees = gas_used * U256::from(12_000_000_000u64);
+        let receipt = ReceiptV3::Legacy(EIP1559ReceiptData {
+            status_code: 1,
+            used_gas: gas_used,
+            logs_bloom: Bloom::default(),
+            logs: vec![],
+        });
+        template
+            .add_tx(
+                ExecTxState {
+                    tx: Box::new(tx_ok),
+                    receipt: (receipt, None),
+                    logs_bloom: Bloom::default(),
+                    gas_used,
+                    gas_fees,
+                    token_migrations: vec![],
+                },
+                [3u8; 32],
+            )
+            .unwrap();
+
+        let finalized = unsafe {
+            services
+                .construct_block_in_template(&mut template, false)
+                .unwrap()
+        };
+        assert_eq!(finalized.block_number, U256::one());
+        assert_eq!(finalized.total_burnt_fees, gas_used * base_fee);
+        assert_eq!(
+            finalized.total_priority_fees,
+            gas_used * U256::from(2_000_000_000u64)
+        );
+        assert!(template.block_data.is_some());
+
+        unsafe { services.commit_block(&template).unwrap() };
+        let (latest_hash, latest_num) = services
+            .block
+            .get_latest_block_hash_and_number()
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest_num, U256::one());
+        assert_eq!(latest_hash.to_fixed_bytes(), finalized.block_hash);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

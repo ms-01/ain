@@ -372,3 +372,25 @@ lazy_static::lazy_static! {
 pub fn is_skipped_tx(tx: &Txid) -> bool {
     MAINNET_SKIPPED_TXS.contains(tx) || TESTNET_SKIPPED_TXS.contains(tx)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_skipped_tx_mainnet_testnet_and_regular() {
+        let mainnet_tx =
+            Txid::from_str("ffcafd71820269ffe9cbecc12619154a3c5b272f1437d4e0242ff73d2bf09e4e")
+                .unwrap();
+        let testnet_tx =
+            Txid::from_str("6c8eaa51142b069305e07aea0ee247a467f1fc7d1378428005b8034e069e8cda")
+                .unwrap();
+        let regular_tx =
+            Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001")
+                .unwrap();
+
+        assert!(is_skipped_tx(&mainnet_tx));
+        assert!(is_skipped_tx(&testnet_tx));
+        assert!(!is_skipped_tx(&regular_tx));
+    }
+}

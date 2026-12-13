@@ -340,3 +340,352 @@ impl ListenerT for Listener {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ethereum_types::U256;
+
+    use evm::ExitRevert;
+
+    use super::*;
+    use crate::trace::tracing::{
+        gasometer::Snapshot,
+        runtime::{ExitSucceed, Memory, Stack},
+        Context as RuntimeContext,
+    };
+
+    fn make_ctx(addr: u64) -> RuntimeContext {
+        RuntimeContext {
+            address: H160::from_low_u64_be(addr),
+            caller: H160::from_low_u64_be(0x100),
+            apparent_value: U256::zero(),
+        }
+    }
+
+    fn make_snapshot(gas_limit: u64, used_gas: u64) -> Snapshot {
+        Snapshot {
+            gas_limit,
+            memory_gas: 0,
+            used_gas,
+            refunded_gas: 0,
+        }
+    }
+
+    #[test]
+    fn test_raw_listener_nested_calls_storage_merge_and_revert() {
+        let mut listener = Listener::new(false, false, false, 10_000);
+        let filter = listener.step_event_filter();
+        assert!(filter.enable_memory);
+        assert!(filter.enable_stack);
+
+        // Start transaction -> sets new_context = true
+        listener.event(Event::Gasometer(GasometerEvent::RecordTransaction {
+            cost: 21_000,
+            snapshot: make_snapshot(100_000, 21_000),
+        }));
+        assert_eq!(listener.final_gas, 21_000);
+
+        let slot_a = H256::from_low_u64_be(1);
+        let slot_b = H256::from_low_u64_be(2);
+        let val_1 = H256::from_low_u64_be(10);
+        let val_2 = H256::from_low_u64_be(20);
+        let val_3 = H256::from_low_u64_be(30);
+
+        // Parent step 0 at address 1
+        listener.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"SLOAD".to_vec(),
+            position: Ok(0),
+            stack: Some(Stack {
+                data: vec![slot_a],
+                limit: 1024,
+            }),
+            memory: Some(Memory {
+                data: vec![0x01, 0x02],
+                effective_len: U256::from(2),
+                limit: 1024,
+            }),
+        }));
+        listener.event(Event::Gasometer(GasometerEvent::RecordCost {
+            cost: 100,
+            snapshot: make_snapshot(100_000, 21_100),
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::SLoad {
+            address: H160::from_low_u64_be(1),
+            index: slot_a,
+            value: val_1,
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Ok(()),
+            return_value: vec![],
+        }));
+
+        // Parent traps into CALL -> sets new_context = true
+        listener.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"CALL".to_vec(),
+            position: Ok(1),
+            stack: Some(Stack {
+                data: vec![],
+                limit: 1024,
+            }),
+            memory: Some(Memory {
+                data: vec![],
+                effective_len: U256::zero(),
+                limit: 1024,
+            }),
+        }));
+        listener.event(Event::Gasometer(GasometerEvent::RecordDynamicCost {
+            gas_cost: 700,
+            memory_gas: 0,
+            gas_refund: 0,
+            snapshot: make_snapshot(100_000, 21_800),
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Err(Capture::Trap(b"CALL".to_vec())),
+            return_value: vec![],
+        }));
+
+        // Child context at same address 1 updates slot_a and succeeds -> merges into parent cache
+        listener.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"SSTORE".to_vec(),
+            position: Ok(0),
+            stack: Some(Stack {
+                data: vec![],
+                limit: 1024,
+            }),
+            memory: Some(Memory {
+                data: vec![],
+                effective_len: U256::zero(),
+                limit: 1024,
+            }),
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::SStore {
+            address: H160::from_low_u64_be(1),
+            index: slot_a,
+            value: val_2,
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Err(Capture::Exit(ExitReason::Succeed(ExitSucceed::Returned))),
+            return_value: vec![0xAA],
+        }));
+
+        // Trap into another CALL at different address 2 -> succeeds -> stored in parent global_storage_changes
+        listener.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"CALL".to_vec(),
+            position: Ok(2),
+            stack: Some(Stack {
+                data: vec![],
+                limit: 1024,
+            }),
+            memory: Some(Memory {
+                data: vec![],
+                effective_len: U256::zero(),
+                limit: 1024,
+            }),
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Err(Capture::Trap(b"CALL".to_vec())),
+            return_value: vec![],
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(2),
+            opcode: b"SSTORE".to_vec(),
+            position: Ok(0),
+            stack: Some(Stack {
+                data: vec![],
+                limit: 1024,
+            }),
+            memory: Some(Memory {
+                data: vec![],
+                effective_len: U256::zero(),
+                limit: 1024,
+            }),
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::SStore {
+            address: H160::from_low_u64_be(2),
+            index: slot_b,
+            value: val_3,
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Err(Capture::Exit(ExitReason::Succeed(ExitSucceed::Stopped))),
+            return_value: vec![],
+        }));
+
+        // Trap into a reverting CALL -> storage change discarded
+        listener.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"CALL".to_vec(),
+            position: Ok(3),
+            stack: Some(Stack {
+                data: vec![],
+                limit: 1024,
+            }),
+            memory: Some(Memory {
+                data: vec![],
+                effective_len: U256::zero(),
+                limit: 1024,
+            }),
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Err(Capture::Trap(b"CALL".to_vec())),
+            return_value: vec![],
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"REVERT".to_vec(),
+            position: Ok(0),
+            stack: Some(Stack {
+                data: vec![],
+                limit: 1024,
+            }),
+            memory: Some(Memory {
+                data: vec![],
+                effective_len: U256::zero(),
+                limit: 1024,
+            }),
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::SStore {
+            address: H160::from_low_u64_be(1),
+            index: slot_a,
+            value: val_3,
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Err(Capture::Exit(ExitReason::Revert(ExitRevert::Reverted))),
+            return_value: vec![],
+        }));
+
+        // Final parent step & exit
+        listener.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"RETURN".to_vec(),
+            position: Ok(4),
+            stack: Some(Stack {
+                data: vec![],
+                limit: 1024,
+            }),
+            memory: Some(Memory {
+                data: vec![],
+                effective_len: U256::zero(),
+                limit: 1024,
+            }),
+        }));
+        listener.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Err(Capture::Exit(ExitReason::Succeed(ExitSucceed::Returned))),
+            return_value: vec![0xDE, 0xAD],
+        }));
+
+        listener.finish_transaction(true, 22_000);
+        assert!(listener.exec_flag);
+        assert_eq!(listener.final_gas, 22_000);
+        assert_eq!(listener.return_value, vec![0xDE, 0xAD]);
+        assert!(!listener.struct_logs.is_empty());
+        // Last parent step saw slot_a == val_2 (merged from succeeding child, unaffected by reverting child)
+        let last_storage = listener
+            .struct_logs
+            .last()
+            .unwrap()
+            .storage
+            .as_ref()
+            .unwrap();
+        assert_eq!(last_storage.get(&slot_a), Some(&val_2));
+    }
+
+    #[test]
+    fn test_raw_listener_disabled_flags_and_memory_limits() {
+        // All disabled
+        let mut disabled = Listener::new(true, true, true, 0);
+        let filter = disabled.step_event_filter();
+        assert!(!filter.enable_memory);
+        assert!(!filter.enable_stack);
+        disabled.event(Event::Gasometer(GasometerEvent::RecordTransaction {
+            cost: 21_000,
+            snapshot: make_snapshot(50_000, 21_000),
+        }));
+        disabled.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"STOP".to_vec(),
+            position: Ok(0),
+            stack: None,
+            memory: None,
+        }));
+        disabled.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Err(Capture::Exit(ExitReason::Succeed(ExitSucceed::Stopped))),
+            return_value: vec![],
+        }));
+        assert_eq!(disabled.struct_logs.len(), 1);
+        assert!(disabled.struct_logs[0].memory.is_none());
+        assert!(disabled.struct_logs[0].stack.is_none());
+        assert!(disabled.struct_logs[0].storage.is_none());
+
+        // Memory budget exceeded on memory capture
+        let mut mem_oom = Listener::new(true, false, true, 1);
+        mem_oom.event(Event::Gasometer(GasometerEvent::RecordTransaction {
+            cost: 0,
+            snapshot: make_snapshot(50_000, 0),
+        }));
+        mem_oom.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"PUSH1".to_vec(),
+            position: Ok(0),
+            stack: None,
+            memory: Some(Memory {
+                data: vec![0u8; 4],
+                effective_len: U256::from(4),
+                limit: 1024,
+            }),
+        }));
+        assert!(mem_oom.remaining_memory_usage.is_none());
+        // Subsequent events are ignored once remaining_memory_usage is None
+        mem_oom.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Ok(()),
+            return_value: vec![],
+        }));
+        assert!(mem_oom.struct_logs.is_empty());
+
+        // Memory budget exceeded on stack capture
+        let mut stack_oom = Listener::new(true, true, false, 1);
+        stack_oom.event(Event::Gasometer(GasometerEvent::RecordTransaction {
+            cost: 0,
+            snapshot: make_snapshot(50_000, 0),
+        }));
+        stack_oom.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"PUSH1".to_vec(),
+            position: Ok(0),
+            stack: Some(Stack {
+                data: vec![H256::zero(), H256::zero()],
+                limit: 1024,
+            }),
+            memory: None,
+        }));
+        assert!(stack_oom.remaining_memory_usage.is_none());
+
+        // Memory budget exceeded on storage snapshot
+        let mut storage_oom = Listener::new(false, true, true, 32);
+        storage_oom.event(Event::Gasometer(GasometerEvent::RecordTransaction {
+            cost: 0,
+            snapshot: make_snapshot(50_000, 0),
+        }));
+        storage_oom.event(Event::Runtime(RuntimeEvent::Step {
+            context: make_ctx(1),
+            opcode: b"SSTORE".to_vec(),
+            position: Ok(0),
+            stack: None,
+            memory: None,
+        }));
+        storage_oom.event(Event::Runtime(RuntimeEvent::SStore {
+            address: H160::from_low_u64_be(1),
+            index: H256::zero(),
+            value: H256::from_low_u64_be(1),
+        }));
+        storage_oom.event(Event::Runtime(RuntimeEvent::StepResult {
+            result: Ok(()),
+            return_value: vec![],
+        }));
+        assert!(storage_oom.remaining_memory_usage.is_none());
+        assert!(storage_oom.struct_logs.is_empty());
+    }
+}
