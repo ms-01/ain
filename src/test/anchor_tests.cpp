@@ -1061,8 +1061,6 @@ BOOST_AUTO_TEST_CASE(anchor_auth_index_and_awaiting_confirms_containers)
     panchorAwaitingConfirms->Clear();
 }
 
-BOOST_AUTO_TEST_SUITE_END()
-
 struct RegtestSpvChainSetup : public TestChain100Setup {
     int origDakotaHeight;
     RegtestSpvChainSetup() {
@@ -1077,9 +1075,7 @@ struct RegtestSpvChainSetup : public TestChain100Setup {
     }
 };
 
-BOOST_FIXTURE_TEST_SUITE(anchor_chain_context_tests, RegtestSpvChainSetup)
-
-BOOST_AUTO_TEST_CASE(contextual_validate_anchor_validate_auth_and_create_best_anchor)
+BOOST_FIXTURE_TEST_CASE(contextual_validate_anchor_validate_auth_and_create_best_anchor, RegtestSpvChainSetup)
 {
     LOCK(cs_main);
 
@@ -1272,7 +1268,7 @@ BOOST_AUTO_TEST_CASE(contextual_validate_anchor_validate_auth_and_create_best_an
     BOOST_CHECK(panchorauths->ValidateAuth(chainedAuth));
 }
 
-BOOST_AUTO_TEST_CASE(awaiting_confirms_validate_and_revote)
+BOOST_FIXTURE_TEST_CASE(awaiting_confirms_validate_and_revote, RegtestSpvChainSetup)
 {
     LOCK(cs_main);
 
