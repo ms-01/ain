@@ -4,6 +4,7 @@
 
 #include <addrdb.h>
 #include <addrman.h>
+#include <banman.h>
 #include <clientversion.h>
 #include <test/setup_common.h>
 #include <string>
@@ -18,6 +19,7 @@
 #include <util/time.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -107,6 +109,20 @@ struct CConnmanTest : public CConnman {
     void TestRecordBytesRecv(uint64_t bytes) { RecordBytesRecv(bytes); }
     void TestRecordBytesSent(uint64_t bytes) { RecordBytesSent(bytes); }
     uint64_t TestCalculateKeyedNetGroup(const CAddress& ad) const { return CalculateKeyedNetGroup(ad); }
+    void TestDisconnectNodes() { DisconnectNodes(); }
+    void TestAddOneShot(const std::string& strDest) { AddOneShot(strDest); }
+    std::unique_ptr<Transport> TestCreateNodeTransport(NodeId id, bool inbound, bool use_v2) const
+    {
+        return CreateNodeTransport(id, inbound, use_v2);
+    }
+    void TestSetBanMan(BanMan* banman) { m_banman = banman; }
+    NodeId TestGetNewNodeId() { return GetNewNodeId(); }
+    size_t TestDisconnectedCount() const { return vNodesDisconnected.size(); }
+    size_t TestOneShotCount()
+    {
+        LOCK(cs_vOneShots);
+        return vOneShots.size();
+    }
 };
 
 BOOST_FIXTURE_TEST_SUITE(net_tests, BasicTestingSetup)
@@ -993,6 +1009,286 @@ BOOST_AUTO_TEST_CASE(cnode_receive_msg_bytes_and_push_message)
     std::vector<unsigned char> bad_magic = wire_bytes;
     bad_magic[0] ^= 0xff;
     BOOST_CHECK(!bad_magic_node.ReceiveMsgBytes(reinterpret_cast<const char*>(bad_magic.data()), bad_magic.size(), complete));
+}
+
+BOOST_AUTO_TEST_CASE(connman_anchor_peer_lifecycle_and_selection)
+{
+    CConnmanTest connman(0x2121, 0x3232);
+    auto banman = std::make_unique<BanMan>(GetDataDir() / "banlist_anchor_test.dat", nullptr, DEFAULT_MISBEHAVING_BANTIME);
+    connman.TestSetBanMan(banman.get());
+
+    const CAddress a1(LookupNumeric("192.0.2.1", 8555), NODE_NETWORK);
+    const CAddress a2(LookupNumeric("192.0.2.2", 8555), NODE_NETWORK);
+    const CAddress a3(LookupNumeric("192.0.2.3", 8555), NODE_NETWORK);
+
+    // Initially empty
+    BOOST_CHECK(!connman.HasAnchorPeers());
+    BOOST_CHECK(!connman.SelectNextAnchorPeer().IsValid());
+    BOOST_CHECK(!connman.IsAnchorPeer(a1));
+    BOOST_CHECK(!connman.RemoveAnchorPeer(a1));
+
+    // SetAnchorPeers truncates at MAX_BLOCK_RELAY_ONLY_ANCHORS (2)
+    connman.SetAnchorPeers({a1, a2, a3});
+    BOOST_CHECK(connman.HasAnchorPeers());
+    BOOST_CHECK_EQUAL(connman.GetAnchorPeers().size(), MAX_BLOCK_RELAY_ONLY_ANCHORS);
+    BOOST_CHECK(connman.IsAnchorPeer(a1));
+    BOOST_CHECK(connman.IsAnchorPeer(a2));
+    BOOST_CHECK(!connman.IsAnchorPeer(a3));
+
+    // AddAnchorPeer rejects duplicates and respects capacity limit
+    BOOST_CHECK(!connman.AddAnchorPeer(a1));
+    BOOST_CHECK(!connman.AddAnchorPeer(a3));
+
+    // Round-robin selection alternates between a1 and a2
+    const CAddress sel1 = connman.SelectNextAnchorPeer();
+    const CAddress sel2 = connman.SelectNextAnchorPeer();
+    BOOST_CHECK(sel1 == a1);
+    BOOST_CHECK(sel2 == a2);
+
+    // Backoff skips a1 until ClearAnchorBackoff
+    connman.MarkAnchorAttemptFailed(a1);
+    BOOST_CHECK_GT(connman.GetNextAnchorAttempt(a1), 0);
+    BOOST_CHECK_EQUAL(connman.GetNextAnchorAttempt(a2), 0);
+    BOOST_CHECK(connman.SelectNextAnchorPeer() == a2);
+    connman.ClearAnchorBackoff(a1);
+    BOOST_CHECK_EQUAL(connman.GetNextAnchorAttempt(a1), 0);
+
+    // Already-connected and banned anchor peers are skipped (and ReportAnchorSkipped deduplicates)
+    CNode connected_a1(501, NODE_NETWORK, 0, INVALID_SOCKET, a1, 1, 1, CAddress(), 0, a1.ToStringIPPort(), ConnectionType::BLOCK_RELAY);
+    connman.PushTestNode(&connected_a1);
+    banman->Ban(a2, BanReasonManuallyAdded);
+    BOOST_CHECK(!connman.SelectNextAnchorPeer().IsValid());
+    // Second call exercises deduplicated skip reporting
+    BOOST_CHECK(!connman.SelectNextAnchorPeer().IsValid());
+    connman.ClearTestNodes();
+    banman->Unban(a2);
+
+    // RemoveAnchorPeer and AddAnchorPeer with free slot
+    BOOST_CHECK(connman.RemoveAnchorPeer(a1));
+    BOOST_CHECK(!connman.IsAnchorPeer(a1));
+    BOOST_CHECK(connman.AddAnchorPeer(a3));
+    BOOST_CHECK(connman.IsAnchorPeer(a3));
+    BOOST_CHECK(connman.RemoveAnchorPeer(a2));
+    BOOST_CHECK(connman.RemoveAnchorPeer(a3));
+    BOOST_CHECK(!connman.HasAnchorPeers());
+
+    connman.TestSetBanMan(nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(v1_transport_and_create_node_transport_edges)
+{
+    V1Transport transport(301);
+    const auto info = transport.GetInfo();
+    BOOST_CHECK(info.transport_type == TransportProtocolType::V1);
+    BOOST_CHECK(!info.session_id.has_value());
+    BOOST_CHECK_EQUAL(transport.GetSendMemoryUsage(), 0U);
+
+    // SetMessageToSend succeeds when idle, fails when busy, and releases memory once drained
+    const CNetMsgMaker maker(PROTOCOL_VERSION);
+    auto msg1 = maker.Make(NetMsgType::PING, uint64_t{0x1234});
+    auto msg2 = maker.Make(NetMsgType::PING, uint64_t{0x5678});
+    BOOST_CHECK(transport.SetMessageToSend(msg1));
+    BOOST_CHECK_GT(transport.GetSendMemoryUsage(), 0U);
+    BOOST_CHECK(!transport.SetMessageToSend(msg2));
+
+    while (true) {
+        const auto [bytes, more, _] = transport.GetBytesToSend(false);
+        if (bytes.empty()) break;
+        transport.MarkBytesSent(bytes.size());
+    }
+    BOOST_CHECK_EQUAL(transport.GetSendMemoryUsage(), 0U);
+    BOOST_CHECK(transport.SetMessageToSend(msg2));
+
+    // Oversized message header (> MAX_PROTOCOL_MESSAGE_LENGTH) fails ReceivedBytes
+    V1Transport rx_oversized(302);
+    CMessageHeader big_hdr(Params().MessageStartPostAMK(), NetMsgType::PING, MAX_PROTOCOL_MESSAGE_LENGTH + 1);
+    std::vector<uint8_t> big_hdr_bytes;
+    CVectorWriter{SER_NETWORK, INIT_PROTO_VERSION, big_hdr_bytes, 0, big_hdr};
+    std::span<const uint8_t> big_span(big_hdr_bytes);
+    BOOST_CHECK(!rx_oversized.ReceivedBytes(big_span));
+
+    // Header with invalid command characters fails IsValid() -> reject_message = true
+    V1Transport rx_badcmd(303);
+    CMessageHeader bad_hdr(Params().MessageStartPostAMK(), "bad\x01cmd", 0);
+    uint256 empty_hash = Hash(std::vector<unsigned char>{}.begin(), std::vector<unsigned char>{}.end());
+    memcpy(bad_hdr.pchChecksum, empty_hash.begin(), CMessageHeader::CHECKSUM_SIZE);
+    std::vector<uint8_t> bad_hdr_bytes;
+    CVectorWriter{SER_NETWORK, INIT_PROTO_VERSION, bad_hdr_bytes, 0, bad_hdr};
+    std::span<const uint8_t> bad_span(bad_hdr_bytes);
+    BOOST_REQUIRE(rx_badcmd.ReceivedBytes(bad_span));
+    BOOST_REQUIRE(rx_badcmd.ReceivedMessageComplete());
+    bool reject = false;
+    (void)rx_badcmd.GetReceivedMessage(GetTimeMicros(), reject);
+    BOOST_CHECK(reject);
+
+    // CConnman::CreateNodeTransport creates V1 or V2 transport according to flag
+    CConnmanTest connman(0x4141, 0x4242);
+    auto t_v1 = connman.TestCreateNodeTransport(1, /*inbound=*/false, /*use_v2=*/false);
+    BOOST_REQUIRE(t_v1 != nullptr);
+    BOOST_CHECK(t_v1->GetInfo().transport_type == TransportProtocolType::V1);
+
+    auto t_v2_out = connman.TestCreateNodeTransport(2, /*inbound=*/false, /*use_v2=*/true);
+    BOOST_REQUIRE(t_v2_out != nullptr);
+    BOOST_CHECK(t_v2_out->GetInfo().transport_type == TransportProtocolType::V2);
+
+    auto t_v2_in = connman.TestCreateNodeTransport(3, /*inbound=*/true, /*use_v2=*/true);
+    BOOST_REQUIRE(t_v2_in != nullptr);
+    BOOST_CHECK(t_v2_in->GetInfo().transport_type == TransportProtocolType::DETECTING);
+}
+
+BOOST_AUTO_TEST_CASE(connman_send_buffer_disconnect_nodes_for_node_and_extra_outbound)
+{
+    struct DummyNetEvents final : public NetEventsInterface {
+        int finalized{0};
+        bool ProcessMessages(CNode*, std::atomic<bool>&) override { return true; }
+        bool SendMessages(CNode*) override { return true; }
+        void InitializeNode(CNode*) override {}
+        void FinalizeNode(NodeId, bool&) override { ++finalized; }
+    } dummy_events;
+
+    CConnmanTest connman(0x5151, 0x5252);
+    CConnman::Options opts;
+    opts.nMaxConnections = 125;
+    opts.nMaxOutboundFullRelay = 2;
+    opts.nMaxOutboundBlockRelay = 0;
+    opts.nMaxFeeler = 1;
+    opts.nSendBufferMaxSize = 64; // tiny buffer to deterministically trigger fPauseSend
+    opts.nReceiveFloodSize = 1 << 20;
+    opts.m_msgproc = &dummy_events;
+    connman.Init(opts);
+
+    // GetNewNodeId is monotonically increasing
+    const NodeId id1 = connman.TestGetNewNodeId();
+    const NodeId id2 = connman.TestGetNewNodeId();
+    BOOST_CHECK_GT(id2, id1);
+
+    // AddOneShot queues destination
+    connman.TestAddOneShot("192.0.2.99:8555");
+    BOOST_CHECK_EQUAL(connman.TestOneShotCount(), 1U);
+
+    // SetTryNewOutboundPeer / GetTryNewOutboundPeer
+    BOOST_CHECK(!connman.GetTryNewOutboundPeer());
+    connman.SetTryNewOutboundPeer(true);
+    BOOST_CHECK(connman.GetTryNewOutboundPeer());
+    connman.SetTryNewOutboundPeer(false);
+
+    // PushMessage beyond nSendBufferMaxSize sets fPauseSend
+    const CAddress addr1(LookupNumeric("192.0.2.11", 8555), NODE_NETWORK);
+    const CAddress addr2(LookupNumeric("192.0.2.12", 8555), NODE_NETWORK);
+    const CAddress addr3(LookupNumeric("192.0.2.13", 8555), NODE_NETWORK);
+
+    auto* n1 = new CNode(601, NODE_NETWORK, 0, INVALID_SOCKET, addr1, 1, 1, CAddress(), 0, "", ConnectionType::OUTBOUND_FULL_RELAY);
+    auto* n2 = new CNode(602, NODE_NETWORK, 0, INVALID_SOCKET, addr2, 2, 2, CAddress(), 0, "", ConnectionType::OUTBOUND_FULL_RELAY);
+    auto* n3 = new CNode(603, NODE_NETWORK, 0, INVALID_SOCKET, addr3, 3, 3, CAddress(), 0, "", ConnectionType::OUTBOUND_FULL_RELAY);
+    n1->AddRef();
+    n2->AddRef();
+    n3->AddRef();
+    n1->fSuccessfullyConnected = true;
+    n2->fSuccessfullyConnected = true;
+    n3->fSuccessfullyConnected = true;
+    n1->m_is_anchor_peer = true;
+    connman.AddAnchorPeer(addr1);
+    connman.PushTestNode(n1);
+    connman.PushTestNode(n2);
+    connman.PushTestNode(n3);
+
+    const CNetMsgMaker maker(PROTOCOL_VERSION);
+    std::vector<unsigned char> payload(128, 0x42);
+    connman.PushMessage(n1, maker.Make("testcmd", payload));
+    {
+        LOCK(n1->cs_vSend);
+        BOOST_CHECK(n1->fPauseSend);
+        BOOST_CHECK_GT(n1->nSendSize + n1->m_transport->GetSendMemoryUsage(), opts.nSendBufferMaxSize);
+    }
+
+    // GetExtraOutboundCount: 3 outbound full-relay peers vs max 2 -> 1 extra
+    BOOST_CHECK_EQUAL(connman.GetExtraOutboundCount(), 1);
+
+    // ForNode / ForEachNode / ForEachNodeThen
+    bool found_601 = connman.ForNode(601, [](CNode* p) { return p->GetId() == 601; });
+    bool found_999 = connman.ForNode(999, [](CNode*) { return true; });
+    BOOST_CHECK(found_601);
+    BOOST_CHECK(!found_999);
+    int visited = 0;
+    bool then_called = false;
+    connman.ForEachNodeThen([&](CNode*) { ++visited; }, [&]() { then_called = true; });
+    BOOST_CHECK_EQUAL(visited, 3);
+    BOOST_CHECK(then_called);
+
+    // DisconnectNodes removes fDisconnect node, records anchor backoff, and deletes when refcount == 0
+    n1->fDisconnect = true;
+    connman.TestDisconnectNodes();
+    BOOST_CHECK_EQUAL(connman.GetNodeCount(CConnman::CONNECTIONS_ALL), 2U);
+    BOOST_CHECK_EQUAL(connman.TestDisconnectedCount(), 0U);
+    BOOST_CHECK_GT(connman.GetNextAnchorAttempt(addr1), 0);
+
+    // Setting network inactive causes DisconnectNodes to drop all remaining nodes
+    connman.SetNetworkActive(false);
+    connman.TestDisconnectNodes();
+    BOOST_CHECK_EQUAL(connman.GetNodeCount(CConnman::CONNECTIONS_ALL), 0U);
+    BOOST_CHECK_EQUAL(connman.TestDisconnectedCount(), 0U);
+    BOOST_CHECK_EQUAL(dummy_events.finalized, 3);
+    connman.SetNetworkActive(true);
+}
+
+BOOST_AUTO_TEST_CASE(connman_addrman_wrappers_permissions_and_local_helpers)
+{
+    CConnmanTest connman(0x6161, 0x6262);
+    CConnman::Options opts;
+    opts.nMaxOutboundLimit = 0; // unlimited
+    opts.nMaxOutboundTimeframe = 86400;
+    connman.Init(opts);
+
+    // Unlimited outbound target (nMaxOutboundLimit == 0) never reaches limit
+    BOOST_CHECK_EQUAL(connman.GetOutboundTargetBytesLeft(), 0U);
+    BOOST_CHECK(!connman.OutboundTargetReached(false));
+    BOOST_CHECK(!connman.OutboundTargetReached(true));
+
+    // Historical block serving limit triggers before hard limit when remaining < MAX_BLOCK_SIZE
+    opts.nMaxOutboundLimit = 50000;
+    connman.Init(opts);
+    BOOST_CHECK(connman.OutboundTargetReached(true));
+    BOOST_CHECK(!connman.OutboundTargetReached(false));
+
+    // AddNewAddresses / GetAddressCount / SetServices / MarkAddressGood / GetAddresses (use routable IPs)
+    const CAddress src(LookupNumeric("252.5.1.1", 8555), NODE_NETWORK);
+    CAddress a1(LookupNumeric("250.7.1.1", 8555), NODE_NETWORK);
+    CAddress a2(LookupNumeric("250.7.2.2", 8555), NODE_NETWORK);
+    a1.nTime = static_cast<uint32_t>(GetAdjustedTime());
+    a2.nTime = static_cast<uint32_t>(GetAdjustedTime());
+    connman.AddNewAddresses({a1, a2}, src);
+    BOOST_CHECK_EQUAL(connman.GetAddressCount(), 2U);
+    connman.SetServices(a1, ServiceFlags(NODE_NETWORK | NODE_WITNESS));
+    connman.MarkAddressGood(a1);
+    const auto unsafe_addrs = connman.GetAddressesUnsafe(std::nullopt, 100, 100);
+    BOOST_CHECK(!unsafe_addrs.empty());
+
+    CNode requestor(701, NODE_NETWORK, 0, INVALID_SOCKET, src, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+    const auto cached1 = connman.GetAddresses(requestor);
+    const auto cached2 = connman.GetAddresses(requestor);
+    BOOST_CHECK_EQUAL(cached1.size(), cached2.size());
+
+    // NetPermissions / NetWhitelistPermissions / NetWhitebindPermissions parsing & ToStrings
+    NetWhitelistPermissions wl;
+    std::string err;
+    BOOST_CHECK(NetWhitelistPermissions::TryParse("bloomfilter,noban,forcerelay,relay,mempool@192.0.2.0/24", wl, err));
+    const auto flag_strs = NetPermissions::ToStrings(wl.m_flags);
+    BOOST_CHECK_GE(flag_strs.size(), 5U);
+    BOOST_CHECK(!NetWhitelistPermissions::TryParse("bogusflag@192.0.2.0/24", wl, err));
+    BOOST_CHECK(!NetWhitelistPermissions::TryParse("noban@not-a-subnet", wl, err));
+
+    NetWhitebindPermissions wb;
+    BOOST_CHECK(NetWhitebindPermissions::TryParse("noban@127.0.0.1:8555", wb, err));
+    BOOST_CHECK(!NetWhitebindPermissions::TryParse("noban@127.0.0.1", wb, err)); // missing port
+    BOOST_CHECK(!NetWhitebindPermissions::TryParse("invalidflag@127.0.0.1:8555", wb, err));
+
+    // SeenLocal / GetLocalAddress
+    const CService local_svc(UtilBuildAddress(2, 2, 2, 2), 8555);
+    BOOST_CHECK(AddLocal(local_svc, LOCAL_MANUAL));
+    BOOST_CHECK(SeenLocal(local_svc));
+    const CAddress local_addr = GetLocalAddress(&src, NODE_NETWORK);
+    BOOST_CHECK(local_addr.IsValid());
+    RemoveLocal(local_svc);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
