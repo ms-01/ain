@@ -179,3 +179,182 @@ impl Index for ResignMasternode {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ain_dftx::{
+        common::{CompactVec, Maybe},
+        masternode::{
+            CreateMasternode, ResignMasternode, UpdateMasternode, UpdateMasternodeAddress,
+            UpdateMasternodeData,
+        },
+    };
+    use bitcoin::{hashes::Hash, PubkeyHash};
+    use rust_decimal_macros::dec;
+
+    use super::get_operator_script;
+    use crate::{
+        indexer::{
+            test_helpers::{
+                make_block_ctx, make_coinbase_vin, make_ctx, make_tx, make_vout, TestServices,
+            },
+            Index,
+        },
+        storage::RepositoryOps,
+    };
+
+    #[test]
+    fn test_get_operator_script_variants() {
+        let pkh = PubkeyHash::from_byte_array([4u8; 20]);
+        assert!(get_operator_script(&pkh, 0x1).unwrap().is_p2pkh());
+        assert!(get_operator_script(&pkh, 0x4).unwrap().is_p2wpkh());
+        assert!(get_operator_script(&pkh, 0x9).is_err());
+    }
+
+    #[test]
+    fn test_masternode_create_update_resign_and_invalidate() {
+        let env = TestServices::new("mn");
+        let b1 = make_block_ctx(100, 1, 10_000);
+        let b2 = make_block_ctx(110, 2, 10_300);
+        let b3 = make_block_ctx(120, 3, 10_600);
+
+        // Missing owner address fails
+        let bad_tx = make_tx(
+            1,
+            vec![make_coinbase_vin()],
+            vec![
+                make_vout(0, 0.0, "6a", "nulldata", None),
+                make_vout(1, 20000.0, "0014aa", "witness_v0_keyhash", None),
+            ],
+        );
+        let bad_ctx = make_ctx(b1.clone(), bad_tx, 0);
+        let create_cmd = CreateMasternode {
+            operator_type: 0x1,
+            operator_pub_key_hash: PubkeyHash::from_byte_array([1u8; 20]),
+            timelock: Maybe(Some(260)),
+        };
+        assert!(create_cmd.clone().index(&env.services, &bad_ctx).is_err());
+
+        // Valid CreateMasternode
+        let tx1 = make_tx(
+            2,
+            vec![make_coinbase_vin()],
+            vec![
+                make_vout(0, 0.0, "6a", "nulldata", None),
+                make_vout(
+                    1,
+                    20000.0,
+                    "0014aa",
+                    "witness_v0_keyhash",
+                    Some(vec!["df1qowner1"]),
+                ),
+            ],
+        );
+        let ctx1 = make_ctx(b1.clone(), tx1.clone(), 0);
+        create_cmd.clone().index(&env.services, &ctx1).unwrap();
+
+        let mn = env.services.masternode.by_id.get(&tx1.txid).unwrap().unwrap();
+        assert_eq!(mn.owner_address, "df1qowner1");
+        assert_eq!(mn.collateral, dec!(20000));
+        assert_eq!(mn.timelock, 260);
+        assert!(env
+            .services
+            .masternode
+            .by_height
+            .get(&(100, tx1.txid))
+            .unwrap()
+            .is_some());
+        let stats = env.services.masternode.stats.get_latest().unwrap().unwrap();
+        assert_eq!(stats.stats.count, 1);
+        assert_eq!(stats.stats.tvl, dec!(20000));
+        assert_eq!(stats.stats.locked.get(&260).unwrap().count, 1);
+
+        // UpdateMasternode (owner + operator + unknown type)
+        let tx2 = make_tx(
+            3,
+            vec![make_coinbase_vin()],
+            vec![
+                make_vout(0, 0.0, "6a", "nulldata", None),
+                make_vout(
+                    1,
+                    0.0,
+                    "0014bb",
+                    "witness_v0_keyhash",
+                    Some(vec!["df1qowner2"]),
+                ),
+            ],
+        );
+        let ctx2 = make_ctx(b2, tx2, 0);
+        let new_op = PubkeyHash::from_byte_array([9u8; 20]);
+        let update_cmd = UpdateMasternode {
+            node_id: tx1.txid,
+            updates: CompactVec::from(vec![
+                UpdateMasternodeData {
+                    r#type: 0x1,
+                    address: UpdateMasternodeAddress {
+                        r#type: 0,
+                        address_pub_key_hash: None,
+                    },
+                },
+                UpdateMasternodeData {
+                    r#type: 0x2,
+                    address: UpdateMasternodeAddress {
+                        r#type: 0x4,
+                        address_pub_key_hash: Some(new_op),
+                    },
+                },
+                UpdateMasternodeData {
+                    r#type: 0x9,
+                    address: UpdateMasternodeAddress {
+                        r#type: 0,
+                        address_pub_key_hash: None,
+                    },
+                },
+            ]),
+        };
+        let orig_op = mn.operator_address.clone();
+        update_cmd.clone().index(&env.services, &ctx2).unwrap();
+        let updated = env.services.masternode.by_id.get(&tx1.txid).unwrap().unwrap();
+        assert_eq!(updated.owner_address, "df1qowner2");
+        assert_ne!(updated.operator_address, orig_op);
+        assert_eq!(updated.history.len(), 1);
+
+        // ResignMasternode
+        let tx3 = make_tx(4, vec![make_coinbase_vin()], vec![]);
+        let ctx3 = make_ctx(b3, tx3.clone(), 0);
+        let resign_cmd = ResignMasternode { node_id: tx1.txid };
+        resign_cmd.clone().index(&env.services, &ctx3).unwrap();
+        let resigned = env.services.masternode.by_id.get(&tx1.txid).unwrap().unwrap();
+        assert_eq!(resigned.resign_height, Some(120));
+        assert_eq!(resigned.resign_tx, Some(tx3.txid));
+
+        // Invalidate resign -> update -> create
+        resign_cmd.invalidate(&env.services, &ctx3).unwrap();
+        assert_eq!(
+            env.services
+                .masternode
+                .by_id
+                .get(&tx1.txid)
+                .unwrap()
+                .unwrap()
+                .resign_height,
+            None
+        );
+
+        update_cmd.invalidate(&env.services, &ctx2).unwrap();
+        let reverted = env.services.masternode.by_id.get(&tx1.txid).unwrap().unwrap();
+        assert_eq!(reverted.owner_address, "df1qowner1");
+        assert_eq!(reverted.operator_address, orig_op);
+        assert!(reverted.history.is_empty());
+
+        create_cmd.invalidate(&env.services, &ctx1).unwrap();
+        assert!(env.services.masternode.by_id.get(&tx1.txid).unwrap().is_none());
+        assert!(env
+            .services
+            .masternode
+            .by_height
+            .get(&(100, tx1.txid))
+            .unwrap()
+            .is_none());
+    }
+}

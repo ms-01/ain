@@ -229,3 +229,309 @@ fn format_headers(headers: &HeaderMap) -> serde_json::Value {
     }
     serde_json::Value::Object(map)
 }
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use defichain_rpc::{Auth, Client};
+    use serde_json::{json, Value};
+
+    use super::{stats::subsidy::BLOCK_SUBSIDY, AppContext};
+    use crate::{indexer::test_helpers::TestServices, network::Network};
+
+    pub(crate) type RpcHandler =
+        Arc<dyn Fn(&str, &Value) -> std::result::Result<Value, (i64, String)> + Send + Sync>;
+
+    pub(crate) struct MockApp {
+        pub(crate) _services: TestServices,
+        pub(crate) ctx: Arc<AppContext>,
+        stop: Arc<AtomicBool>,
+        addr: std::net::SocketAddr,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockApp {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl MockApp {
+        pub(crate) async fn new<F>(prefix: &str, network: Network, handler: F) -> Self
+        where
+            F: Fn(&str, &Value) -> std::result::Result<Value, (i64, String)>
+                + Send
+                + Sync
+                + 'static,
+        {
+            let handler: RpcHandler = Arc::new(handler);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut content_len = 0usize;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if line == "\r\n" || line == "\n" {
+                                    break;
+                                }
+                                let lower = line.to_ascii_lowercase();
+                                if let Some(val) = lower.strip_prefix("content-length:") {
+                                    content_len = val.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if content_len == 0 {
+                        continue;
+                    }
+                    let mut body_buf = vec![0u8; content_len];
+                    if reader.read_exact(&mut body_buf).is_err() {
+                        continue;
+                    }
+                    let req: Value = match serde_json::from_slice(&body_buf) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let params = req.get("params").cloned().unwrap_or(json!([]));
+                    let resp_json = match handler(method, &params) {
+                        Ok(result) => json!({
+                            "result": result,
+                            "error": null,
+                            "id": id,
+                        }),
+                        Err((code, message)) => json!({
+                            "result": null,
+                            "error": { "code": code, "message": message },
+                            "id": id,
+                        }),
+                    };
+                    let resp_body = format!("{}\n", serde_json::to_string(&resp_json).unwrap());
+                    let http_resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(http_resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+
+            let client = Arc::new(
+                Client::new(&format!("http://{addr}"), Auth::None)
+                    .await
+                    .unwrap(),
+            );
+            let test_services = TestServices::new(prefix);
+            let ctx = Arc::new(AppContext {
+                services: Arc::clone(&test_services.services),
+                client,
+                block_subsidy: BLOCK_SUBSIDY.get(&network).cloned().unwrap_or_default(),
+                network,
+            });
+
+            Self {
+                _services: test_services,
+                ctx,
+                stop,
+                addr,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    pub(crate) fn sample_token_json(symbol: &str, is_dat: bool, is_lps: bool) -> Value {
+        json!({
+            "symbol": symbol,
+            "symbolKey": symbol,
+            "name": symbol,
+            "decimal": 8,
+            "limit": 0,
+            "mintable": true,
+            "tradeable": true,
+            "isDAT": is_dat,
+            "isLPS": is_lps,
+            "finalized": false,
+            "isLoanToken": false,
+            "minted": 1000.0,
+            "creationTx": "0000000000000000000000000000000000000000000000000000000000000000",
+            "creationHeight": 1,
+            "destructionTx": "0000000000000000000000000000000000000000000000000000000000000000",
+            "destructionHeight": -1
+        })
+    }
+
+    pub(crate) fn sample_pool_pair_json(
+        symbol: &str,
+        id_a: &str,
+        id_b: &str,
+        res_a: f64,
+        res_b: f64,
+    ) -> Value {
+        json!({
+            "symbol": symbol,
+            "name": symbol,
+            "status": true,
+            "idTokenA": id_a,
+            "idTokenB": id_b,
+            "reserveA": res_a,
+            "reserveB": res_b,
+            "commission": 0.002,
+            "totalLiquidity": 1000.0,
+            "reserveA/reserveB": if res_b == 0.0 { 0.0 } else { res_a / res_b },
+            "reserveB/reserveA": if res_a == 0.0 { 0.0 } else { res_b / res_a },
+            "tradeEnabled": true,
+            "ownerAddress": "df1qowner",
+            "blockCommissionA": 0.0,
+            "blockCommissionB": 0.0,
+            "rewardPct": 0.1,
+            "rewardLoanPct": 0.0,
+            "creationTx": "0000000000000000000000000000000000000000000000000000000000000000",
+            "creationHeight": 10
+        })
+    }
+
+    pub(crate) struct TestRouterServer {
+        addr: std::net::SocketAddr,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for TestRouterServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    impl TestRouterServer {
+        pub(crate) async fn start(router: axum::Router) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            Self { addr, handle }
+        }
+
+        pub(crate) async fn get_json(&self, path: &str) -> (u16, Value) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                self.addr.port()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).await.unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let json_val: Value = serde_json::from_str(body.trim()).unwrap_or(Value::Null);
+            (status, json_val)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{HeaderMap, HeaderValue, Request, StatusCode},
+        middleware::from_fn,
+        response::IntoResponse,
+        routing::get,
+        Router,
+    };
+    use serde_json::json;
+
+    use super::{cors, format_headers, localhost_only, not_found, test_helpers::MockApp};
+    use crate::network::Network;
+
+    #[test]
+    fn test_format_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-test", HeaderValue::from_static("hello"));
+        let val = format_headers(&headers);
+        assert_eq!(val["x-test"], json!("hello"));
+    }
+
+    #[tokio::test]
+    async fn test_not_found_and_cors_and_localhost_only() {
+        let req = Request::builder().uri("/missing").body(Body::empty()).unwrap();
+        let resp = not_found(req).await.into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Test cors + localhost_only middleware over an ephemeral listener
+        let router = Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .layer(from_fn(localhost_only))
+            .layer(from_fn(cors));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // Connect with Host: 127.0.0.1:<port> -> allowed
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("GET /ok HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port()).as_bytes())
+            .await
+            .unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).await.unwrap();
+        assert!(buf.contains("200 OK"));
+        assert!(buf.contains("access-control-allow-origin: *"));
+
+        // Connect with non-localhost Host -> 403 Forbidden
+        let mut stream2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream2
+            .write_all(b"GET /ok HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf2 = String::new();
+        stream2.read_to_string(&mut buf2).await.unwrap();
+        assert!(buf2.contains("403 Forbidden"));
+
+        server.abort();
+
+        // Also smoke-test MockApp construction
+        let app = MockApp::new("api-smoke", Network::Regtest, |_, _| Ok(json!({}))).await;
+        assert_eq!(app.ctx.network, Network::Regtest);
+    }
+}

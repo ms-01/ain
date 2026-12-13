@@ -577,4 +577,180 @@ mod tests {
         assert_eq!(median_time, 1_700_000_000i64.to_be_bytes());
         assert_eq!(height, 42u32.to_be_bytes());
     }
+
+    #[tokio::test]
+    async fn test_prices_endpoints_end_to_end() {
+        use rust_decimal_macros::dec;
+        use serde_json::json;
+
+        use crate::{
+            api::test_helpers::MockApp,
+            indexer::test_helpers::make_block_ctx,
+            model::{
+                OraclePriceActive, OraclePriceActiveNext, OraclePriceActiveNextOracles,
+                OraclePriceAggregated, OraclePriceAggregatedInterval,
+                OraclePriceAggregatedIntervalAggregated,
+                OraclePriceAggregatedIntervalAggregatedOracles, OraclePriceFeed,
+                OracleTokenCurrency, PriceTicker,
+            },
+            network::Network,
+            storage::RepositoryOps,
+        };
+
+        let app = MockApp::new("prices-api", Network::Mainnet, |_, _| Ok(json!({}))).await;
+        let block = make_block_ctx(200, 1, 1_700_000_000);
+        let oracle_id = Txid::from_byte_array([7u8; 32]);
+        let txid = Txid::from_byte_array([8u8; 32]);
+
+        let agg = OraclePriceAggregated {
+            aggregated: OraclePriceActiveNext {
+                amount: dec!(50000_0000_0000),
+                weightage: dec!(30),
+                oracles: OraclePriceActiveNextOracles {
+                    active: dec!(3),
+                    total: 3,
+                },
+            },
+            block: block.clone(),
+        };
+        let sort_key = (
+            3i32.to_be_bytes(),
+            block.height.to_be_bytes(),
+            "BTC".to_string(),
+            "USD".to_string(),
+        );
+        app.ctx
+            .services
+            .price_ticker
+            .by_id
+            .put(&sort_key, &PriceTicker { price: agg.clone() })
+            .unwrap();
+        app.ctx
+            .services
+            .price_ticker
+            .by_key
+            .put(&("BTC".into(), "USD".into()), &sort_key)
+            .unwrap();
+        app.ctx
+            .services
+            .oracle_price_aggregated
+            .by_id
+            .put(
+                &(
+                    "BTC".into(),
+                    "USD".into(),
+                    block.median_time.to_be_bytes(),
+                    block.height.to_be_bytes(),
+                ),
+                &agg,
+            )
+            .unwrap();
+        app.ctx
+            .services
+            .oracle_price_active
+            .by_id
+            .put(
+                &("BTC".into(), "USD".into(), block.height.to_be_bytes()),
+                &OraclePriceActive {
+                    active: Some(agg.aggregated.clone()),
+                    next: Some(agg.aggregated.clone()),
+                    is_live: true,
+                    block: block.clone(),
+                },
+            )
+            .unwrap();
+        app.ctx
+            .services
+            .oracle_price_aggregated_interval
+            .by_id
+            .put(
+                &(
+                    "BTC".into(),
+                    "USD".into(),
+                    "900".into(),
+                    block.height.to_be_bytes(),
+                ),
+                &OraclePriceAggregatedInterval {
+                    aggregated: OraclePriceAggregatedIntervalAggregated {
+                        amount: dec!(50000),
+                        weightage: dec!(30),
+                        count: 2,
+                        oracles: OraclePriceAggregatedIntervalAggregatedOracles {
+                            active: dec!(3),
+                            total: 3,
+                        },
+                    },
+                    block: block.clone(),
+                },
+            )
+            .unwrap();
+        app.ctx
+            .services
+            .oracle_token_currency
+            .by_id
+            .put(
+                &("BTC".into(), "USD".into(), oracle_id),
+                &OracleTokenCurrency {
+                    weightage: 10,
+                    block: block.clone(),
+                },
+            )
+            .unwrap();
+        app.ctx
+            .services
+            .oracle_price_feed
+            .by_id
+            .put(
+                &(
+                    "BTC".into(),
+                    "USD".into(),
+                    oracle_id,
+                    block.height.to_be_bytes(),
+                    txid,
+                ),
+                &OraclePriceFeed {
+                    amount: 50000_0000_0000,
+                    time: 1_700_000_000,
+                    block,
+                },
+            )
+            .unwrap();
+
+        let srv = crate::api::test_helpers::TestRouterServer::start(router(Arc::clone(&app.ctx))).await;
+
+        let (st, listed) = srv.get_json("/?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["data"][0]["id"], "BTC-USD");
+        assert_eq!(listed["data"][0]["price"]["aggregated"]["amount"], "50000.00000000");
+
+        let (st, single) = srv.get_json("/BTC-USD").await;
+        assert_eq!(st, 200);
+        assert_eq!(single["data"]["id"], "BTC-USD");
+
+        let (st, missing) = srv.get_json("/ETH-USD").await;
+        assert_eq!(st, 200);
+        assert!(missing["data"].is_null());
+
+        let (st, feed) = srv.get_json("/BTC-USD/feed?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(feed["data"].as_array().unwrap().len(), 1);
+
+        let (st, active) = srv.get_json("/BTC-USD/feed/active?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(active["data"].as_array().unwrap().len(), 1);
+        assert_eq!(active["data"][0]["isLive"], true);
+
+        let (st, interval_res) = srv.get_json("/BTC-USD/feed/interval/900?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(interval_res["data"].as_array().unwrap().len(), 1);
+
+        let (st_bad, _) = srv.get_json("/BTC-USD/feed/interval/123?size=10").await;
+        assert_ne!(st_bad, 200);
+
+        let (st, oracles) = srv.get_json("/BTC-USD/oracles?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(oracles["data"].as_array().unwrap().len(), 1);
+        assert!(oracles["data"][0]["feed"].is_object());
+    }
 }

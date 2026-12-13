@@ -769,3 +769,396 @@ fn get_previous_oracle(
 
     Ok(previous)
 }
+
+#[cfg(test)]
+mod tests {
+    use ain_dftx::{
+        common::CompactVec,
+        oracles::{AppointOracle, RemoveOracle, SetOracleData, UpdateOracle},
+        price::{CurrencyPair, TokenAmount, TokenPrice},
+    };
+    use bitcoin::{hashes::Hash, ScriptBuf, Txid};
+    use rust_decimal_macros::dec;
+
+    use super::{
+        backward_aggregate_value, forward_aggregate_value, index_interval_mapper,
+        invalidate_oracle_interval, AGGREGATED_INTERVALS,
+    };
+    use crate::{
+        indexer::{
+            test_helpers::{make_block_ctx, make_coinbase_vin, make_ctx, make_tx, TestServices},
+            Index,
+        },
+        model::{
+            OracleIntervalSeconds, OraclePriceActiveNext, OraclePriceActiveNextOracles,
+            OraclePriceAggregated,
+        },
+        storage::RepositoryOps,
+    };
+
+    #[test]
+    fn test_forward_and_backward_aggregate_value() {
+        // count=1, last=100, new=200 => (100*1 + 200)/2 = 150
+        let fwd = forward_aggregate_value(dec!(100), dec!(200), dec!(1)).unwrap();
+        assert_eq!(fwd, dec!(150));
+
+        // backward with count=2, last=150, new=200 => (150*2 - 200)/1 = 100
+        let bwd = backward_aggregate_value(dec!(150), dec!(200), dec!(2)).unwrap();
+        assert_eq!(bwd, dec!(100));
+
+        // Division by zero returns error
+        assert!(backward_aggregate_value(dec!(100), dec!(100), dec!(1)).is_err());
+    }
+
+    #[test]
+    fn test_appoint_update_remove_oracle_lifecycle() {
+        let env = TestServices::new("oracle-crud");
+        let b1 = make_block_ctx(10, 1, 10_000);
+        let b2 = make_block_ctx(20, 2, 10_300);
+        let b3 = make_block_ctx(30, 3, 10_600);
+
+        let tx1 = make_tx(1, vec![make_coinbase_vin()], vec![]);
+        let oracle_id = tx1.txid;
+        let ctx1 = make_ctx(b1.clone(), tx1, 0);
+
+        let appoint = AppointOracle {
+            script: ScriptBuf::from_bytes(vec![0x00, 0x14, 1, 2, 3]),
+            weightage: 10,
+            price_feeds: CompactVec::from(vec![CurrencyPair {
+                token: "BTC".into(),
+                currency: "USD".into(),
+            }]),
+        };
+        appoint.clone().index(&env.services, &ctx1).unwrap();
+
+        assert_eq!(
+            env.services.oracle.by_id.get(&oracle_id).unwrap().unwrap().weightage,
+            10
+        );
+        assert!(env
+            .services
+            .oracle_token_currency
+            .by_id
+            .get(&("BTC".into(), "USD".into(), oracle_id))
+            .unwrap()
+            .is_some());
+
+        // UpdateOracle: change weightage and price feeds
+        let tx2 = make_tx(2, vec![make_coinbase_vin()], vec![]);
+        let ctx2 = make_ctx(b2.clone(), tx2, 0);
+        let update = UpdateOracle {
+            oracle_id,
+            script: ScriptBuf::from_bytes(vec![0x00, 0x14, 4, 5, 6]),
+            weightage: 20,
+            price_feeds: CompactVec::from(vec![CurrencyPair {
+                token: "ETH".into(),
+                currency: "USD".into(),
+            }]),
+        };
+        update.clone().index(&env.services, &ctx2).unwrap();
+        assert_eq!(
+            env.services.oracle.by_id.get(&oracle_id).unwrap().unwrap().weightage,
+            20
+        );
+        assert!(env
+            .services
+            .oracle_token_currency
+            .by_id
+            .get(&("ETH".into(), "USD".into(), oracle_id))
+            .unwrap()
+            .is_some());
+
+        // RemoveOracle
+        let tx3 = make_tx(3, vec![make_coinbase_vin()], vec![]);
+        let ctx3 = make_ctx(b3, tx3, 0);
+        let remove = RemoveOracle { oracle_id };
+        remove.clone().index(&env.services, &ctx3).unwrap();
+        assert!(env.services.oracle.by_id.get(&oracle_id).unwrap().is_none());
+        assert!(env
+            .services
+            .oracle_token_currency
+            .by_id
+            .get(&("ETH".into(), "USD".into(), oracle_id))
+            .unwrap()
+            .is_none());
+
+        // Invalidate RemoveOracle restores oracle & token_currency
+        remove.invalidate(&env.services, &ctx3).unwrap();
+        assert_eq!(
+            env.services.oracle.by_id.get(&oracle_id).unwrap().unwrap().weightage,
+            20
+        );
+        assert!(env
+            .services
+            .oracle_token_currency
+            .by_id
+            .get(&("ETH".into(), "USD".into(), oracle_id))
+            .unwrap()
+            .is_some());
+
+        // Invalidate UpdateOracle restores original appoint state
+        update.invalidate(&env.services, &ctx2).unwrap();
+        assert_eq!(
+            env.services.oracle.by_id.get(&oracle_id).unwrap().unwrap().weightage,
+            10
+        );
+        assert!(env
+            .services
+            .oracle_token_currency
+            .by_id
+            .get(&("BTC".into(), "USD".into(), oracle_id))
+            .unwrap()
+            .is_some());
+
+        // Invalidate AppointOracle removes oracle & history & token_currency
+        appoint.invalidate(&env.services, &ctx1).unwrap();
+        assert!(env.services.oracle.by_id.get(&oracle_id).unwrap().is_none());
+        assert!(env
+            .services
+            .oracle_history
+            .by_id
+            .get(&(oracle_id, 10))
+            .unwrap()
+            .is_none());
+
+        // Removing/invalidating unknown oracle returns error
+        let unknown = RemoveOracle {
+            oracle_id: Txid::from_byte_array([99u8; 32]),
+        };
+        assert!(unknown.clone().index(&env.services, &ctx3).is_err());
+        assert!(unknown.invalidate(&env.services, &ctx3).is_err());
+    }
+
+    #[test]
+    fn test_set_oracle_data_aggregation_intervals_and_invalidation() {
+        let env = TestServices::new("oracle-data");
+        let b1 = make_block_ctx(100, 1, 20_000);
+        let b2 = make_block_ctx(101, 2, 20_100); // within 15m bucket
+        let b3 = make_block_ctx(150, 3, 22_000); // > 15m bucket, new bucket
+
+        // Appoint 3 oracles: weight 10, weight 20, weight 0 (ignored)
+        let mut oracle_ids = Vec::new();
+        for (idx, weightage) in [(1u8, 10u8), (2u8, 20u8), (3u8, 0u8)] {
+            let tx = make_tx(idx, vec![make_coinbase_vin()], vec![]);
+            oracle_ids.push(tx.txid);
+            let ctx = make_ctx(b1.clone(), tx, 0);
+            AppointOracle {
+                script: ScriptBuf::from_bytes(vec![0x00, 0x14, idx]),
+                weightage,
+                price_feeds: CompactVec::from(vec![CurrencyPair {
+                    token: "BTC".into(),
+                    currency: "USD".into(),
+                }]),
+            }
+            .index(&env.services, &ctx)
+            .unwrap();
+        }
+
+        // Feed 1 from oracle 1 (weight 10, amount 100) at b1
+        let set1 = SetOracleData {
+            oracle_id: oracle_ids[0],
+            timestamp: 20_000,
+            token_prices: CompactVec::from(vec![TokenPrice {
+                token: "BTC".into(),
+                prices: CompactVec::from(vec![TokenAmount {
+                    currency: "USD".into(),
+                    amount: 100_0000_0000,
+                }]),
+            }]),
+        };
+        let ctx_s1 = make_ctx(b1.clone(), make_tx(10, vec![make_coinbase_vin()], vec![]), 0);
+        set1.clone().index(&env.services, &ctx_s1).unwrap();
+
+        let agg1 = env
+            .services
+            .oracle_price_aggregated
+            .by_id
+            .get(&(
+                "BTC".into(),
+                "USD".into(),
+                b1.median_time.to_be_bytes(),
+                b1.height.to_be_bytes(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(agg1.aggregated.amount, dec!(100_0000_0000));
+        assert_eq!(agg1.aggregated.weightage, dec!(10));
+        assert_eq!(agg1.aggregated.oracles.active, dec!(1));
+        assert_eq!(agg1.aggregated.oracles.total, 3);
+
+        // Price ticker updated
+        let sort_key = env
+            .services
+            .price_ticker
+            .by_key
+            .get(&("BTC".into(), "USD".into()))
+            .unwrap()
+            .unwrap();
+        assert!(env.services.price_ticker.by_id.get(&sort_key).unwrap().is_some());
+
+        // Feed 2 from oracle 2 (weight 20, amount 130) at b2 (same 15m bucket -> forward_aggregate)
+        let set2 = SetOracleData {
+            oracle_id: oracle_ids[1],
+            timestamp: 20_100,
+            token_prices: CompactVec::from(vec![TokenPrice {
+                token: "BTC".into(),
+                prices: CompactVec::from(vec![TokenAmount {
+                    currency: "USD".into(),
+                    amount: 130_0000_0000,
+                }]),
+            }]),
+        };
+        let ctx_s2 = make_ctx(b2.clone(), make_tx(11, vec![make_coinbase_vin()], vec![]), 0);
+        set2.clone().index(&env.services, &ctx_s2).unwrap();
+
+        let agg2 = env
+            .services
+            .oracle_price_aggregated
+            .by_id
+            .get(&(
+                "BTC".into(),
+                "USD".into(),
+                b2.median_time.to_be_bytes(),
+                b2.height.to_be_bytes(),
+            ))
+            .unwrap()
+            .unwrap();
+        // Weighted avg: (100*10 + 130*20) / 30 = 120
+        assert_eq!(agg2.aggregated.amount, dec!(120_0000_0000));
+        assert_eq!(agg2.aggregated.weightage, dec!(30));
+        assert_eq!(agg2.aggregated.oracles.active, dec!(2));
+
+        // 15m interval bucket now has count == 2
+        let interval_15m = (OracleIntervalSeconds::FifteenMinutes as u32).to_string();
+        let bucket = env
+            .services
+            .oracle_price_aggregated_interval
+            .by_id
+            .get(&("BTC".into(), "USD".into(), interval_15m.clone(), b1.height.to_be_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bucket.aggregated.count, 2);
+
+        // Feed 2b at b2b (still within 15m bucket -> count == 3) so invalidation exercises backward_aggregate_value
+        let b2b = make_block_ctx(102, 4, 20_200);
+        let set2b = SetOracleData {
+            oracle_id: oracle_ids[1],
+            timestamp: 20_200,
+            token_prices: CompactVec::from(vec![TokenPrice {
+                token: "BTC".into(),
+                prices: CompactVec::from(vec![TokenAmount {
+                    currency: "USD".into(),
+                    amount: 130_0000_0000,
+                }]),
+            }]),
+        };
+        let ctx_s2b = make_ctx(b2b.clone(), make_tx(12, vec![make_coinbase_vin()], vec![]), 0);
+        set2b.clone().index(&env.services, &ctx_s2b).unwrap();
+        let bucket_3 = env
+            .services
+            .oracle_price_aggregated_interval
+            .by_id
+            .get(&("BTC".into(), "USD".into(), interval_15m.clone(), b1.height.to_be_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bucket_3.aggregated.count, 3);
+
+        // Invalidate set2b (count 3 -> 2 via backward_aggregate_value)
+        set2b.invalidate(&env.services, &ctx_s2b).unwrap();
+        assert!(env
+            .services
+            .oracle_price_aggregated
+            .by_id
+            .get(&(
+                "BTC".into(),
+                "USD".into(),
+                b2b.median_time.to_be_bytes(),
+                b2b.height.to_be_bytes(),
+            ))
+            .unwrap()
+            .is_none());
+        let bucket_2 = env
+            .services
+            .oracle_price_aggregated_interval
+            .by_id
+            .get(&("BTC".into(), "USD".into(), interval_15m.clone(), b1.height.to_be_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bucket_2.aggregated.count, 2);
+
+        // Feed 3 at b3 (> 900s later) opens a new 15m bucket
+        let agg3 = OraclePriceAggregated {
+            aggregated: OraclePriceActiveNext {
+                amount: dec!(125_0000_0000),
+                weightage: dec!(30),
+                oracles: OraclePriceActiveNextOracles {
+                    active: dec!(2),
+                    total: 3,
+                },
+            },
+            block: b3.clone(),
+        };
+        index_interval_mapper(
+            &env.services,
+            &b3,
+            "BTC".into(),
+            "USD".into(),
+            &agg3,
+            OracleIntervalSeconds::FifteenMinutes as u32,
+        )
+        .unwrap();
+        let new_bucket = env
+            .services
+            .oracle_price_aggregated_interval
+            .by_id
+            .get(&("BTC".into(), "USD".into(), interval_15m.clone(), b3.height.to_be_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_bucket.aggregated.count, 1);
+
+        // Invalidate b3 bucket (count==1 -> deleted)
+        invalidate_oracle_interval(
+            &env.services,
+            &b3,
+            "BTC",
+            "USD",
+            &agg3,
+            OracleIntervalSeconds::FifteenMinutes as u32,
+        )
+        .unwrap();
+        assert!(env
+            .services
+            .oracle_price_aggregated_interval
+            .by_id
+            .get(&("BTC".into(), "USD".into(), interval_15m, b3.height.to_be_bytes()))
+            .unwrap()
+            .is_none());
+
+        // Invalidating missing interval returns NotFoundIndex error
+        assert!(invalidate_oracle_interval(
+            &env.services,
+            &b1,
+            "MISSING",
+            "USD",
+            &agg1,
+            OracleIntervalSeconds::FifteenMinutes as u32,
+        )
+        .is_err());
+
+        // Verify all AGGREGATED_INTERVALS buckets exist for b1
+        for interval in AGGREGATED_INTERVALS {
+            assert!(env
+                .services
+                .oracle_price_aggregated_interval
+                .by_id
+                .get(&(
+                    "BTC".into(),
+                    "USD".into(),
+                    interval.to_string(),
+                    b1.height.to_be_bytes(),
+                ))
+                .unwrap()
+                .is_some());
+        }
+    }
+}

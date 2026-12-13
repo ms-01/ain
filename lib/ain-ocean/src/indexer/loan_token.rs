@@ -219,3 +219,196 @@ pub fn perform_active_price_tick(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use ain_dftx::{loans::SetLoanToken, price::CurrencyPair};
+    use rust_decimal_macros::dec;
+
+    use super::{is_aggregate_valid, is_live, map_active_price, perform_active_price_tick};
+    use crate::{
+        indexer::{
+            test_helpers::{make_block_ctx, make_coinbase_vin, make_ctx, make_tx, TestServices},
+            Index,
+        },
+        model::{OraclePriceActiveNext, OraclePriceActiveNextOracles, OraclePriceAggregated},
+        storage::RepositoryOps,
+    };
+
+    fn make_next(amount: rust_decimal::Decimal, active: i32, weightage: i32) -> OraclePriceActiveNext {
+        OraclePriceActiveNext {
+            amount,
+            weightage: rust_decimal::Decimal::from(weightage),
+            oracles: OraclePriceActiveNextOracles {
+                active: rust_decimal::Decimal::from(active),
+                total: active,
+            },
+        }
+    }
+
+    #[test]
+    fn test_is_aggregate_valid_and_is_live() {
+        let block = make_block_ctx(100, 1, 10_000);
+        let valid = OraclePriceAggregated {
+            aggregated: make_next(dec!(100), 3, 30),
+            block: make_block_ctx(99, 1, 9_500),
+        };
+        assert!(is_aggregate_valid(&valid, &block));
+
+        // Stale (>= 3600s)
+        let stale = OraclePriceAggregated {
+            block: make_block_ctx(10, 1, 6_400),
+            ..valid.clone()
+        };
+        assert!(!is_aggregate_valid(&stale, &block));
+
+        // Too few active oracles
+        let low_oracles = OraclePriceAggregated {
+            aggregated: make_next(dec!(100), 1, 30),
+            ..valid.clone()
+        };
+        assert!(!is_aggregate_valid(&low_oracles, &block));
+
+        // Zero weightage
+        let zero_w = OraclePriceAggregated {
+            aggregated: make_next(dec!(100), 3, 0),
+            ..valid
+        };
+        assert!(!is_aggregate_valid(&zero_w, &block));
+
+        // is_live edge cases
+        assert!(!is_live(None, Some(make_next(dec!(100), 3, 30))));
+        assert!(!is_live(Some(make_next(dec!(100), 3, 30)), None));
+        assert!(!is_live(
+            Some(make_next(dec!(0), 3, 30)),
+            Some(make_next(dec!(100), 3, 30))
+        ));
+        assert!(!is_live(
+            Some(make_next(dec!(100), 3, 30)),
+            Some(make_next(dec!(-1), 3, 30))
+        ));
+        // >= 30% deviation is not live
+        assert!(!is_live(
+            Some(make_next(dec!(100), 3, 30)),
+            Some(make_next(dec!(130), 3, 30))
+        ));
+        // Within 30% is live
+        assert!(is_live(
+            Some(make_next(dec!(100), 3, 30)),
+            Some(make_next(dec!(115), 3, 30))
+        ));
+    }
+
+    #[test]
+    fn test_map_and_perform_active_price_tick_and_set_loan_token() {
+        let env = TestServices::new("loan-token");
+        let b1 = make_block_ctx(120, 1, 10_000);
+        let b2 = make_block_ctx(240, 2, 10_600);
+
+        // No aggregated price yet -> no-op
+        perform_active_price_tick(&env.services, ("DUSD".into(), "USD".into()), &b1).unwrap();
+        assert!(env
+            .services
+            .oracle_price_active
+            .by_id
+            .get(&("DUSD".into(), "USD".into(), b1.height.to_be_bytes()))
+            .unwrap()
+            .is_none());
+
+        // Seed aggregated price
+        let agg1 = OraclePriceAggregated {
+            aggregated: make_next(dec!(100), 3, 30),
+            block: b1.clone(),
+        };
+        env.services
+            .oracle_price_aggregated
+            .by_id
+            .put(
+                &(
+                    "DUSD".into(),
+                    "USD".into(),
+                    b1.median_time.to_be_bytes(),
+                    b1.height.to_be_bytes(),
+                ),
+                &agg1,
+            )
+            .unwrap();
+
+        // First tick via SetLoanToken::index: active=None, next=Some(100), is_live=false
+        let set_lt = SetLoanToken {
+            symbol: "DUSD".into(),
+            name: "Decentralized USD".into(),
+            currency_pair: CurrencyPair {
+                token: "DUSD".into(),
+                currency: "USD".into(),
+            },
+            mintable: true,
+            interest: 0,
+        };
+        let tx = make_tx(1, vec![make_coinbase_vin()], vec![]);
+        let ctx1 = make_ctx(b1.clone(), tx.clone(), 0);
+        set_lt.clone().index(&env.services, &ctx1).unwrap();
+
+        let p1 = env
+            .services
+            .oracle_price_active
+            .by_id
+            .get(&("DUSD".into(), "USD".into(), b1.height.to_be_bytes()))
+            .unwrap()
+            .unwrap();
+        assert!(p1.active.is_none());
+        assert_eq!(p1.next.as_ref().unwrap().amount, dec!(100));
+        assert!(!p1.is_live);
+
+        // Second tick: active becomes previous next (100), next=105 -> is_live=true
+        let agg2 = OraclePriceAggregated {
+            aggregated: make_next(dec!(105), 3, 30),
+            block: b2.clone(),
+        };
+        env.services
+            .oracle_price_aggregated
+            .by_id
+            .put(
+                &(
+                    "DUSD".into(),
+                    "USD".into(),
+                    b2.median_time.to_be_bytes(),
+                    b2.height.to_be_bytes(),
+                ),
+                &agg2,
+            )
+            .unwrap();
+        perform_active_price_tick(&env.services, ("DUSD".into(), "USD".into()), &b2).unwrap();
+        let p2 = env
+            .services
+            .oracle_price_active
+            .by_id
+            .get(&("DUSD".into(), "USD".into(), b2.height.to_be_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p2.active.as_ref().unwrap().amount, dec!(100));
+        assert_eq!(p2.next.as_ref().unwrap().amount, dec!(105));
+        assert!(p2.is_live);
+
+        // map_active_price when prev.next is None falls back to prev.active
+        let invalid_agg = OraclePriceAggregated {
+            aggregated: make_next(dec!(105), 1, 30),
+            block: b2.clone(),
+        };
+        let p3 = map_active_price(&b2, invalid_agg.clone(), Some(p2));
+        assert_eq!(p3.active.as_ref().unwrap().amount, dec!(105));
+        assert!(p3.next.is_none());
+        let p4 = map_active_price(&b2, invalid_agg, Some(p3));
+        assert_eq!(p4.active.as_ref().unwrap().amount, dec!(105));
+
+        // Invalidate SetLoanToken removes b1 entry
+        set_lt.invalidate(&env.services, &ctx1).unwrap();
+        assert!(env
+            .services
+            .oracle_price_active
+            .by_id
+            .get(&("DUSD".into(), "USD".into(), b1.height.to_be_bytes()))
+            .unwrap()
+            .is_none());
+    }
+}

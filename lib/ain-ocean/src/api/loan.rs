@@ -873,4 +873,258 @@ mod tests {
         assert_eq!(parsed.vault_id, vault_id);
         assert_eq!(parsed.height, 12345);
     }
+
+    #[tokio::test]
+    async fn test_loan_endpoints_and_mappers() {
+        use rust_decimal_macros::dec;
+        use serde_json::json;
+
+        use crate::{
+            api::{
+                cache::test_cache,
+                test_helpers::{sample_token_json, MockApp},
+            },
+            indexer::test_helpers::make_block_ctx,
+            model::{
+                OraclePriceActive, OraclePriceActiveNext, OraclePriceActiveNextOracles,
+                VaultAuctionBatchHistory,
+            },
+            network::Network,
+            storage::RepositoryOps,
+        };
+
+        let _cache_guard = test_cache::lock_and_clear().await;
+
+        let vault_txid = Txid::from_byte_array([0x11u8; 32]);
+        let vault_id_str = vault_txid.to_string();
+        let vault_id_for_mock = vault_id_str.clone();
+        let txid_hex = "00".repeat(32);
+
+        let app = MockApp::new("loan-api", Network::Mainnet, move |method, params| {
+            let arg0 = params.get(0).and_then(|v| v.as_str()).unwrap_or_default();
+            match method {
+                "listloanschemes" => Ok(json!([
+                    { "id": "LOAN150", "mincolratio": 150, "interestrate": 5.0 },
+                    { "id": "LOAN200", "mincolratio": 200, "interestrate": 2.0 }
+                ])),
+                "getloanscheme" => match arg0 {
+                    "LOAN150" => Ok(json!({ "id": "LOAN150", "mincolratio": 150, "interestrate": 5.0 })),
+                    _ => Err((-5, "Scheme not found".to_string())),
+                },
+                "listcollateraltokens" => Ok(json!([
+                    {
+                        "token": "LOANCOL",
+                        "factor": 1.0,
+                        "fixedIntervalPriceId": "LOANCOL/USD",
+                        "tokenId": "801"
+                    }
+                ])),
+                "getcollateraltoken" => match arg0 {
+                    "801" => Ok(json!({
+                        "token": "LOANCOL",
+                        "factor": 1.0,
+                        "fixedIntervalPriceId": "LOANCOL/USD",
+                        "tokenId": "801"
+                    })),
+                    _ => Err((-5, "Collateral not found".to_string())),
+                },
+                "listloantokens" => Ok(json!([
+                    {
+                        "token": { "802": sample_token_json("LOANDUSD", true, false) },
+                        "fixedIntervalPriceId": "LOANDUSD/USD",
+                        "interest": 1.5,
+                        "mintable": true
+                    }
+                ])),
+                "getloantoken" => match arg0 {
+                    "802" => Ok(json!({
+                        "token": { "802": sample_token_json("LOANDUSD", true, false) },
+                        "fixedIntervalPriceId": "LOANDUSD/USD",
+                        "interest": 1.5,
+                        "mintable": true
+                    })),
+                    _ => Err((-5, "Loan token not found".to_string())),
+                },
+                "gettoken" => match arg0 {
+                    "801" | "LOANCOL" => Ok(json!({ "801": sample_token_json("LOANCOL", true, false) })),
+                    "802" | "LOANDUSD" => Ok(json!({ "802": sample_token_json("LOANDUSD", true, false) })),
+                    _ => Err((-5, "Token not found".to_string())),
+                },
+                "listvaults" => Ok(json!([
+                    {
+                        "vaultId": vault_id_for_mock,
+                        "loanSchemeId": "LOAN150",
+                        "ownerAddress": "df1qowner",
+                        "state": "active",
+                        "collateralAmounts": ["10.00000000@LOANCOL"],
+                        "loanAmounts": ["5.00000000@LOANDUSD"],
+                        "interestAmounts": ["0.01000000@LOANDUSD"],
+                        "collateralValue": 1000.0,
+                        "loanValue": 500.0,
+                        "interestValue": 1.0,
+                        "informativeRatio": 200.0,
+                        "collateralRatio": 200
+                    },
+                    {
+                        "vaultId": vault_id_for_mock,
+                        "loanSchemeId": "LOAN150",
+                        "ownerAddress": "df1qowner",
+                        "state": "inLiquidation",
+                        "liquidationHeight": 1000,
+                        "liquidationPenalty": 5.0,
+                        "batchCount": 1,
+                        "batches": [
+                            {
+                                "index": 0,
+                                "collaterals": ["10.00000000@LOANCOL"],
+                                "loan": "5.00000000@LOANDUSD",
+                                "highestBid": {
+                                    "owner": "df1qbidder",
+                                    "amount": "5.50000000@LOANDUSD"
+                                }
+                            }
+                        ]
+                    }
+                ])),
+                "getvault" => match arg0 {
+                    "active_vault" => Ok(json!({
+                        "vaultId": vault_id_for_mock,
+                        "loanSchemeId": "LOAN150",
+                        "ownerAddress": "df1qowner",
+                        "state": "active",
+                        "collateralAmounts": ["10.00000000@LOANCOL"],
+                        "loanAmounts": [],
+                        "interestAmounts": [],
+                        "collateralValue": 1000.0,
+                        "loanValue": 0.0,
+                        "interestValue": 0.0,
+                        "informativeRatio": -1.0,
+                        "collateralRatio": -1
+                    })),
+                    _ => Err((-5, "Vault not found".to_string())),
+                },
+                "listauctions" => Ok(json!([
+                    {
+                        "vaultId": vault_id_for_mock,
+                        "loanSchemeId": "LOAN150",
+                        "ownerAddress": "df1qowner",
+                        "state": "inLiquidation",
+                        "liquidationHeight": 1000,
+                        "liquidationPenalty": 5.0,
+                        "batchCount": 1,
+                        "batches": [
+                            {
+                                "index": 0,
+                                "collaterals": ["10.00000000@LOANCOL"],
+                                "loan": "5.00000000@LOANDUSD"
+                            }
+                        ]
+                    }
+                ])),
+                _ => Ok(json!({ "txid": txid_hex })),
+            }
+        })
+        .await;
+
+        // Seed active price + auction bid history in DB
+        let block = make_block_ctx(990, 2, 1_700_000_000);
+        app.ctx
+            .services
+            .oracle_price_active
+            .by_id
+            .put(
+                &("LOANCOL".into(), "USD".into(), block.height.to_be_bytes()),
+                &OraclePriceActive {
+                    active: Some(OraclePriceActiveNext {
+                        amount: dec!(100_0000_0000),
+                        weightage: dec!(20),
+                        oracles: OraclePriceActiveNextOracles {
+                            active: dec!(2),
+                            total: 2,
+                        },
+                    }),
+                    next: None,
+                    is_live: false,
+                    block: block.clone(),
+                },
+            )
+            .unwrap();
+        let p2wpkh = ScriptBuf::from_bytes(vec![
+            0x00, 0x14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        ]);
+        let bid_txid = Txid::from_byte_array([0x22u8; 32]);
+        app.ctx
+            .services
+            .auction
+            .by_id
+            .put(
+                &(
+                    vault_txid,
+                    0u32.to_be_bytes(),
+                    block.height.to_be_bytes(),
+                    bid_txid,
+                ),
+                &VaultAuctionBatchHistory {
+                    from: p2wpkh,
+                    amount: 550_000_000,
+                    token_id: 802,
+                    block,
+                },
+            )
+            .unwrap();
+
+        let srv = crate::api::test_helpers::TestRouterServer::start(router(Arc::clone(&app.ctx))).await;
+
+        let (st, schemes) = srv.get_json("/schemes?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(schemes["data"].as_array().unwrap().len(), 2);
+
+        let (st, scheme) = srv.get_json("/schemes/LOAN150").await;
+        assert_eq!(st, 200);
+        assert_eq!(scheme["data"]["id"], "LOAN150");
+        let (st_miss, _) = srv.get_json("/schemes/MISSING").await;
+        assert_eq!(st_miss, 404);
+
+        let (st, cols) = srv.get_json("/collaterals?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(cols["data"].as_array().unwrap().len(), 1);
+        assert!(cols["data"][0]["activePrice"].is_object());
+
+        let (st, col) = srv.get_json("/collaterals/801").await;
+        assert_eq!(st, 200);
+        assert_eq!(col["data"]["tokenId"], "801");
+        let (st_miss, _) = srv.get_json("/collaterals/999").await;
+        assert_eq!(st_miss, 404);
+
+        let (st, lts) = srv.get_json("/tokens?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(lts["data"].as_array().unwrap().len(), 1);
+
+        let (st, lt) = srv.get_json("/tokens/802").await;
+        assert_eq!(st, 200);
+        assert_eq!(lt["data"]["interest"], "1.50");
+        let (st_miss, _) = srv.get_json("/tokens/999").await;
+        assert_eq!(st_miss, 404);
+
+        let (st, vaults) = srv.get_json("/vaults?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(vaults["data"].as_array().unwrap().len(), 2);
+
+        let (st, vault) = srv.get_json("/vaults/active_vault").await;
+        assert_eq!(st, 200);
+        assert_eq!(vault["data"]["loanScheme"]["id"], "LOAN150");
+        let (st_miss, _) = srv.get_json("/vaults/missing").await;
+        assert_eq!(st_miss, 404);
+
+        let (st, history) = srv
+            .get_json(&format!("/vaults/{vault_id_str}/auctions/1000/batches/0/history?size=10"))
+            .await;
+        assert_eq!(st, 200);
+        assert_eq!(history["data"].as_array().unwrap().len(), 1);
+
+        let (st, auctions) = srv.get_json("/auctions?size=10").await;
+        assert_eq!(st, 200);
+        assert_eq!(auctions["data"].as_array().unwrap().len(), 1);
+        assert_eq!(auctions["data"][0]["batches"][0]["froms"].as_array().unwrap().len(), 1);
+    }
 }

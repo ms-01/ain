@@ -18,3 +18,54 @@ pub fn index(
 pub fn invalidate(services: &Arc<Services>, txid: &Txid) -> Result<()> {
     services.result.delete(txid)
 }
+
+#[cfg(test)]
+mod tests {
+    use ain_dftx::custom_tx::CustomTxType;
+    use bitcoin::{hashes::Hash, Txid};
+
+    use super::{index, invalidate};
+    use crate::{
+        indexer::test_helpers::TestServices,
+        model::{PoolSwapResult, TxResult},
+        storage::RepositoryOps,
+    };
+
+    #[test]
+    fn test_tx_result_index_and_invalidate() {
+        let env = TestServices::new("tx-result");
+        let tx_hash = [7u8; 32];
+        let txid = Txid::from_byte_array(tx_hash);
+
+        let swap_res = PoolSwapResult {
+            to_amount: 500_000,
+            pool_id: 12,
+        };
+        let ptr = &swap_res as *const PoolSwapResult as usize;
+        index(&env.services, CustomTxType::PoolSwap as u8, tx_hash, ptr).unwrap();
+
+        match env.services.result.get(&txid).unwrap().unwrap() {
+            TxResult::PoolSwap(res) => {
+                assert_eq!(res.to_amount, 500_000);
+                assert_eq!(res.pool_id, 12);
+            }
+            _ => panic!("expected PoolSwap result"),
+        }
+
+        invalidate(&env.services, &txid).unwrap();
+        assert!(env.services.result.get(&txid).unwrap().is_none());
+
+        // Non-poolswap custom tx type stores TxResult::None
+        index(
+            &env.services,
+            CustomTxType::CreateMasternode as u8,
+            tx_hash,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            env.services.result.get(&txid).unwrap().unwrap(),
+            TxResult::None
+        ));
+    }
+}

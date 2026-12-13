@@ -427,3 +427,176 @@ impl PoolPairCache {
         *guard = None;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ain_dftx::{
+        common::{CompactVec, VarInt},
+        pool::{CompositeSwap, MaxPrice, PoolId, PoolSwap},
+        COIN,
+    };
+    use bitcoin::ScriptBuf;
+
+    use super::{
+        create_new_bucket, index_swap_aggregated, invalidate_swap_aggregated, PoolPairCache,
+        AGGREGATED_INTERVALS,
+    };
+    use crate::{
+        indexer::{
+            test_helpers::{make_block_ctx, make_coinbase_vin, make_ctx, make_tx, TestServices},
+            Index,
+        },
+        model::{self, PoolSwapResult, TxResult},
+        storage::RepositoryOps,
+    };
+
+    fn make_pool_swap(from_token: u64, to_token: u64, amount: i64) -> PoolSwap {
+        let max_price: MaxPrice = ain_dftx::deserialize(&[0u8; 16]).unwrap();
+        PoolSwap {
+            from_script: ScriptBuf::from_bytes(vec![0x00, 0x14, 1]),
+            from_token_id: VarInt(from_token),
+            from_amount: amount,
+            to_script: ScriptBuf::from_bytes(vec![0x00, 0x14, 2]),
+            to_token_id: VarInt(to_token),
+            max_price,
+        }
+    }
+
+    #[test]
+    fn test_pool_swap_aggregation_and_invalidation() {
+        let env = TestServices::new("poolswap");
+        let block = make_block_ctx(500, 5, 1_700_000_000);
+
+        // Create aggregated buckets for pool_id=7 across both intervals
+        for interval in AGGREGATED_INTERVALS {
+            let bucket = block.median_time - (block.median_time % interval as i64);
+            create_new_bucket(&env.services.pool_swap_aggregated, bucket, 7, interval, &block)
+                .unwrap();
+        }
+
+        // Index swap aggregated twice (2 + 1 = 3 DFI)
+        index_swap_aggregated(&env.services, 7, 0, 2 * COIN).unwrap();
+        index_swap_aggregated(&env.services, 7, 0, COIN).unwrap();
+        for interval in AGGREGATED_INTERVALS {
+            let agg = env
+                .services
+                .pool_swap_aggregated
+                .by_id
+                .get(&(7, interval, block.hash))
+                .unwrap()
+                .unwrap();
+            assert_eq!(agg.aggregated.amounts.get(&0).unwrap(), "3.00000000");
+        }
+
+        // Seed pool swap + TxResult::PoolSwap and invalidate PoolSwap (subtracts 2 DFI)
+        let tx = make_tx(1, vec![make_coinbase_vin()], vec![]);
+        let ctx = make_ctx(block.clone(), tx.clone(), 0);
+        let swap = make_pool_swap(0, 1, 2 * COIN);
+        env.services
+            .pool
+            .by_id
+            .put(
+                &(7, 500, 0),
+                &model::PoolSwap {
+                    txid: tx.txid,
+                    txno: 0,
+                    from_amount: 2 * COIN,
+                    from_token_id: 0,
+                    to_token_id: 1,
+                    to_amount: Some(5 * COIN),
+                    pool_id: 7,
+                    from: swap.from_script.clone(),
+                    to: swap.to_script.clone(),
+                    block: block.clone(),
+                },
+            )
+            .unwrap();
+        env.services
+            .result
+            .put(
+                &tx.txid,
+                &TxResult::PoolSwap(PoolSwapResult {
+                    to_amount: 5 * COIN,
+                    pool_id: 7,
+                }),
+            )
+            .unwrap();
+
+        swap.invalidate(&env.services, &ctx).unwrap();
+        assert!(env.services.pool.by_id.get(&(7, 500, 0)).unwrap().is_none());
+        assert!(env.services.result.get(&tx.txid).unwrap().is_none());
+        for interval in AGGREGATED_INTERVALS {
+            let agg = env
+                .services
+                .pool_swap_aggregated
+                .by_id
+                .get(&(7, interval, block.hash))
+                .unwrap()
+                .unwrap();
+            assert_eq!(agg.aggregated.amounts.get(&0).unwrap(), "1.00000000");
+        }
+
+        // Invalidate again without TxResult returns error
+        assert!(swap.invalidate(&env.services, &ctx).is_err());
+
+        // CompositeSwap::invalidate across multiple pools
+        for interval in AGGREGATED_INTERVALS {
+            let bucket = block.median_time - (block.median_time % interval as i64);
+            create_new_bucket(&env.services.pool_swap_aggregated, bucket, 8, interval, &block)
+                .unwrap();
+        }
+        index_swap_aggregated(&env.services, 8, 0, COIN).unwrap();
+        let tx2 = make_tx(2, vec![make_coinbase_vin()], vec![]);
+        let ctx2 = make_ctx(block.clone(), tx2.clone(), 1);
+        for pool_id in [7u32, 8u32] {
+            env.services
+                .pool
+                .by_id
+                .put(
+                    &(pool_id, 500, 1),
+                    &model::PoolSwap {
+                        txid: tx2.txid,
+                        txno: 1,
+                        from_amount: COIN,
+                        from_token_id: 0,
+                        to_token_id: 2,
+                        to_amount: None,
+                        pool_id,
+                        from: swap.from_script.clone(),
+                        to: swap.to_script.clone(),
+                        block: block.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        let comp = CompositeSwap {
+            pool_swap: make_pool_swap(0, 2, COIN),
+            pools: CompactVec::from(vec![PoolId { id: VarInt(7) }, PoolId { id: VarInt(8) }]),
+        };
+        comp.invalidate(&env.services, &ctx2).unwrap();
+        assert!(env.services.pool.by_id.get(&(7, 500, 1)).unwrap().is_none());
+        assert!(env.services.pool.by_id.get(&(8, 500, 1)).unwrap().is_none());
+        for pool_id in [7u32, 8u32] {
+            for interval in AGGREGATED_INTERVALS {
+                let agg = env
+                    .services
+                    .pool_swap_aggregated
+                    .by_id
+                    .get(&(pool_id, interval, block.hash))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(agg.aggregated.amounts.get(&0).unwrap(), "0.00000000");
+            }
+        }
+
+        // No-op when no bucket exists
+        index_swap_aggregated(&env.services, 999, 0, COIN).unwrap();
+        invalidate_swap_aggregated(&env.services, 999, 0, COIN).unwrap();
+
+        // PoolPairCache::invalidate clears cache
+        let cache = PoolPairCache::new();
+        *cache.cache.write() = Some(vec![]);
+        cache.invalidate();
+        assert!(cache.cache.read().is_none());
+    }
+}
