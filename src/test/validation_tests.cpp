@@ -6,11 +6,14 @@
 #include <consensus/merkle.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
+#include <dfi/govvariables/attributes.h>
+#include <dfi/masternodes.h>
 #include <init.h>
 #include <key.h>
 #include <net.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
+#include <script/standard.h>
 #include <streams.h>
 #include <txdb.h>
 #include <util/system.h>
@@ -660,6 +663,405 @@ BOOST_AUTO_TEST_CASE(format_mn_version_gate_init_error)
         const std::string msg = FormatMNVersionGateInitError(state);
         BOOST_CHECK(msg.find("flush-state-failed") != std::string::npos);
         BOOST_CHECK(msg.find("-reindex") != std::string::npos);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(block_subsidy_eunos_emission_reduction)
+{
+    const auto chainParams = CreateChainParams(CBaseChainParams::MAIN);
+    const Consensus::Params& consensus = chainParams->GetConsensus();
+
+    // Below Eunos height: baseBlockSubsidy
+    BOOST_CHECK_EQUAL(GetBlockSubsidy(0, consensus), consensus.baseBlockSubsidy);
+    BOOST_CHECK_EQUAL(GetBlockSubsidy(consensus.DF8EunosHeight - 1, consensus), consensus.baseBlockSubsidy);
+
+    // At Eunos height: newBaseBlockSubsidy
+    const CAmount eunosStart = GetBlockSubsidy(consensus.DF8EunosHeight, consensus);
+    BOOST_CHECK_EQUAL(eunosStart, consensus.newBaseBlockSubsidy);
+
+    // Within first reduction period: constant
+    BOOST_CHECK_EQUAL(GetBlockSubsidy(consensus.DF8EunosHeight + consensus.emissionReductionPeriod - 1, consensus),
+                      eunosStart);
+
+    // After 1 and 2 reduction periods: strictly decreasing
+    const CAmount after1 = GetBlockSubsidy(consensus.DF8EunosHeight + consensus.emissionReductionPeriod, consensus);
+    const CAmount after2 = GetBlockSubsidy(consensus.DF8EunosHeight + 2 * consensus.emissionReductionPeriod, consensus);
+    BOOST_CHECK(after1 > 0 && after1 < eunosStart);
+    BOOST_CHECK(after2 > 0 && after2 < after1);
+
+    // Far future height: decays to zero
+    const int farHeight = consensus.DF8EunosHeight + 2000 * consensus.emissionReductionPeriod;
+    BOOST_CHECK_EQUAL(GetBlockSubsidy(farHeight, consensus), 0);
+}
+
+BOOST_AUTO_TEST_CASE(check_block_error_branches)
+{
+    const auto chainParams = CreateChainParams(CBaseChainParams::REGTEST);
+    const Consensus::Params& consensus = chainParams->GetConsensus();
+
+    auto makeCoinbase = [](int height, CAmount value) {
+        CMutableTransaction cb;
+        cb.vin.resize(1);
+        cb.vin[0].prevout.SetNull();
+        cb.vin[0].scriptSig = CScript() << height << OP_0;
+        cb.vout.resize(1);
+        cb.vout[0].nValue = value;
+        cb.vout[0].scriptPubKey = CScript() << OP_TRUE;
+        return MakeTransactionRef(std::move(cb));
+    };
+
+    auto makeRegularTx = [](const uint256& prevHash, uint32_t idx, CAmount value) {
+        CMutableTransaction tx;
+        tx.vin.emplace_back(COutPoint(prevHash, idx), CScript() << OP_TRUE);
+        tx.vout.emplace_back(value, CScript() << OP_TRUE);
+        return MakeTransactionRef(std::move(tx));
+    };
+
+    // 1. Empty vtx -> bad-blk-length
+    {
+        CBlock block;
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        CValidationState state;
+        CheckContextState ctx;
+        BOOST_CHECK(!CheckBlock(block, state, consensus, ctx, /*fCheckPOS=*/false, 1, /*fCheckMerkleRoot=*/true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-blk-length");
+    }
+
+    // 2. First tx is not coinbase -> bad-cb-missing
+    {
+        CBlock block;
+        block.vtx.push_back(makeRegularTx(uint256S("01"), 0, 1000));
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        CValidationState state;
+        CheckContextState ctx;
+        BOOST_CHECK(!CheckBlock(block, state, consensus, ctx, /*fCheckPOS=*/false, 1, /*fCheckMerkleRoot=*/true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-missing");
+    }
+
+    // 3. Multiple coinbases -> bad-cb-multiple
+    {
+        CBlock block;
+        block.vtx.push_back(makeCoinbase(1, 50 * COIN));
+        block.vtx.push_back(makeCoinbase(2, 50 * COIN));
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        CValidationState state;
+        CheckContextState ctx;
+        BOOST_CHECK(!CheckBlock(block, state, consensus, ctx, /*fCheckPOS=*/false, 1, /*fCheckMerkleRoot=*/true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-multiple");
+    }
+
+    // 4. Duplicate transaction (CVE-2012-2459 merkle malleability) -> bad-txns-duplicate
+    {
+        CBlock block;
+        block.vtx.push_back(makeCoinbase(1, 50 * COIN));
+        block.vtx.push_back(makeRegularTx(uint256S("01"), 0, 1000));
+        auto dupTx = makeRegularTx(uint256S("02"), 0, 1000);
+        block.vtx.push_back(dupTx);
+        block.vtx.push_back(dupTx);
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        CValidationState state;
+        CheckContextState ctx;
+        BOOST_CHECK(!CheckBlock(block, state, consensus, ctx, /*fCheckPOS=*/false, 1, /*fCheckMerkleRoot=*/true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-duplicate");
+    }
+
+    // 5. Bad merkle root -> bad-txnmrklroot
+    {
+        CBlock block;
+        block.vtx.push_back(makeCoinbase(1, 50 * COIN));
+        block.hashMerkleRoot = uint256S("deadbeef");
+        CValidationState state;
+        CheckContextState ctx;
+        BOOST_CHECK(!CheckBlock(block, state, consensus, ctx, /*fCheckPOS=*/false, 1, /*fCheckMerkleRoot=*/true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txnmrklroot");
+    }
+
+    // 6. Invalid transaction inside block (negative output value) -> bad-txns-vout-negative
+    {
+        CBlock block;
+        block.vtx.push_back(makeCoinbase(1, 50 * COIN));
+        block.vtx.push_back(makeRegularTx(uint256S("03"), 0, -1));
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        CValidationState state;
+        CheckContextState ctx;
+        BOOST_CHECK(!CheckBlock(block, state, consensus, ctx, /*fCheckPOS=*/false, 1, /*fCheckMerkleRoot=*/true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-vout-negative");
+    }
+
+    // 7. Invalid PoS signature when fCheckPOS=true and fIsFakeNet=false -> high-hash
+    {
+        const bool prevFakeNet = fIsFakeNet;
+        fIsFakeNet = false;
+        struct FakeNetGuard {
+            bool prev;
+            ~FakeNetGuard() { fIsFakeNet = prev; }
+        } guard{prevFakeNet};
+
+        CBlock block;
+        block.vtx.push_back(makeCoinbase(1, 50 * COIN));
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+        CValidationState state;
+        CheckContextState ctx;
+        BOOST_CHECK(!CheckBlock(block, state, consensus, ctx, /*fCheckPOS=*/true, 1, /*fCheckMerkleRoot=*/true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "high-hash");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(apply_and_reverse_general_coinbase_tx)
+{
+    auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+    const Consensus::Params origConsensus = consensus;
+    struct ConsensusGuard {
+        Consensus::Params& ref;
+        Consensus::Params saved;
+        ~ConsensusGuard() { ref = saved; }
+    } guard{consensus, origConsensus};
+
+    consensus.DF1AMKHeight = 10;
+    consensus.DF8EunosHeight = 20;
+    consensus.DF11FortCanningHeight = 30;
+    consensus.DF20GrandCentralHeight = 40;
+    consensus.foundationShareScript = CScript() << OP_1 << OP_CHECKSIG;
+    consensus.foundationShareDFIP1 = 199 * COIN / 1000;
+    consensus.blockTokenRewardsLegacy.clear();
+    consensus.blockTokenRewardsLegacy.emplace(CommunityAccountType::IncentiveFunding, 10 * COIN / 50);
+    consensus.blockTokenRewardsLegacy.emplace(CommunityAccountType::AnchorReward, COIN / 10 / 50);
+    consensus.blockTokenRewards.clear();
+    consensus.blockTokenRewards.emplace(CommunityAccountType::IncentiveFunding, 2545);
+    consensus.blockTokenRewards.emplace(CommunityAccountType::AnchorReward, 2);
+    consensus.blockTokenRewards.emplace(CommunityAccountType::Loan, 2468);
+    consensus.blockTokenRewards.emplace(CommunityAccountType::Options, 988);
+    consensus.blockTokenRewards.emplace(CommunityAccountType::CommunityDevFunds, 491);
+    consensus.dist.community = 491;
+
+    const CScript minerScript = CScript() << OP_2 << OP_CHECKSIG;
+
+    auto makeCb = [&](const std::vector<CTxOut>& outs) {
+        CMutableTransaction mtx;
+        mtx.vin.resize(1);
+        mtx.vin[0].prevout.SetNull();
+        mtx.vin[0].scriptSig = CScript() << 1 << OP_0;
+        mtx.vout = outs;
+        return CTransaction(mtx);
+    };
+
+    // 1. Wrong token ID in coinbase -> bad-cb-wrong-tokens
+    {
+        CCustomCSView view(*pcustomcsview);
+        CTxOut badTokenOut(50 * COIN, minerScript, DCT_ID{1});
+        auto res = ApplyGeneralCoinbaseTx(view, makeCb({badTokenOut}), 5, 0, consensus);
+        BOOST_CHECK(!res);
+        BOOST_CHECK_EQUAL(res.code, 0u);
+    }
+
+    // 2. Pre-AMK: valid coinbase passes; over-subsidy fails
+    {
+        CCustomCSView view(*pcustomcsview);
+        const CAmount subsidy = GetBlockSubsidy(5, consensus);
+        const CAmount fees = 1000;
+        BOOST_CHECK(ApplyGeneralCoinbaseTx(view, makeCb({CTxOut(subsidy + fees, minerScript)}), 5, fees, consensus));
+        BOOST_CHECK(!ApplyGeneralCoinbaseTx(view, makeCb({CTxOut(subsidy + fees + 1, minerScript)}), 5, fees, consensus));
+    }
+
+    // 3. AMK height: missing foundation share fails, underpaid foundation share fails, valid passes and reverses
+    {
+        CCustomCSView view(*pcustomcsview);
+        const int h = 15;
+        const CAmount subsidy = GetBlockSubsidy(h, consensus);
+        const CAmount foundReward = subsidy * consensus.foundationShareDFIP1 / COIN;
+
+        // Missing foundation output
+        BOOST_CHECK(!ApplyGeneralCoinbaseTx(view, makeCb({CTxOut(subsidy, minerScript)}), h, 0, consensus));
+        // Underpaid foundation output
+        BOOST_CHECK(!ApplyGeneralCoinbaseTx(
+            view,
+            makeCb({CTxOut(foundReward - 1, consensus.foundationShareScript), CTxOut(1000, minerScript)}),
+            h,
+            0,
+            consensus));
+
+        // Valid AMK coinbase (only foundation + miner up to remaining after legacy non-UTXO community rewards)
+        CAmount nonUtxo = 0;
+        for (const auto& kv : consensus.blockTokenRewardsLegacy) {
+            nonUtxo += subsidy * kv.second / COIN;
+        }
+        const CAmount minerReward = subsidy - nonUtxo - foundReward;
+        const CAmount prevInc = view.GetCommunityBalance(CommunityAccountType::IncentiveFunding);
+        const CAmount prevAnc = view.GetCommunityBalance(CommunityAccountType::AnchorReward);
+
+        BOOST_CHECK(ApplyGeneralCoinbaseTx(
+            view,
+            makeCb({CTxOut(foundReward, consensus.foundationShareScript), CTxOut(minerReward, minerScript)}),
+            h,
+            0,
+            consensus));
+        BOOST_CHECK(view.GetCommunityBalance(CommunityAccountType::IncentiveFunding) > prevInc);
+        BOOST_CHECK(view.GetCommunityBalance(CommunityAccountType::AnchorReward) > prevAnc);
+
+        ReverseGeneralCoinbaseTx(view, h, consensus);
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::IncentiveFunding), prevInc);
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::AnchorReward), prevAnc);
+    }
+
+    // 4. Eunos height (below FortCanning): Loan & Options route to Unallocated, and reverse cleanly
+    {
+        CCustomCSView view(*pcustomcsview);
+        const int h = 25;
+        const CAmount subsidy = GetBlockSubsidy(h, consensus);
+        const CAmount foundReward = CalculateCoinbaseReward(subsidy, consensus.dist.community);
+        const CAmount prevUnalloc = view.GetCommunityBalance(CommunityAccountType::Unallocated);
+        const CAmount prevLoan = view.GetCommunityBalance(CommunityAccountType::Loan);
+
+        BOOST_CHECK(ApplyGeneralCoinbaseTx(
+            view,
+            makeCb({CTxOut(foundReward, consensus.foundationShareScript), CTxOut(1000, minerScript)}),
+            h,
+            0,
+            consensus));
+        const CAmount expectedUnallocDelta =
+            CalculateCoinbaseReward(subsidy, 2468) + CalculateCoinbaseReward(subsidy, 988);
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::Unallocated), prevUnalloc + expectedUnallocDelta);
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::Loan), prevLoan);
+
+        ReverseGeneralCoinbaseTx(view, h, consensus);
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::Unallocated), prevUnalloc);
+    }
+
+    // 5. FortCanning height (below GrandCentral): Loan routes to Loan, Options routes to Unallocated
+    {
+        CCustomCSView view(*pcustomcsview);
+        const int h = 35;
+        const CAmount subsidy = GetBlockSubsidy(h, consensus);
+        const CAmount foundReward = CalculateCoinbaseReward(subsidy, consensus.dist.community);
+        const CAmount prevLoan = view.GetCommunityBalance(CommunityAccountType::Loan);
+        const CAmount prevUnalloc = view.GetCommunityBalance(CommunityAccountType::Unallocated);
+
+        BOOST_CHECK(ApplyGeneralCoinbaseTx(
+            view,
+            makeCb({CTxOut(foundReward, consensus.foundationShareScript), CTxOut(1000, minerScript)}),
+            h,
+            0,
+            consensus));
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::Loan),
+                          prevLoan + CalculateCoinbaseReward(subsidy, 2468));
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::Unallocated),
+                          prevUnalloc + CalculateCoinbaseReward(subsidy, 988));
+
+        ReverseGeneralCoinbaseTx(view, h, consensus);
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::Loan), prevLoan);
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::Unallocated), prevUnalloc);
+    }
+
+    // 6. GrandCentral height: GovernanceEnabled=false -> CommunityDevFunds to foundationShareScript balance;
+    //    GovernanceEnabled=true -> CommunityDevFunds community balance; both reverse cleanly.
+    {
+        CCustomCSView view(*pcustomcsview);
+        const int h = 45;
+        const CAmount subsidy = GetBlockSubsidy(h, consensus);
+        const CAmount devFunds = CalculateCoinbaseReward(subsidy, 491);
+        const CAmount prevFoundBal = view.GetBalance(consensus.foundationShareScript, DCT_ID{0}).nValue;
+
+        BOOST_CHECK(ApplyGeneralCoinbaseTx(view, makeCb({CTxOut(1000, minerScript)}), h, 0, consensus));
+        BOOST_CHECK_EQUAL(view.GetBalance(consensus.foundationShareScript, DCT_ID{0}).nValue, prevFoundBal + devFunds);
+        ReverseGeneralCoinbaseTx(view, h, consensus);
+        BOOST_CHECK_EQUAL(view.GetBalance(consensus.foundationShareScript, DCT_ID{0}).nValue, prevFoundBal);
+
+        // Enable governance attribute
+        auto attrs = view.GetAttributes();
+        CDataStructureV0 govKey{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::GovernanceEnabled};
+        attrs->SetValue(govKey, true);
+        BOOST_CHECK(view.SetVariable(*attrs));
+
+        const CAmount prevDevBal = view.GetCommunityBalance(CommunityAccountType::CommunityDevFunds);
+        BOOST_CHECK(ApplyGeneralCoinbaseTx(view, makeCb({CTxOut(1000, minerScript)}), h, 0, consensus));
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::CommunityDevFunds), prevDevBal + devFunds);
+        ReverseGeneralCoinbaseTx(view, h, consensus);
+        BOOST_CHECK_EQUAL(view.GetCommunityBalance(CommunityAccountType::CommunityDevFunds), prevDevBal);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(header_tip_and_prune_helpers)
+{
+    // ParseHeaderTipMode
+    HeaderTipMode mode = HeaderTipMode::ANCHORED;
+    BOOST_CHECK(ParseHeaderTipMode("chainwork", mode));
+    BOOST_CHECK(mode == HeaderTipMode::CHAINWORK);
+    BOOST_CHECK(ParseHeaderTipMode("anchored", mode));
+    BOOST_CHECK(mode == HeaderTipMode::ANCHORED);
+    BOOST_CHECK(!ParseHeaderTipMode("invalid-mode", mode));
+
+    // GetUnanchoredHeaderAllowance
+    BOOST_CHECK_EQUAL(GetUnanchoredHeaderAllowance(0, 0, 100, 50, 200), 50);
+    BOOST_CHECK_EQUAL(GetUnanchoredHeaderAllowance(40, 0, 100, 50, 200), 10);
+    BOOST_CHECK_EQUAL(GetUnanchoredHeaderAllowance(0, 190, 100, 50, 200), 10);
+    BOOST_CHECK_EQUAL(GetUnanchoredHeaderAllowance(50, 0, 100, 50, 200), 0);
+    BOOST_CHECK_EQUAL(GetUnanchoredHeaderAllowance(0, 0, 100, -1, -1), 100);
+    BOOST_CHECK_EQUAL(GetUnanchoredHeaderAllowance(0, 0, 0, 50, 200), 0);
+
+    // GetLastPrunableHeight
+    std::unordered_map<std::string, PruneLockInfo> locks;
+    std::string limiting;
+    BOOST_CHECK_EQUAL(GetLastPrunableHeight(locks, 500, &limiting), 500);
+    BOOST_CHECK(limiting.empty());
+    locks["txindex"] = PruneLockInfo{300};
+    locks["blockfilter"] = PruneLockInfo{200};
+    // GetLastPrunableHeight applies a safety buffer below the minimum prune lock height
+    BOOST_CHECK_EQUAL(GetLastPrunableHeight(locks, 500, &limiting), 189);
+    BOOST_CHECK_EQUAL(limiting, "blockfilter");
+    locks["zero"] = PruneLockInfo{0};
+    BOOST_CHECK_EQUAL(GetLastPrunableHeight(locks, 500, &limiting), 1);
+
+    // GetAnchoredHeight & IsBetterHeaderTip
+    uint256 h0 = uint256S("01");
+    uint256 h1 = uint256S("02");
+    uint256 h2 = uint256S("03");
+    uint256 hFork = uint256S("04");
+    CBlockIndex b0, b1, b2, bFork;
+    b0.phashBlock = &h0; b0.nHeight = 0; b0.nChainWork = 10; b0.nStatus = BLOCK_VALID_SCRIPTS;
+    b1.phashBlock = &h1; b1.pprev = &b0; b1.nHeight = 1; b1.nChainWork = 20; b1.nStatus = BLOCK_VALID_SCRIPTS;
+    b2.phashBlock = &h2; b2.pprev = &b1; b2.nHeight = 2; b2.nChainWork = 30; b2.nStatus = BLOCK_VALID_TREE;
+    bFork.phashBlock = &hFork; bFork.pprev = &b0; bFork.nHeight = 1; bFork.nChainWork = 50; bFork.nStatus = BLOCK_VALID_TREE;
+
+    BOOST_CHECK_EQUAL(GetAnchoredHeight(nullptr, &b1), 0);
+    BOOST_CHECK_EQUAL(GetAnchoredHeight(&b2, &b1), 1);
+    BOOST_CHECK_EQUAL(GetAnchoredHeight(&bFork, &b1), 0);
+
+    // In ANCHORED mode, b2 (anchored at 1) beats bFork (anchored at 0) despite lower chainwork
+    BOOST_CHECK(IsBetterHeaderTip(&b2, &bFork, &b1, HeaderTipMode::ANCHORED));
+    BOOST_CHECK(!IsBetterHeaderTip(&bFork, &b2, &b1, HeaderTipMode::ANCHORED));
+
+    // In CHAINWORK mode, bFork (work=50) beats b2 (work=30)
+    BOOST_CHECK(IsBetterHeaderTip(&bFork, &b2, &b1, HeaderTipMode::CHAINWORK));
+    BOOST_CHECK(!IsBetterHeaderTip(&b2, &bFork, &b1, HeaderTipMode::CHAINWORK));
+    BOOST_CHECK(IsBetterHeaderTip(&b1, nullptr, &b1, HeaderTipMode::ANCHORED));
+    BOOST_CHECK(!IsBetterHeaderTip(nullptr, &b1, &b1, HeaderTipMode::ANCHORED));
+}
+
+BOOST_AUTO_TEST_CASE(check_burn_spend_paths)
+{
+    CCoinsView dummyView;
+    CCoinsViewCache coins(&dummyView);
+
+    const uint256 normalTxid = uint256S("1111");
+    const uint256 burnTxid = uint256S("2222");
+
+    coins.AddCoin(COutPoint(normalTxid, 0), Coin(CTxOut(10 * COIN, CScript() << OP_TRUE), 1, false), false);
+    coins.AddCoin(COutPoint(burnTxid, 0), Coin(CTxOut(10 * COIN, Params().GetConsensus().burnAddress), 1, false), false);
+
+    // Spending a normal output is allowed
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(COutPoint(normalTxid, 0));
+        mtx.vout.emplace_back(9 * COIN, CScript() << OP_TRUE);
+        BOOST_CHECK(CheckBurnSpend(CTransaction(mtx), coins));
+    }
+
+    // Spending from the burn address is forbidden
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(COutPoint(burnTxid, 0));
+        mtx.vout.emplace_back(9 * COIN, CScript() << OP_TRUE);
+        BOOST_CHECK(!CheckBurnSpend(CTransaction(mtx), coins));
     }
 }
 

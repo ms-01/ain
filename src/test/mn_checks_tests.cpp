@@ -18,6 +18,7 @@
 #include <script/standard.h>
 #include <streams.h>
 #include <test/setup_common.h>
+#include <txmempool.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
@@ -485,6 +486,570 @@ BOOST_AUTO_TEST_CASE(mn_checks_oracle_price_feed_and_vault_price_valid) {
     fip.priceRecord[1] = 100000 * COIN;  // 100% deviation > max deviation
     BOOST_REQUIRE(mnview.SetFixedIntervalPrice(fip).ok);
     BOOST_CHECK(!IsVaultPriceValid(mnview, vaultId, height));
+}
+
+BOOST_AUTO_TEST_CASE(mn_checks_transfer_domain_config_and_members) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+
+    // 1. TransferDomainConfig::Default / SetToAttributesIfNotExists / From
+    const auto defCfg = TransferDomainConfig::Default();
+    BOOST_CHECK(defCfg.dvmToEvmEnabled);
+    BOOST_CHECK(defCfg.evmToDvmEnabled);
+    BOOST_CHECK(defCfg.dvmToEvmNativeTokenEnabled);
+    BOOST_CHECK(defCfg.evmToDvmNativeTokenEnabled);
+    BOOST_CHECK(!defCfg.dvmToEvmDatEnabled);
+    BOOST_CHECK(!defCfg.evmToDvmDatEnabled);
+
+    auto attrs = mnview.GetAttributes();
+    // Pre-set one key to ensure SetToAttributesIfNotExists preserves existing entries
+    const CDataStructureV0 dvmEnabledKey{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::TransferEnabled};
+    attrs->SetValue(dvmEnabledKey, false);
+    defCfg.SetToAttributesIfNotExists(*attrs);
+    BOOST_CHECK(!attrs->GetValue(dvmEnabledKey, true));
+
+    // Flip DAT enabled and persist to mnview
+    const CDataStructureV0 dvmDatKey{AttributeTypes::Transfer, TransferIDs::DVMToEVM, TransferKeys::DATEnabled};
+    const CDataStructureV0 evmDatKey{AttributeTypes::Transfer, TransferIDs::EVMToDVM, TransferKeys::DATEnabled};
+    attrs->SetValue(dvmDatKey, true);
+    attrs->SetValue(evmDatKey, true);
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+    const auto loadedCfg = TransferDomainConfig::From(mnview);
+    BOOST_CHECK(!loadedCfg.dvmToEvmEnabled);
+    BOOST_CHECK(loadedCfg.evmToDvmEnabled);
+    BOOST_CHECK(loadedCfg.dvmToEvmDatEnabled);
+    BOOST_CHECK(loadedCfg.evmToDvmDatEnabled);
+
+    // 2. GetFoundationMembers: default -> consensus.foundationMembers
+    const auto defaultFoundation = GetFoundationMembers(mnview);
+    BOOST_CHECK(defaultFoundation == Params().GetConsensus().foundationMembers);
+
+    // Enable GovFoundation with empty db members -> still returns consensus members
+    const CDataStructureV0 govFoundFeature{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::GovFoundation};
+    const CDataStructureV0 foundMembersKey{AttributeTypes::Param, ParamIDs::Foundation, DFIPKeys::Members};
+    attrs->SetValue(govFoundFeature, true);
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+    BOOST_CHECK(GetFoundationMembers(mnview) == Params().GetConsensus().foundationMembers);
+
+    // Set non-empty db foundation members -> overrides consensus list
+    const CScript memberA = MakeCheckScript(0x51);
+    const CScript memberB = MakeCheckScript(0x52);
+    attrs->SetValue(foundMembersKey, std::set<CScript>{memberA, memberB});
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+    const auto customFoundation = GetFoundationMembers(mnview);
+    BOOST_CHECK_EQUAL(customFoundation.size(), 2u);
+    BOOST_CHECK_EQUAL(customFoundation.count(memberA), 1u);
+    BOOST_CHECK_EQUAL(customFoundation.count(memberB), 1u);
+
+    // 3. GetGovernanceMembers: default empty, populated when CommunityGovernance enabled
+    BOOST_CHECK(GetGovernanceMembers(mnview).empty());
+    const CDataStructureV0 commGovFeature{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::CommunityGovernance};
+    const CDataStructureV0 govMembersKey{AttributeTypes::Param, ParamIDs::GovernanceParam, DFIPKeys::Members};
+    attrs->SetValue(commGovFeature, true);
+    attrs->SetValue(govMembersKey, std::set<CScript>{memberA});
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+    const auto govMembers = GetGovernanceMembers(mnview);
+    BOOST_CHECK_EQUAL(govMembers.size(), 1u);
+    BOOST_CHECK_EQUAL(govMembers.count(memberA), 1u);
+}
+
+BOOST_AUTO_TEST_CASE(mn_checks_mempool_custom_tx_create_and_metadata_parse) {
+    LOCK(cs_main);
+    const Consensus::Params& consensus = Params().GetConsensus();
+
+    // 1. customTypeToMessage + CustomMetadataParse across types & malformed inputs
+    {
+        Consensus::Params localConsensus = consensus;
+        localConsensus.DF1AMKHeight = 1;
+
+        CCustomTxMessage noneMsg = customTypeToMessage(CustomTxType::None);
+        BOOST_CHECK(CustomMetadataParse(100, localConsensus, {}, noneMsg).ok);
+
+        // Truncated metadata for CreateMasternode -> parse error
+        CCustomTxMessage mnMsg = customTypeToMessage(CustomTxType::CreateMasternode);
+        BOOST_CHECK(!CustomMetadataParse(100, localConsensus, {0x01}, mnMsg).ok);
+
+        // Trailing garbage bytes after valid payload -> parse error
+        CAccountToAccountMessage a2a;
+        a2a.from = MakeCheckScript(0x61);
+        a2a.to[MakeCheckScript(0x62)] = CBalances{{{DCT_ID{0}, COIN}}};
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << a2a;
+        std::vector<unsigned char> validMeta(ss.begin(), ss.end());
+        CCustomTxMessage a2aMsg = customTypeToMessage(CustomTxType::AccountToAccount);
+        BOOST_CHECK(CustomMetadataParse(100, localConsensus, validMeta, a2aMsg).ok);
+
+        validMeta.push_back(0xDE);
+        BOOST_CHECK(!CustomMetadataParse(100, localConsensus, validMeta, a2aMsg).ok);
+
+        // Exercise customTypeToMessage dispatch for diverse CustomTxType values
+        for (CustomTxType t : {CustomTxType::ResignMasternode,
+                               CustomTxType::UpdateMasternode,
+                               CustomTxType::CreateToken,
+                               CustomTxType::MintToken,
+                               CustomTxType::BurnToken,
+                               CustomTxType::CreatePoolPair,
+                               CustomTxType::PoolSwap,
+                               CustomTxType::PoolSwapV2,
+                               CustomTxType::SetGovVariable,
+                               CustomTxType::SetGovVariableHeight,
+                               CustomTxType::AppointOracle,
+                               CustomTxType::UpdateVault,
+                               CustomTxType::TakeLoan,
+                               CustomTxType::PaybackLoan,
+                               CustomTxType::ICXCreateOrder,
+                               CustomTxType::CreateCfp,
+                               CustomTxType::Vote,
+                               CustomTxType::EvmTx,
+                               CustomTxType::TransferDomain}) {
+            CCustomTxMessage msg = customTypeToMessage(t);
+            // Empty buffer should fail deserialization for all structured messages
+            BOOST_CHECK(!CustomMetadataParse(1000, consensus, {}, msg).ok);
+        }
+    }
+
+    // 2. IsMempooledCustomTxCreate
+    CTxMemPool pool;
+    const auto addToPool = [&](const CMutableTransaction& mtx) {
+        const CTransactionRef txRef = MakeTransactionRef(mtx);
+        LockPoints lp;
+        CTxMemPoolEntry entry(txRef, 0, 0, 1, false, 1, lp);
+        LOCK(pool.cs);
+        pool.addUnchecked(entry);
+        return txRef->GetHash();
+    };
+
+    // Missing txid -> false
+    BOOST_CHECK(!IsMempooledCustomTxCreate(pool, NextCheckTx(), 100));
+
+    // CreateMasternode -> true
+    {
+        CMutableTransaction mtx;
+        mtx.vout.emplace_back(0, BuildDfTxRawScript(CustomTxType::CreateMasternode, {0x01}));
+        const uint256 txid = addToPool(mtx);
+        BOOST_CHECK(IsMempooledCustomTxCreate(pool, txid, 100));
+    }
+
+    // CreateToken -> true
+    {
+        CMutableTransaction mtx;
+        mtx.vout.emplace_back(0, BuildDfTxRawScript(CustomTxType::CreateToken, {0x01}));
+        const uint256 txid = addToPool(mtx);
+        BOOST_CHECK(IsMempooledCustomTxCreate(pool, txid, 100));
+    }
+
+    // AccountToAccount -> false
+    {
+        CMutableTransaction mtx;
+        mtx.vout.emplace_back(0, BuildDfTxRawScript(CustomTxType::AccountToAccount, {0x01}));
+        const uint256 txid = addToPool(mtx);
+        BOOST_CHECK(!IsMempooledCustomTxCreate(pool, txid, 100));
+    }
+
+    // UpdateTokenAny with newCollateralAddress -> true; without -> false; malformed -> false
+    {
+        CUpdateTokenMessage updWithColl;
+        updWithColl.tokenTx = NextCheckTx();
+        updWithColl.newCollateralAddress = true;
+        CMutableTransaction mtx1;
+        mtx1.vout.emplace_back(0, BuildDfTxScript(CustomTxType::UpdateTokenAny, updWithColl));
+        BOOST_CHECK(IsMempooledCustomTxCreate(pool, addToPool(mtx1), consensus.DF22MetachainHeight + 10));
+
+        CUpdateTokenMessage updNoColl;
+        updNoColl.tokenTx = NextCheckTx();
+        updNoColl.newCollateralAddress = false;
+        CMutableTransaction mtx2;
+        mtx2.vout.emplace_back(0, BuildDfTxScript(CustomTxType::UpdateTokenAny, updNoColl));
+        BOOST_CHECK(!IsMempooledCustomTxCreate(pool, addToPool(mtx2), consensus.DF22MetachainHeight + 10));
+
+        CMutableTransaction mtxBad;
+        mtxBad.vout.emplace_back(0, BuildDfTxRawScript(CustomTxType::UpdateTokenAny, {0x01}));
+        BOOST_CHECK(!IsMempooledCustomTxCreate(pool, addToPool(mtxBad), consensus.DF22MetachainHeight + 10));
+    }
+
+    // 3. ShouldReturnNonFatalError: returns false for regular tx at height 0
+    {
+        CMutableTransaction mtx;
+        mtx.vout.emplace_back(COIN, MakeCheckScript(0x64));
+        const CTransaction tx(mtx);
+        BOOST_CHECK(!ShouldReturnNonFatalError(tx, 0));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(mn_checks_anchor_reward_full_paths) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF1AMKHeight = 100;
+    consensus.DF6DakotaHeight = 500;
+    consensus.DF22MetachainHeight = 1000;
+
+    CKey signerKey;
+    signerKey.MakeNewKey(true);
+    const CKeyID signerId = signerKey.GetPubKey().GetID();
+    const CAnchorData::CTeam team{signerId};
+    const CScript rewardScript = GetScriptForDestination(PKHash(signerId));
+
+    // 1. ApplyAnchorRewardTx pre-AMK (height 50)
+    {
+        CAnchorFinalizationMessage finMsg;
+        finMsg.btcTxHash = NextCheckTx();
+        finMsg.anchorHeight = 100;
+        finMsg.prevAnchorHeight = 40;
+        finMsg.rewardKeyID = signerId;
+        finMsg.rewardKeyType = PKHashType;
+        finMsg.currentTeam = team;
+        finMsg.nextTeam = mnview.CalcNextTeam(50, uint256());
+
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(signerKey.SignCompact(finMsg.GetSignHash(), sig));
+        finMsg.sigs.push_back(sig);
+
+        mnview.SetTeam(team);
+
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << finMsg;
+        const std::vector<unsigned char> meta(ss.begin(), ss.end());
+
+        const CAmount maxSub = GetAnchorSubsidy(100, 40, consensus);
+
+        // Overpaying fails
+        CMutableTransaction overpayMtx;
+        overpayMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+        overpayMtx.vout.emplace_back(maxSub + 1, rewardScript);
+        auto resOver = ApplyAnchorRewardTx(mnview, CTransaction(overpayMtx), 50, uint256(), meta, consensus);
+        BOOST_CHECK(!resOver.ok);
+        BOOST_CHECK(resOver.msg.find("pays too much") != std::string::npos);
+
+        // Wrong destination fails
+        CMutableTransaction wrongDestMtx;
+        wrongDestMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+        wrongDestMtx.vout.emplace_back(maxSub, MakeCheckScript(0x71));
+        auto resDest = ApplyAnchorRewardTx(mnview, CTransaction(wrongDestMtx), 50, uint256(), meta, consensus);
+        BOOST_CHECK(!resDest.ok);
+        BOOST_CHECK(resDest.msg.find("destination") != std::string::npos);
+
+        // Valid pre-AMK succeeds and updates FoundationsDebt
+        CMutableTransaction okMtx;
+        okMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+        okMtx.vout.emplace_back(maxSub, rewardScript);
+        const CAmount prevDebt = mnview.GetFoundationsDebt();
+        auto resOk = ApplyAnchorRewardTx(mnview, CTransaction(okMtx), 50, uint256(), meta, consensus);
+        BOOST_REQUIRE_MESSAGE(resOk.ok, resOk.msg);
+        BOOST_CHECK(*resOk.val == finMsg.btcTxHash);
+        BOOST_CHECK_EQUAL(mnview.GetFoundationsDebt(), prevDebt + maxSub);
+    }
+
+    // 2. ApplyAnchorRewardTx post-AMK (height 200 < DF6)
+    {
+        CAnchorFinalizationMessage finMsg;
+        finMsg.btcTxHash = NextCheckTx();
+        finMsg.anchorHeight = 150;
+        finMsg.prevAnchorHeight = 100;
+        finMsg.rewardKeyID = signerId;
+        finMsg.rewardKeyType = PKHashType;
+        finMsg.currentTeam = team;
+        finMsg.nextTeam = mnview.CalcNextTeam(200, uint256());
+
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(signerKey.SignCompact(finMsg.GetSignHash(), sig));
+        finMsg.sigs.push_back(sig);
+
+        mnview.SetTeam(team);
+        mnview.SetCommunityBalance(CommunityAccountType::AnchorReward, 25 * COIN);
+
+        CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+        ss << finMsg;
+        const std::vector<unsigned char> meta(ss.begin(), ss.end());
+
+        // Wrong token fails
+        CMutableTransaction wrongTokMtx;
+        wrongTokMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+        wrongTokMtx.vout.emplace_back(25 * COIN, rewardScript, DCT_ID{1});
+        auto resTok = ApplyAnchorRewardTx(mnview, CTransaction(wrongTokMtx), 200, uint256(), meta, consensus);
+        BOOST_CHECK(!resTok.ok);
+        BOOST_CHECK(resTok.msg.find("Defi coins") != std::string::npos);
+
+        // Wrong amount fails
+        CMutableTransaction wrongAmtMtx;
+        wrongAmtMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+        wrongAmtMtx.vout.emplace_back(10 * COIN, rewardScript);
+        auto resAmt = ApplyAnchorRewardTx(mnview, CTransaction(wrongAmtMtx), 200, uint256(), meta, consensus);
+        BOOST_CHECK(!resAmt.ok);
+        BOOST_CHECK(resAmt.msg.find("wrong amount") != std::string::npos);
+
+        // Wrong currentTeam fails
+        mnview.SetTeam({});
+        CMutableTransaction okMtx;
+        okMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+        okMtx.vout.emplace_back(25 * COIN, rewardScript);
+        auto resCurTeam = ApplyAnchorRewardTx(mnview, CTransaction(okMtx), 200, uint256(), meta, consensus);
+        BOOST_CHECK(!resCurTeam.ok);
+        BOOST_CHECK(resCurTeam.msg.find("current team") != std::string::npos);
+
+        // Valid post-AMK succeeds and resets AnchorReward balance
+        mnview.SetTeam(team);
+        auto resOk = ApplyAnchorRewardTx(mnview, CTransaction(okMtx), 200, uint256(), meta, consensus);
+        BOOST_REQUIRE_MESSAGE(resOk.ok, resOk.msg);
+        BOOST_CHECK_EQUAL(mnview.GetCommunityBalance(CommunityAccountType::AnchorReward), 0);
+    }
+
+    // 3. ApplyAnchorRewardTxPlus (height >= DF6): chain mismatch, amount mismatch, dest mismatch, and valid paths
+    {
+        const int teamInterval = Params().GetConsensus().mn.anchoringTeamChange;
+        const int confirmTeamHeight = ((Params().GetConsensus().DF6DakotaHeight / teamInterval) + 1) * teamInterval;
+        const int rewardHeight = confirmTeamHeight + 1;
+        consensus.DF6DakotaHeight = confirmTeamHeight;
+        consensus.DF22MetachainHeight = rewardHeight + 100;
+
+        pcustomcsview->SetAnchorTeams(team, team, confirmTeamHeight);
+        mnview.SetAnchorTeams(team, team, confirmTeamHeight);
+        mnview.SetCommunityBalance(CommunityAccountType::AnchorReward, 12 * COIN);
+
+        const auto makeSignedPlus = [&](uint32_t anchorH, const uint256& blockHash) {
+            CAnchorFinalizationMessagePlus fm;
+            fm.btcTxHash = NextCheckTx();
+            fm.anchorHeight = anchorH;
+            fm.prevAnchorHeight = 0;
+            fm.rewardKeyID = signerId;
+            fm.rewardKeyType = PKHashType;
+            fm.dfiBlockHash = blockHash;
+            fm.btcTxHeight = 700000;
+            std::vector<unsigned char> sig;
+            BOOST_REQUIRE(signerKey.SignCompact(fm.GetSignHash(), sig));
+            fm.sigs.push_back(sig);
+            CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
+            ss << fm;
+            return std::make_pair(fm, std::vector<unsigned char>(ss.begin(), ss.end()));
+        };
+
+        CMutableTransaction okMtx;
+        okMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+        okMtx.vout.emplace_back(12 * COIN, rewardScript);
+
+        // anchorHeight beyond active chain tip fails
+        {
+            auto [fm, meta] = makeSignedPlus(static_cast<uint32_t>(::ChainActive().Height() + 50), uint256S("01"));
+            auto res = ApplyAnchorRewardTxPlus(mnview, CTransaction(okMtx), rewardHeight, meta, consensus);
+            BOOST_CHECK(!res.ok);
+            BOOST_CHECK(res.msg.find("does not contain block height") != std::string::npos);
+        }
+
+        // dfiBlockHash mismatch at height 0 fails
+        {
+            auto [fm, meta] = makeSignedPlus(0, uint256S("deadbeef"));
+            auto res = ApplyAnchorRewardTxPlus(mnview, CTransaction(okMtx), rewardHeight, meta, consensus);
+            BOOST_CHECK(!res.ok);
+            BOOST_CHECK(res.msg.find("blockchain mismatch") != std::string::npos);
+        }
+
+        // Valid height 0 & genesis hash, wrong amount fails
+        const uint256 genesisHash = ::ChainActive()[0]->GetBlockHash();
+        {
+            auto [fm, meta] = makeSignedPlus(0, genesisHash);
+            CMutableTransaction badAmtMtx;
+            badAmtMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+            badAmtMtx.vout.emplace_back(5 * COIN, rewardScript);
+            auto res = ApplyAnchorRewardTxPlus(mnview, CTransaction(badAmtMtx), rewardHeight, meta, consensus);
+            BOOST_CHECK(!res.ok);
+            BOOST_CHECK(res.msg.find("wrong amount") != std::string::npos);
+        }
+
+        // Valid height 0 & genesis hash, wrong destination fails
+        {
+            auto [fm, meta] = makeSignedPlus(0, genesisHash);
+            CMutableTransaction badDestMtx;
+            badDestMtx.vout.emplace_back(0, CScript() << OP_RETURN);
+            badDestMtx.vout.emplace_back(12 * COIN, MakeCheckScript(0x72));
+            auto res = ApplyAnchorRewardTxPlus(mnview, CTransaction(badDestMtx), rewardHeight, meta, consensus);
+            BOOST_CHECK(!res.ok);
+            BOOST_CHECK(res.msg.find("destination") != std::string::npos);
+        }
+
+        // Valid ApplyAnchorRewardTxPlus succeeds, resets AnchorReward and records reward
+        {
+            auto [fm, meta] = makeSignedPlus(0, genesisHash);
+            const CTransaction okTx(okMtx);
+            auto res = ApplyAnchorRewardTxPlus(mnview, okTx, rewardHeight, meta, consensus);
+            BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+            BOOST_CHECK(*res.val == fm.btcTxHash);
+            BOOST_CHECK_EQUAL(mnview.GetCommunityBalance(CommunityAccountType::AnchorReward), 0);
+            BOOST_CHECK(mnview.GetRewardForAnchor(fm.btcTxHash).has_value());
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(mn_checks_pool_swap_paths_execute_and_swap_to_dfi_dusd) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF11FortCanningHeight = 100;
+    consensus.DF14FortCanningHillHeight = 200;
+    consensus.DF20GrandCentralHeight = 300;
+
+    const CScript alice = MakeCheckScript(0x81);
+    const CScript bob = MakeCheckScript(0x82);
+
+    const DCT_ID dfiId{0};
+    const DCT_ID dusdId = CreateCheckToken(mnview, "DUSD");
+    const DCT_ID btcId = CreateCheckToken(mnview, "BTC");
+    const DCT_ID ethId = CreateCheckToken(mnview, "ETH");
+    const DCT_ID orphanId = CreateCheckToken(mnview, "ORPH");
+
+    const auto makePool = [&](DCT_ID tokA, DCT_ID tokB, const std::string& sym, CAmount resA, CAmount resB) {
+        const DCT_ID poolTokId = CreateCheckToken(mnview, sym);
+        CPoolPair pool;
+        pool.idTokenA = tokA;
+        pool.idTokenB = tokB;
+        pool.commission = 200000;  // 0.2%
+        pool.ownerAddress = alice;
+        pool.status = true;
+        pool.creationTx = NextCheckTx();
+        pool.creationHeight = 1;
+        BOOST_REQUIRE(mnview.SetPoolPair(poolTokId, 1, pool).ok);
+        pool.reserveA = resA;
+        pool.reserveB = resB;
+        pool.totalLiquidity = 1000 * COIN;
+        BOOST_REQUIRE(mnview.SetPoolPair(poolTokId, 1, pool).ok);
+        return poolTokId;
+    };
+
+    const DCT_ID poolDfiDusd = makePool(dfiId, dusdId, "DFI-DUSD", 10000 * COIN, 10000 * COIN);
+    const DCT_ID poolDusdBtc = makePool(dusdId, btcId, "DUSD-BTC", 10000 * COIN, 10000 * COIN);
+    const DCT_ID poolBtcEth = makePool(btcId, ethId, "BTC-ETH", 10000 * COIN, 10000 * COIN);
+
+    // 1. CalculatePoolPaths: orphan -> empty; direct 1-hop; 2-hop common pair; 3-hop bridge
+    {
+        CPoolSwapMessage msg;
+        msg.from = alice;
+        msg.to = bob;
+        msg.amountFrom = 10 * COIN;
+        msg.maxPrice = PoolPrice::getMaxValid();
+
+        msg.idTokenFrom = dfiId;
+        msg.idTokenTo = orphanId;
+        BOOST_CHECK(CPoolSwap(msg, 400).CalculatePoolPaths(mnview).empty());
+
+        msg.idTokenTo = dusdId;
+        auto directPaths = CPoolSwap(msg, 400).CalculatePoolPaths(mnview);
+        BOOST_CHECK(std::find(directPaths.begin(), directPaths.end(), std::vector<DCT_ID>{poolDfiDusd}) !=
+                    directPaths.end());
+
+        msg.idTokenTo = btcId;
+        auto twoHop = CPoolSwap(msg, 400).CalculatePoolPaths(mnview);
+        BOOST_CHECK(std::find(twoHop.begin(), twoHop.end(), std::vector<DCT_ID>{poolDfiDusd, poolDusdBtc}) !=
+                    twoHop.end());
+
+        msg.idTokenTo = ethId;
+        auto threeHop = CPoolSwap(msg, 400).CalculatePoolPaths(mnview);
+        BOOST_CHECK(std::find(threeHop.begin(),
+                              threeHop.end(),
+                              std::vector<DCT_ID>{poolDfiDusd, poolDusdBtc, poolBtcEth}) != threeHop.end());
+    }
+
+    // 2. ExecuteSwap error branches & testOnly / real execution with DEX fees & stats
+    {
+        CPoolSwapMessage msg;
+        msg.from = alice;
+        msg.to = bob;
+        msg.idTokenFrom = dfiId;
+        msg.idTokenTo = btcId;
+        msg.amountFrom = 0;
+        msg.maxPrice = PoolPrice::getMaxValid();
+
+        // amountFrom <= 0
+        BOOST_CHECK(!CPoolSwap(msg, 400).ExecuteSwap(mnview, {poolDfiDusd, poolDusdBtc}, consensus).ok);
+
+        // Too many pool IDs (> MAX_POOL_SWAPS) post-DF14
+        msg.amountFrom = 10 * COIN;
+        std::vector<DCT_ID> tooMany(MAX_POOL_SWAPS + 1, poolDfiDusd);
+        BOOST_CHECK(!CPoolSwap(msg, 400).ExecuteSwap(mnview, tooMany, consensus).ok);
+
+        // Missing pool ID
+        BOOST_CHECK(!CPoolSwap(msg, 400).ExecuteSwap(mnview, {DCT_ID{9999}}, consensus).ok);
+
+        // Final swap pool does not contain idTokenTo
+        BOOST_CHECK(!CPoolSwap(msg, 400).ExecuteSwap(mnview, {poolDfiDusd}, consensus).ok);
+
+        // Locked token blocks swap
+        auto attrs = mnview.GetAttributes();
+        const CDataStructureV0 lockDusd{AttributeTypes::Locks, ParamIDs::TokenID, dusdId.v};
+        attrs->SetValue(lockDusd, true);
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+        BOOST_CHECK(!CPoolSwap(msg, 400).ExecuteSwap(mnview, {poolDfiDusd, poolDusdBtc}, consensus).ok);
+        attrs->SetValue(lockDusd, false);
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+        // testOnly=true succeeds without requiring alice balance
+        CPoolSwap testSwap(msg, 400);
+        auto resTest = testSwap.ExecuteSwap(mnview, {poolDfiDusd, poolDusdBtc}, consensus, /*testOnly=*/true);
+        BOOST_REQUIRE_MESSAGE(resTest.ok, resTest.msg);
+        BOOST_CHECK_EQUAL(mnview.GetBalance(bob, btcId).nValue, 0);
+
+        // maxPrice violated post-DF11
+        CPoolSwapMessage tightMsg = msg;
+        tightMsg.maxPrice = PoolPrice{0, 1};
+        BOOST_CHECK(!CPoolSwap(tightMsg, 400).ExecuteSwap(mnview, {poolDfiDusd, poolDusdBtc}, consensus, true).ok);
+
+        // CalculateSwaps picks the best valid 2-hop path
+        CPoolSwap calcSwap(msg, 400);
+        auto bestPath = calcSwap.CalculateSwaps(mnview, consensus, true);
+        BOOST_REQUIRE_EQUAL(bestPath.size(), 2u);
+
+        // Real 2-hop swap with DEX stats enabled and DEX in/out fees
+        BOOST_REQUIRE(mnview.AddBalance(alice, {dfiId, 100 * COIN}).ok);
+        BOOST_REQUIRE(mnview.SetDexFeePct(poolDfiDusd, dfiId, 1000000).ok);
+        BOOST_REQUIRE(mnview.SetDexFeePct(poolDusdBtc, btcId, 1000000).ok);
+        mnview.SetDexStatsEnabled(true);
+
+        CPoolSwap realSwap(msg, 400);
+        auto resReal = realSwap.ExecuteSwap(mnview, {poolDfiDusd, poolDusdBtc}, consensus, /*testOnly=*/false);
+        BOOST_REQUIRE_MESSAGE(resReal.ok, resReal.msg);
+        BOOST_CHECK_GT(mnview.GetBalance(bob, btcId).nValue, 0);
+        BOOST_CHECK_GT(mnview.GetBalance(consensus.burnAddress, dfiId).nValue, 0);
+        BOOST_CHECK_GT(mnview.GetBalance(consensus.burnAddress, btcId).nValue, 0);
+    }
+
+    // 3. SwapToDFIorDUSD: unknown token, DUSD direct burn, DUSD->DFI swap, BTC->DUSD direct burn, BTC->DUSD->DFI
+    {
+        // Unknown token
+        BOOST_CHECK(!SwapToDFIorDUSD(mnview, DCT_ID{8888}, COIN, alice, consensus.burnAddress, 400, consensus).ok);
+
+        // Enable DUSDInterestBurn
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2206A, DFIPKeys::DUSDInterestBurn}, true);
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+        // DUSD direct burn (to == burnAddress && !forceLoanSwap)
+        BOOST_REQUIRE(mnview.AddBalance(alice, {dusdId, 20 * COIN}).ok);
+        const CAmount burnDusdBefore = mnview.GetBalance(consensus.burnAddress, dusdId).nValue;
+        auto resDirectDusd = SwapToDFIorDUSD(mnview, dusdId, 5 * COIN, alice, consensus.burnAddress, 400, consensus, false);
+        BOOST_REQUIRE_MESSAGE(resDirectDusd.ok, resDirectDusd.msg);
+        BOOST_CHECK_EQUAL(mnview.GetBalance(consensus.burnAddress, dusdId).nValue, burnDusdBefore + 5 * COIN);
+
+        // DUSD swap to DFI when forceLoanSwap=true
+        const CAmount burnDfiBefore = mnview.GetBalance(consensus.burnAddress, dfiId).nValue;
+        auto resForceDusd = SwapToDFIorDUSD(mnview, dusdId, 5 * COIN, alice, consensus.burnAddress, 400, consensus, true);
+        BOOST_REQUIRE_MESSAGE(resForceDusd.ok, resForceDusd.msg);
+        BOOST_CHECK_GT(mnview.GetBalance(consensus.burnAddress, dfiId).nValue, burnDfiBefore);
+
+        // BTC -> DUSD direct burn (DUSDInterestBurn=true, !forceLoanSwap)
+        BOOST_REQUIRE(mnview.AddBalance(alice, {btcId, 20 * COIN}).ok);
+        const CAmount burnDusdBeforeBtc = mnview.GetBalance(consensus.burnAddress, dusdId).nValue;
+        auto resBtcToDusd = SwapToDFIorDUSD(mnview, btcId, 5 * COIN, alice, consensus.burnAddress, 400, consensus, false);
+        BOOST_REQUIRE_MESSAGE(resBtcToDusd.ok, resBtcToDusd.msg);
+        BOOST_CHECK_GT(mnview.GetBalance(consensus.burnAddress, dusdId).nValue, burnDusdBeforeBtc);
+
+        // BTC -> DUSD -> DFI (forceLoanSwap=true)
+        const CAmount burnDfiBeforeBtc = mnview.GetBalance(consensus.burnAddress, dfiId).nValue;
+        auto resBtcToDfi = SwapToDFIorDUSD(mnview, btcId, 5 * COIN, alice, consensus.burnAddress, 400, consensus, true);
+        BOOST_REQUIRE_MESSAGE(resBtcToDfi.ok, resBtcToDfi.msg);
+        BOOST_CHECK_GT(mnview.GetBalance(consensus.burnAddress, dfiId).nValue, burnDfiBeforeBtc);
+
+        // Missing token-DUSD pool (ETH has no ETH-DUSD pool)
+        BOOST_CHECK(!SwapToDFIorDUSD(mnview, ethId, COIN, alice, consensus.burnAddress, 400, consensus).ok);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

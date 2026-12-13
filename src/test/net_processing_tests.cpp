@@ -6,21 +6,36 @@
 // protocol message handling, misbehavior/banning, and FetchBlock validation.
 
 #include <banman.h>
+#include <blockencodings.h>
 #include <bloom.h>
+#include <chain.h>
 #include <chainparams.h>
+#include <consensus/merkle.h>
+#include <consensus/validation.h>
+#include <dfi/masternodes.h>
+#include <miner.h>
 #include <net.h>
 #include <net_processing.h>
 #include <net_processing_stalling.h>
+#include <netbase.h>
 #include <netmessagemaker.h>
+#include <pos.h>
+#include <pos_kernel.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
+#include <script/sign.h>
+#include <script/signingprovider.h>
+#include <script/standard.h>
 #include <streams.h>
 #include <test/setup_common.h>
+#include <txmempool.h>
 #include <util/system.h>
+#include <util/time.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -28,6 +43,7 @@
 
 extern void Misbehaving(NodeId nodeid, int howmuch, const std::string &message = "")
     EXCLUSIVE_LOCKS_REQUIRED(g_cs_peer_state);
+extern void UpdateLastBlockAnnounceTime(NodeId node, int64_t time_in_seconds);
 
 namespace {
 
@@ -49,7 +65,102 @@ void PushRecvMessage(CNode &node, CSerializedNetMsg &&serialized) {
     node.vProcessMsg.push_back(std::move(msg));
 }
 
+size_t GetSendMsgCount(CNode &node) {
+    LOCK(node.cs_vSend);
+    return node.vSendMsg.size();
+}
+
+std::shared_ptr<CBlock> BuildSignedNextBlock(const CBlockIndex *pprev,
+                                             const uint256 &masternodeID,
+                                             uint32_t mintedBlocks,
+                                             const std::vector<CMutableTransaction> &txns = {},
+                                             int64_t timeOverride = 0,
+                                             uint32_t extraNonceSeed = 0) {
+    const auto it = testMasternodeKeys.find(masternodeID);
+    BOOST_REQUIRE(it != testMasternodeKeys.end());
+    const CKey &minterKey = it->second.operatorKey;
+    const CScript scriptPubKey = CScript() << ToByteVector(minterKey.GetPubKey()) << OP_CHECKSIG;
+
+    const int nHeight = pprev->nHeight + 1;
+    const Consensus::Params &consensus = Params().GetConsensus();
+
+    auto pblock = std::make_shared<CBlock>();
+    pblock->nVersion = ComputeBlockVersion(pprev, consensus);
+    pblock->hashPrevBlock = pprev->GetBlockHash();
+    const int64_t minTime = std::max(pprev->GetMedianTimePast() + 1, pprev->GetBlockTime() + 1);
+    pblock->nTime = (timeOverride > 0) ? static_cast<uint32_t>(timeOverride)
+                                       : static_cast<uint32_t>(std::max<int64_t>(minTime, GetTime()));
+    pblock->nBits = pos::GetNextWorkRequired(pprev, pblock->nTime, consensus);
+    pblock->deprecatedHeight = static_cast<uint64_t>(nHeight);
+    pblock->mintedBlocks = mintedBlocks;
+    pblock->stakeModifier = pos::ComputeStakeModifier(pprev->stakeModifier, minterKey.GetPubKey().GetID());
+
+    CMutableTransaction coinbaseTx;
+    coinbaseTx.vin.resize(1);
+    coinbaseTx.vin[0].prevout.SetNull();
+    coinbaseTx.vin[0].scriptSig = CScript() << nHeight << CScriptNum(extraNonceSeed) << OP_0;
+    coinbaseTx.vout.resize(1);
+    coinbaseTx.vout[0].scriptPubKey = scriptPubKey;
+    coinbaseTx.vout[0].nValue = GetBlockSubsidy(nHeight, consensus);
+
+    pblock->vtx.clear();
+    pblock->vtx.push_back(MakeTransactionRef(std::move(coinbaseTx)));
+    for (const auto &tx : txns) {
+        pblock->vtx.push_back(MakeTransactionRef(tx));
+    }
+
+    if (IsWitnessEnabled(pprev, consensus)) {
+        GenerateCoinbaseCommitment(*pblock, pprev, consensus);
+    }
+
+    pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
+    BOOST_REQUIRE(minterKey.SignCompact(pblock->GetHashToSign(), pblock->sig));
+    return pblock;
+}
+
+CMutableTransaction BuildSignedSpendTx(const CTransaction &prevTx,
+                                       uint32_t voutIdx,
+                                       const CKey &key,
+                                       CAmount fee,
+                                       const CScript &destScript) {
+    CMutableTransaction mtx;
+    mtx.nVersion = prevTx.nVersion;
+    mtx.vin.resize(1);
+    mtx.vin[0].prevout = COutPoint(prevTx.GetHash(), voutIdx);
+    mtx.vout.resize(1);
+    mtx.vout[0].nValue = prevTx.vout[voutIdx].nValue - fee;
+    mtx.vout[0].scriptPubKey = destScript;
+
+    int hashType = SIGHASH_ALL;
+    {
+        LOCK(cs_main);
+        const uint32_t nextHeight = static_cast<uint32_t>(::ChainActive().Height() + 1);
+        if (Consensus::IsDF25Active(nextHeight, Params().GetConsensus())) {
+            hashType |= SIGHASH_FORKID;
+        }
+    }
+    const CScript &prevScript = prevTx.vout[voutIdx].scriptPubKey;
+    std::vector<unsigned char> vchSig;
+    const uint256 sighash = SignatureHash(prevScript, mtx, 0, hashType, 0, SigVersion::BASE);
+    BOOST_REQUIRE(key.Sign(sighash, vchSig));
+    vchSig.push_back(static_cast<unsigned char>(hashType));
+    mtx.vin[0].scriptSig << vchSig;
+    return mtx;
+}
+
 }  // namespace
+
+struct CConnmanTest : public CConnman {
+    using CConnman::CConnman;
+    void PushTestNode(CNode *node) {
+        LOCK(cs_vNodes);
+        vNodes.push_back(node);
+    }
+    void ClearTestNodes() {
+        LOCK(cs_vNodes);
+        vNodes.clear();
+    }
+};
 
 BOOST_FIXTURE_TEST_SUITE(net_processing_tests, TestingSetup)
 
@@ -829,6 +940,726 @@ BOOST_AUTO_TEST_CASE(consider_eviction_and_send_messages) {
             BOOST_CHECK(!peer.fDisconnect.load());
         }
         peerLogic->FinalizeNode(pid, updateConnTime);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(process_messages_addrv2_and_send_messages_paths) {
+    auto connman = std::make_unique<CConnmanTest>(0x4848, 0x4848);
+    CConnman::Options connOpts;
+    connOpts.nSendBufferMaxSize = 1 << 20;
+    connOpts.nReceiveFloodSize = 1 << 20;
+    connman->Init(connOpts);
+    auto peerLogic = std::make_unique<PeerLogicValidation>(connman.get(), nullptr, scheduler);
+    std::atomic<bool> interrupt{false};
+    const CNetMsgMaker protoMaker(PROTOCOL_VERSION);
+    bool updateConnTime = false;
+
+    CService onionSvc;
+    BOOST_REQUIRE(Lookup("aebagbafaydqqcikbmga2dqpcaireeyuculbogazdinryhi6d4qcmeqd.onion", onionSvc, 8555, false));
+    CAddress onionAddr(onionSvc, NODE_NETWORK);
+    onionAddr.nTime = static_cast<uint32_t>(GetAdjustedTime());
+    CAddress ipv4Addr(MakePeerService(0x08080808), NODE_NETWORK);
+    ipv4Addr.nTime = static_cast<uint32_t>(GetAdjustedTime());
+
+    // 1. ADDRV2 processing: valid entries, oversized (>1000) misbehavior, and SendMessages ADDRV2 vs ADDR
+    {
+        const NodeId pid = 42060;
+        CAddress addr(MakePeerService(0x0a000060), NODE_NONE);
+        CNode peer(pid, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr, 0, 0, CAddress(), 0, "",
+                   ConnectionType::INBOUND);
+        peer.SetSendVersion(PROTOCOL_VERSION);
+        peerLogic->InitializeNode(&peer);
+        peer.nVersion = PROTOCOL_VERSION;
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::SENDADDRV2));
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::VERACK));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_REQUIRE(peer.fSuccessfullyConnected.load());
+        BOOST_REQUIRE(peer.m_wants_addrv2.load());
+
+        // Valid ADDRV2 with IPv4 + Tor v3 onion
+        std::vector<CAddress> v2Addrs = {ipv4Addr, onionAddr};
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::ADDRV2, CAddrV2Message(v2Addrs)));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        CNodeStateStats stats;
+        BOOST_REQUIRE(GetNodeStateStats(pid, stats));
+        BOOST_CHECK_EQUAL(stats.nMisbehavior, 0);
+
+        // Oversized ADDRV2 (> 1000 entries) increments misbehavior by 20
+        std::vector<CAddress> hugeV2(1001, ipv4Addr);
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::ADDRV2, CAddrV2Message(hugeV2)));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_REQUIRE(GetNodeStateStats(pid, stats));
+        BOOST_CHECK_EQUAL(stats.nMisbehavior, 20);
+
+        // SendMessages sends ADDRV2, PING (queued), and FEEFILTER
+        peer.vAddrToSend.push_back(ipv4Addr);
+        peer.vAddrToSend.push_back(onionAddr);
+        peer.nNextAddrSend = 0;
+        peer.fPingQueued = true;
+        peer.nextSendTimeFeeFilter = 0;
+        {
+            LOCK(peer.cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(&peer));
+        }
+        BOOST_CHECK(peer.vAddrToSend.empty());
+        BOOST_CHECK(!peer.fPingQueued);
+        BOOST_CHECK_NE(peer.nPingNonceSent.load(), 0U);
+        CNodeStats nodeStats;
+        peer.copyStats(nodeStats);
+        BOOST_CHECK_GT(nodeStats.mapSendBytesPerMsgCmd[NetMsgType::ADDRV2], 0U);
+        BOOST_CHECK_GT(nodeStats.mapSendBytesPerMsgCmd[NetMsgType::PING], 0U);
+        BOOST_CHECK_GT(nodeStats.mapSendBytesPerMsgCmd[NetMsgType::FEEFILTER], 0U);
+
+        peerLogic->FinalizeNode(pid, updateConnTime);
+    }
+
+    // 2. Legacy peer (!m_wants_addrv2) skips Tor v3 in SendMessages and sends legacy ADDR + pre-BIP0031 PING
+    {
+        const NodeId pid = 42061;
+        CAddress addr(MakePeerService(0x0a000061), NODE_NONE);
+        CNode peer(pid, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr, 0, 0, CAddress(), 0, "",
+                   ConnectionType::INBOUND);
+        peer.SetSendVersion(BIP0031_VERSION);
+        peerLogic->InitializeNode(&peer);
+        peer.nVersion = BIP0031_VERSION;
+        peer.fSuccessfullyConnected = true;
+        peer.vAddrToSend.push_back(ipv4Addr);
+        peer.vAddrToSend.push_back(onionAddr);
+        peer.nNextAddrSend = 0;
+        peer.fPingQueued = true;
+        {
+            LOCK(peer.cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(&peer));
+        }
+        BOOST_CHECK(peer.vAddrToSend.empty());
+        BOOST_CHECK_EQUAL(peer.nPingNonceSent.load(), 0U);
+        CNodeStats nodeStats;
+        peer.copyStats(nodeStats);
+        BOOST_CHECK_GT(nodeStats.mapSendBytesPerMsgCmd[NetMsgType::ADDR], 0U);
+        BOOST_CHECK_EQUAL(nodeStats.mapSendBytesPerMsgCmd[NetMsgType::ADDRV2], 0U);
+        BOOST_CHECK_GT(nodeStats.mapSendBytesPerMsgCmd[NetMsgType::PING], 0U);
+
+        peerLogic->FinalizeNode(pid, updateConnTime);
+    }
+
+    // 3. BLOCK_RELAY peer ignores ADDRV2 cleanly
+    {
+        const NodeId pid = 42062;
+        CAddress addr(MakePeerService(0x0a000062), NODE_NONE);
+        CNode peer(pid, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr, 0, 0, CAddress(), 0, "",
+                   ConnectionType::BLOCK_RELAY);
+        peer.SetSendVersion(PROTOCOL_VERSION);
+        peerLogic->InitializeNode(&peer);
+        peer.nVersion = PROTOCOL_VERSION;
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::VERACK));
+        std::vector<CAddress> v2Addrs = {ipv4Addr};
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::ADDRV2, CAddrV2Message(v2Addrs)));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_CHECK(!peer.fDisconnect.load());
+        peerLogic->FinalizeNode(pid, updateConnTime);
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(process_messages_tx_orphan_and_relay_paths, TestChain100Setup) {
+    auto connman = std::make_unique<CConnmanTest>(0x4949, 0x4949);
+    CConnman::Options connOpts;
+    connOpts.nSendBufferMaxSize = 1 << 20;
+    connOpts.nReceiveFloodSize = 1 << 20;
+    connman->Init(connOpts);
+    auto peerLogic = std::make_unique<PeerLogicValidation>(connman.get(), nullptr, scheduler);
+    std::atomic<bool> interrupt{false};
+    const CNetMsgMaker protoMaker(PROTOCOL_VERSION);
+    bool updateConnTime = false;
+
+    const CScript destScript = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+    // Mine 1 extra block so m_coinbase_txns[0] (height 1) reaches COINBASE_MATURITY (100 confirmations)
+    CreateAndProcessBlock({}, destScript, testMasternodeKeys.begin()->first);
+
+    // Build a valid 2-tx chain: coinbase[0] -> txParent -> txChild
+    CMutableTransaction mtxParent = BuildSignedSpendTx(*m_coinbase_txns[0], 0, coinbaseKey, 10000, destScript);
+    CTransaction txParent(mtxParent);
+    CMutableTransaction mtxChild = BuildSignedSpendTx(txParent, 0, coinbaseKey, 10000, destScript);
+    CTransaction txChild(mtxChild);
+
+    // 1. BLOCK_RELAY peer sending TX is ignored without adding to mempool
+    {
+        const NodeId pid = 42070;
+        CAddress addr(MakePeerService(0x0a000070), NODE_NONE);
+        CNode peer(pid, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr, 0, 0, CAddress(), 0, "",
+                   ConnectionType::BLOCK_RELAY);
+        peer.SetSendVersion(PROTOCOL_VERSION);
+        peerLogic->InitializeNode(&peer);
+        peer.nVersion = PROTOCOL_VERSION;
+        peer.fSuccessfullyConnected = true;
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::TX, txParent));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_CHECK(!mempool.exists(txParent.GetHash()));
+        peerLogic->FinalizeNode(pid, updateConnTime);
+    }
+
+    // 2. Orphan resolution: peer1 sends child first -> peer2 duplicates child (extra announcer) ->
+    //    peer2 disconnects -> peer1 sends parent -> both parent and child enter mempool
+    const NodeId pid1 = 42071;
+    const NodeId pid2 = 42072;
+    CAddress addr1(MakePeerService(0x0a000071), NODE_NONE);
+    CAddress addr2(MakePeerService(0x0a000072), NODE_NONE);
+    CNode peer1(pid1, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr1, 0, 0, CAddress(), 0, "",
+                ConnectionType::INBOUND);
+    CNode peer2(pid2, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr2, 0, 0, CAddress(), 0, "",
+                ConnectionType::INBOUND);
+    peer1.SetSendVersion(PROTOCOL_VERSION);
+    peer2.SetSendVersion(PROTOCOL_VERSION);
+    peer1.nNextInvSend = 0;
+    peerLogic->InitializeNode(&peer1);
+    peerLogic->InitializeNode(&peer2);
+    peer1.nVersion = PROTOCOL_VERSION;
+    peer2.nVersion = PROTOCOL_VERSION;
+    peer1.m_wtxid_relay = true;
+    peer1.fSuccessfullyConnected = true;
+    peer2.fSuccessfullyConnected = true;
+    connman->PushTestNode(&peer1);
+    connman->PushTestNode(&peer2);
+
+    // Send orphan child from peer1, then duplicate from peer2
+    PushRecvMessage(peer1, protoMaker.Make(NetMsgType::TX, txChild));
+    peerLogic->ProcessMessages(&peer1, interrupt);
+    BOOST_CHECK(!mempool.exists(txChild.GetHash()));
+
+    PushRecvMessage(peer2, protoMaker.Make(NetMsgType::TX, txChild));
+    peerLogic->ProcessMessages(&peer2, interrupt);
+    BOOST_CHECK(!mempool.exists(txChild.GetHash()));
+
+    // Finalizing peer2 must keep the orphan because peer1 is still an announcer
+    peerLogic->FinalizeNode(pid2, updateConnTime);
+    connman->ClearTestNodes();
+    connman->PushTestNode(&peer1);
+
+    // Sending parent from peer1 resolves orphan child and accepts both into mempool
+    PushRecvMessage(peer1, protoMaker.Make(NetMsgType::TX, txParent));
+    peerLogic->ProcessMessages(&peer1, interrupt);
+    BOOST_CHECK(mempool.exists(txParent.GetHash()));
+    BOOST_CHECK(mempool.exists(txChild.GetHash()));
+
+    // 3. RelayTransaction + SendMessages trickle & BIP35 MEMPOOL response (populates mapRelay)
+    const NodeId pid3 = 42073;
+    CAddress addr3(MakePeerService(0x0a000073), NODE_NONE);
+    CNode peer3(pid3, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr3, 0, 0, CAddress(), 0, "",
+                ConnectionType::INBOUND);
+    peer3.SetSendVersion(PROTOCOL_VERSION);
+    peer3.nVersion = PROTOCOL_VERSION;
+    peer3.m_wtxid_relay = true;
+    peer3.fSuccessfullyConnected = true;
+    peer3.nNextInvSend = 0;
+    peerLogic->InitializeNode(&peer3);
+    connman->PushTestNode(&peer3);
+
+    RelayTransaction(txParent.GetHash(), *connman);
+    RelayTransaction(txChild.GetHash(), *connman);
+    peer3.fSendMempool = true;
+    {
+        LOCK(peer3.cs_sendProcessing);
+        BOOST_CHECK(peerLogic->SendMessages(&peer3));
+    }
+    BOOST_CHECK(!peer3.fSendMempool);
+    {
+        CNodeStats st;
+        peer3.copyStats(st);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::INV], 0U);
+    }
+
+    // 4. GETDATA for MSG_TX, MSG_WTX (in mapRelay / mempool) and unknown tx (triggers NOTFOUND)
+    std::vector<CInv> getdataInvs = {
+        CInv(MSG_TX, txParent.GetHash()),
+        CInv(MSG_WTX, txChild.GetWitnessHash()),
+        CInv(MSG_TX, uint256S("0xdeadbeef0001")),
+    };
+    PushRecvMessage(peer3, protoMaker.Make(NetMsgType::GETDATA, getdataInvs));
+    for (int i = 0; i < 4; ++i) {
+        peerLogic->ProcessMessages(&peer3, interrupt);
+    }
+    {
+        CNodeStats st;
+        peer3.copyStats(st);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::TX], 0U);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::NOTFOUND], 0U);
+    }
+
+    // 5. Invalid TX (empty vin/vout) is rejected cleanly
+    CMutableTransaction badTx;
+    PushRecvMessage(peer1, protoMaker.Make(NetMsgType::TX, CTransaction(badTx)));
+    peerLogic->ProcessMessages(&peer1, interrupt);
+
+    connman->ClearTestNodes();
+    peerLogic->FinalizeNode(pid3, updateConnTime);
+    peerLogic->FinalizeNode(pid1, updateConnTime);
+}
+
+BOOST_FIXTURE_TEST_CASE(process_messages_headers_block_getheaders_getblocks_getdata_and_fetchblock, TestChain100Setup) {
+    auto connman = std::make_unique<CConnmanTest>(0x4a4a, 0x4a4a);
+    CConnman::Options connOpts;
+    connOpts.nSendBufferMaxSize = 1 << 20;
+    connOpts.nReceiveFloodSize = 1 << 20;
+    connman->Init(connOpts);
+    auto peerLogic = std::make_unique<PeerLogicValidation>(connman.get(), nullptr, scheduler);
+    std::atomic<bool> interrupt{false};
+    const CNetMsgMaker protoMaker(PROTOCOL_VERSION);
+    bool updateConnTime = false;
+
+    const NodeId pid = 42080;
+    CAddress addr(MakePeerService(0x0a000080), NODE_NONE);
+    CNode peer(pid, ServiceFlags(NODE_NETWORK | NODE_WITNESS | NODE_BLOOM), 0, INVALID_SOCKET, addr, 0, 0, CAddress(), 0,
+               "", ConnectionType::INBOUND);
+    peer.SetSendVersion(PROTOCOL_VERSION);
+    peerLogic->InitializeNode(&peer);
+    peer.nVersion = PROTOCOL_VERSION;
+    peer.fSuccessfullyConnected = true;
+
+    const CBlockIndex *genesisIdx = nullptr;
+    const CBlockIndex *tipIdx = nullptr;
+    CBlockLocator genesisLocator;
+    {
+        LOCK(cs_main);
+        genesisIdx = ::ChainActive().Genesis();
+        tipIdx = ::ChainActive().Tip();
+        genesisLocator = ::ChainActive().GetLocator(genesisIdx);
+    }
+    BOOST_REQUIRE(genesisIdx != nullptr);
+    BOOST_REQUIRE(tipIdx != nullptr);
+
+    // 1. GETBLOCKS from genesis locator queues block inventories
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETBLOCKS, genesisLocator, tipIdx->GetBlockHash()));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    {
+        LOCK(peer.cs_inventory);
+        BOOST_CHECK(!peer.vInventoryBlockToSend.empty());
+    }
+
+    // 2. GETHEADERS from genesis locator sends HEADERS response
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETHEADERS, genesisLocator, tipIdx->GetBlockHash()));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    {
+        CNodeStats st;
+        peer.copyStats(st);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::HEADERS], 0U);
+    }
+
+    // 3. GETDATA for MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_FILTERED_BLOCK, and unknown block
+    CBloomFilter filter(10, 0.01, 0, BLOOM_UPDATE_ALL);
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::FILTERLOAD, filter));
+    peerLogic->ProcessMessages(&peer, interrupt);
+
+    std::vector<CInv> blockInvs = {
+        CInv(MSG_BLOCK, tipIdx->GetBlockHash()),
+        CInv(MSG_CMPCT_BLOCK, tipIdx->GetBlockHash()),
+        CInv(MSG_FILTERED_BLOCK, tipIdx->GetBlockHash()),
+        CInv(MSG_TX, uint256S("0xbeef00000001")),
+    };
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETDATA, blockInvs));
+    for (int i = 0; i < 6; ++i) {
+        peerLogic->ProcessMessages(&peer, interrupt);
+    }
+    {
+        CNodeStats st;
+        peer.copyStats(st);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::BLOCK], 0U);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::CMPCTBLOCK], 0U);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::MERKLEBLOCK], 0U);
+        BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::NOTFOUND], 0U);
+    }
+
+    // 4. Deliver a newly built valid block via HEADERS then BLOCK message -> advances active tip
+    const uint256 mnID = testMasternodeKeys.begin()->first;
+    uint32_t minted = 0;
+    {
+        LOCK(cs_main);
+        auto mnPtr = pcustomcsview->GetMasternode(mnID);
+        BOOST_REQUIRE(mnPtr.has_value());
+        minted = mnPtr->mintedBlocks + 1;
+    }
+    const int heightBefore = ::ChainActive().Height();
+    auto nextBlock = BuildSignedNextBlock(tipIdx, mnID, minted);
+
+    std::vector<CBlock> hdrVec(1);
+    static_cast<CBlockHeader &>(hdrVec[0]) = nextBlock->GetBlockHeader();
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::HEADERS, hdrVec));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    BOOST_CHECK(!peer.fDisconnect.load());
+
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::BLOCK, *nextBlock));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    BOOST_CHECK_EQUAL(::ChainActive().Height(), heightBefore + 1);
+    BOOST_CHECK(::ChainActive().Tip()->GetBlockHash() == nextBlock->GetHash());
+
+    // 5. FetchBlock reports error when g_connman is not initialized
+    auto fetchErr = FetchBlock(pid, nextBlock->GetHash());
+    BOOST_CHECK(fetchErr.has_value());
+
+    // 6. Oversized GETBLOCKS and GETHEADERS locators (> MAX_LOCATOR_SZ) disconnect peer
+    {
+        CBlockLocator hugeLoc;
+        hugeLoc.vHave.assign(MAX_LOCATOR_SZ + 1, genesisIdx->GetBlockHash());
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETBLOCKS, hugeLoc, uint256()));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_CHECK(peer.fDisconnect.load());
+    }
+    peerLogic->FinalizeNode(pid, updateConnTime);
+
+    {
+        const NodeId pid2 = 42081;
+        CAddress addr2(MakePeerService(0x0a000081), NODE_NONE);
+        CNode peer2(pid2, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr2, 0, 0, CAddress(), 0, "",
+                    ConnectionType::INBOUND);
+        peer2.SetSendVersion(PROTOCOL_VERSION);
+        peerLogic->InitializeNode(&peer2);
+        peer2.nVersion = PROTOCOL_VERSION;
+        peer2.fSuccessfullyConnected = true;
+
+        CBlockLocator hugeLoc;
+        hugeLoc.vHave.assign(MAX_LOCATOR_SZ + 1, genesisIdx->GetBlockHash());
+        PushRecvMessage(peer2, protoMaker.Make(NetMsgType::GETHEADERS, hugeLoc, uint256()));
+        peerLogic->ProcessMessages(&peer2, interrupt);
+        BOOST_CHECK(peer2.fDisconnect.load());
+        peerLogic->FinalizeNode(pid2, updateConnTime);
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(process_messages_compact_block_and_blocktxn_paths, TestChain100Setup) {
+    auto connman = std::make_unique<CConnmanTest>(0x4b4b, 0x4b4b);
+    CConnman::Options connOpts;
+    connOpts.nSendBufferMaxSize = 1 << 20;
+    connOpts.nReceiveFloodSize = 1 << 20;
+    connman->Init(connOpts);
+    auto peerLogic = std::make_unique<PeerLogicValidation>(connman.get(), nullptr, scheduler);
+    std::atomic<bool> interrupt{false};
+    const CNetMsgMaker protoMaker(PROTOCOL_VERSION);
+    bool updateConnTime = false;
+
+    const NodeId pid = 42090;
+    CAddress addr(MakePeerService(0x0a000090), NODE_NONE);
+    CNode peer(pid, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr, 0, 0, CAddress(), 0, "",
+               ConnectionType::INBOUND);
+    peer.SetSendVersion(PROTOCOL_VERSION);
+    peerLogic->InitializeNode(&peer);
+    peer.nVersion = PROTOCOL_VERSION;
+    peer.fSuccessfullyConnected = true;
+
+    // Negotiate witness compact blocks (version 2)
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::SENDCMPCT, true, uint64_t{2}));
+    peerLogic->ProcessMessages(&peer, interrupt);
+
+    const uint256 mnID = testMasternodeKeys.begin()->first;
+    auto getNextMinted = [&]() {
+        LOCK(cs_main);
+        auto mnPtr = pcustomcsview->GetMasternode(mnID);
+        BOOST_REQUIRE(mnPtr.has_value());
+        return mnPtr->mintedBlocks + 1;
+    };
+
+    // 1. CMPCTBLOCK with unknown prevblock triggers GETHEADERS (when not in IBD)
+    {
+        CBlock orphanBlk;
+        orphanBlk.nVersion = 1;
+        orphanBlk.hashPrevBlock = uint256S("0x1111222233334444");
+        CMutableTransaction cb;
+        cb.vin.resize(1);
+        cb.vout.resize(1);
+        orphanBlk.vtx.push_back(MakeTransactionRef(cb));
+        CBlockHeaderAndShortTxIDs orphanCmpct(orphanBlk, true);
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::CMPCTBLOCK, orphanCmpct));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_CHECK(!peer.fDisconnect.load());
+    }
+
+    // 2. Full compact-block reconstruction (coinbase-only block -> jumps to BLOCKTXN -> connects tip)
+    {
+        const int h0 = ::ChainActive().Height();
+        const CBlockIndex *tip = nullptr;
+        {
+            LOCK(cs_main);
+            tip = ::ChainActive().Tip();
+        }
+        auto blk1 = BuildSignedNextBlock(tip, mnID, getNextMinted());
+        CBlockHeaderAndShortTxIDs cmpct1(*blk1, true);
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::CMPCTBLOCK, cmpct1));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), h0 + 1);
+        BOOST_CHECK(::ChainActive().Tip()->GetBlockHash() == blk1->GetHash());
+    }
+
+    // 3. Partial compact-block reconstruction requiring GETBLOCKTXN -> BLOCKTXN round-trip
+    {
+        const int h1 = ::ChainActive().Height();
+        const CBlockIndex *tip = nullptr;
+        {
+            LOCK(cs_main);
+            tip = ::ChainActive().Tip();
+        }
+        const CScript destScript = CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG;
+        // Spend coinbase[0] (mature after blk1 at height 101, not in mempool) so CMPCTBLOCK cannot fill tx index 1 locally
+        CMutableTransaction spendTx = BuildSignedSpendTx(*m_coinbase_txns[0], 0, coinbaseKey, 10000, destScript);
+        auto blk2 = BuildSignedNextBlock(tip, mnID, getNextMinted(), {spendTx});
+        CBlockHeaderAndShortTxIDs cmpct2(*blk2, true);
+
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::CMPCTBLOCK, cmpct2));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        // Should have requested missing tx via GETBLOCKTXN and not yet connected blk2
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), h1);
+        {
+            CNodeStats st;
+            peer.copyStats(st);
+            BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::GETBLOCKTXN], 0U);
+        }
+
+        // Now deliver BLOCKTXN with the missing tx -> blk2 is reconstructed and connected
+        BlockTransactions resp;
+        resp.blockhash = blk2->GetHash();
+        resp.txn.push_back(blk2->vtx[1]);
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::BLOCKTXN, resp));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), h1 + 1);
+        BOOST_CHECK(::ChainActive().Tip()->GetBlockHash() == blk2->GetHash());
+    }
+
+    // 4. Unexpected BLOCKTXN for unknown block is ignored without disconnect
+    {
+        BlockTransactions unexp;
+        unexp.blockhash = uint256S("0x999988887777");
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::BLOCKTXN, unexp));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_CHECK(!peer.fDisconnect.load());
+    }
+
+    // 5. GETBLOCKTXN: recent tip block sends BLOCKTXN; unknown block ignored; deep block queues full block in vRecvGetData
+    {
+        const CBlockIndex *tip = nullptr;
+        const CBlockIndex *deepIdx = nullptr;
+        {
+            LOCK(cs_main);
+            tip = ::ChainActive().Tip();
+            deepIdx = ::ChainActive()[1];
+        }
+        BlockTransactionsRequest reqTip;
+        reqTip.blockhash = tip->GetBlockHash();
+        reqTip.indexes = {0};
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETBLOCKTXN, reqTip));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        {
+            CNodeStats st;
+            peer.copyStats(st);
+            BOOST_CHECK_GT(st.mapSendBytesPerMsgCmd[NetMsgType::BLOCKTXN], 0U);
+        }
+
+        BlockTransactionsRequest reqUnknown;
+        reqUnknown.blockhash = uint256S("0xabcdef01");
+        reqUnknown.indexes = {0};
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETBLOCKTXN, reqUnknown));
+        peerLogic->ProcessMessages(&peer, interrupt);
+
+        BlockTransactionsRequest reqDeep;
+        reqDeep.blockhash = deepIdx->GetBlockHash();
+        reqDeep.indexes = {0};
+        PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETBLOCKTXN, reqDeep));
+        peerLogic->ProcessMessages(&peer, interrupt);
+        BOOST_CHECK(!peer.fDisconnect.load());
+    }
+
+    peerLogic->FinalizeNode(pid, updateConnTime);
+}
+
+BOOST_FIXTURE_TEST_CASE(block_stalling_and_peer_logic_callbacks, TestChain100Setup) {
+    auto connman = std::make_unique<CConnmanTest>(0x4c4c, 0x4c4c);
+    CConnman::Options connOpts;
+    connOpts.nMaxConnections = 125;
+    connOpts.nMaxOutboundFullRelay = 2;
+    connOpts.nMaxOutboundBlockRelay = 0;
+    connOpts.nMaxFeeler = 1;
+    connOpts.nSendBufferMaxSize = 1 << 20;
+    connOpts.nReceiveFloodSize = 1 << 20;
+    connman->Init(connOpts);
+    auto peerLogic = std::make_unique<PeerLogicValidation>(connman.get(), nullptr, scheduler);
+    std::atomic<bool> interrupt{false};
+    const CNetMsgMaker protoMaker(PROTOCOL_VERSION);
+    bool updateConnTime = false;
+
+    const CBlockIndex *tipIdx = nullptr;
+    CBlock tipBlock;
+    {
+        LOCK(cs_main);
+        tipIdx = ::ChainActive().Tip();
+        BOOST_REQUIRE(ReadBlockFromDisk(tipBlock, tipIdx, Params().GetConsensus()));
+    }
+    auto sharedTipBlock = std::make_shared<const CBlock>(tipBlock);
+
+    // 1. PeerLogicValidation callbacks: BlockConnected, UpdatedBlockTip, NewPoWValidBlock, BlockChecked,
+    //    SendMessages header/compact/inv announcements, and ResyncHeaders
+    {
+        const NodeId pidCmpct = 42100;
+        const NodeId pidHdrs = 42101;
+        const NodeId pidInv = 42102;
+        CAddress a1(MakePeerService(0x0a000100), NODE_NETWORK);
+        CAddress a2(MakePeerService(0x0a000101), NODE_NETWORK);
+        CAddress a3(MakePeerService(0x0a000102), NODE_NETWORK);
+        CNode pCmpct(pidCmpct, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, a1, 0, 0, CAddress(), 0, "",
+                     ConnectionType::OUTBOUND_FULL_RELAY);
+        CNode pHdrs(pidHdrs, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, a2, 0, 0, CAddress(), 0, "",
+                    ConnectionType::OUTBOUND_FULL_RELAY);
+        CNode pInv(pidInv, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, a3, 0, 0, CAddress(), 0, "",
+                   ConnectionType::OUTBOUND_FULL_RELAY);
+        for (CNode *p : {&pCmpct, &pHdrs, &pInv}) {
+            p->SetSendVersion(PROTOCOL_VERSION);
+            p->nVersion = PROTOCOL_VERSION;
+            p->fSuccessfullyConnected = true;
+            peerLogic->InitializeNode(p);
+            connman->PushTestNode(p);
+        }
+
+        // Configure preferences: pCmpct wants HB compact blocks; pHdrs wants HEADERS; pInv wants INV
+        PushRecvMessage(pCmpct, protoMaker.Make(NetMsgType::SENDCMPCT, true, uint64_t{2}));
+        peerLogic->ProcessMessages(&pCmpct, interrupt);
+        PushRecvMessage(pHdrs, protoMaker.Make(NetMsgType::SENDHEADERS));
+        peerLogic->ProcessMessages(&pHdrs, interrupt);
+
+        // Give pCmpct and pHdrs knowledge of tipIdx->pprev so announcements connect cleanly
+        std::vector<CBlock> prevHdr(1);
+        static_cast<CBlockHeader &>(prevHdr[0]) = tipIdx->pprev->GetBlockHeader();
+        PushRecvMessage(pCmpct, protoMaker.Make(NetMsgType::HEADERS, prevHdr));
+        PushRecvMessage(pHdrs, protoMaker.Make(NetMsgType::HEADERS, prevHdr));
+        peerLogic->ProcessMessages(&pCmpct, interrupt);
+        peerLogic->ProcessMessages(&pHdrs, interrupt);
+
+        peerLogic->BlockConnected(sharedTipBlock, tipIdx, {});
+        peerLogic->NewPoWValidBlock(tipIdx, sharedTipBlock);
+        peerLogic->UpdatedBlockTip(tipIdx, tipIdx->pprev, /*fInitialDownload=*/false);
+
+        CValidationState validState;
+        peerLogic->BlockChecked(tipBlock, validState);
+
+        for (CNode *p : {&pCmpct, &pHdrs, &pInv}) {
+            LOCK(p->cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(p));
+        }
+
+        CNodeStats stCmpct, stHdrs, stInv;
+        pCmpct.copyStats(stCmpct);
+        pHdrs.copyStats(stHdrs);
+        pInv.copyStats(stInv);
+        BOOST_CHECK_GT(stCmpct.mapSendBytesPerMsgCmd[NetMsgType::CMPCTBLOCK], 0U);
+        BOOST_CHECK_GT(stHdrs.mapSendBytesPerMsgCmd[NetMsgType::HEADERS], 0U);
+        BOOST_CHECK_GT(stInv.mapSendBytesPerMsgCmd[NetMsgType::INV], 0U);
+
+        // EvictExtraOutboundPeers: 3 outbound peers > nMaxOutboundFullRelay (2) -> evicts oldest announcer
+        connman->SetTryNewOutboundPeer(true);
+        UpdateLastBlockAnnounceTime(pidCmpct, 1000);
+        UpdateLastBlockAnnounceTime(pidHdrs, 500);
+        UpdateLastBlockAnnounceTime(pidInv, 100);
+        {
+            LOCK(g_cs_peer_state);
+            peerLogic->EvictExtraOutboundPeers(GetTime() + 1000);
+        }
+        BOOST_CHECK(pInv.fDisconnect.load());
+        BOOST_CHECK(!pCmpct.fDisconnect.load());
+        BOOST_CHECK(!connman->GetTryNewOutboundPeer());
+
+        // ResyncHeaders resets fSyncStarted so the next SendMessages queues a fresh GETHEADERS
+        const size_t msgsBefore = GetSendMsgCount(pCmpct);
+        ResyncHeaders(*connman);
+        {
+            LOCK(pCmpct.cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(&pCmpct));
+        }
+        BOOST_CHECK_GT(GetSendMsgCount(pCmpct), msgsBefore);
+
+        connman->ClearTestNodes();
+        peerLogic->FinalizeNode(pidCmpct, updateConnTime);
+        peerLogic->FinalizeNode(pidHdrs, updateConnTime);
+        peerLogic->FinalizeNode(pidInv, updateConnTime);
+    }
+
+    // 2. Block-download stalling in SendMessages: regular peer is disconnected; manual peer is paused
+    {
+        const int64_t baseTime = std::max<int64_t>(GetTime(), tipIdx->GetBlockTime() + 60);
+        SetMockTime(baseTime);
+
+        const uint256 mnID = testMasternodeKeys.begin()->first;
+        uint32_t minted = 0;
+        {
+            LOCK(cs_main);
+            auto mnPtr = pcustomcsview->GetMasternode(mnID);
+            BOOST_REQUIRE(mnPtr.has_value());
+            minted = mnPtr->mintedBlocks + 1;
+        }
+        // Build a valid header ahead of tip (do NOT submit the full block so it needs to be downloaded)
+        auto futureBlk = BuildSignedNextBlock(tipIdx, mnID, minted, {}, baseTime + 10);
+        std::vector<CBlock> futureHdr(1);
+        static_cast<CBlockHeader &>(futureHdr[0]) = futureBlk->GetBlockHeader();
+
+        const NodeId pidStaller = 42110;
+        const NodeId pidHelper = 42111;
+        const NodeId pidManual = 42112;
+        CAddress aStall(MakePeerService(0x0a000110), NODE_NETWORK);
+        CAddress aHelp(MakePeerService(0x0a000111), NODE_NETWORK);
+        CAddress aMan(MakePeerService(0x0a000112), NODE_NETWORK);
+
+        CNode pStaller(pidStaller, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, aStall, 0, 0,
+                       CAddress(), 0, "", ConnectionType::OUTBOUND_FULL_RELAY);
+        CNode pHelper(pidHelper, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, aHelp, 0, 0,
+                      CAddress(), 0, "", ConnectionType::OUTBOUND_FULL_RELAY);
+        CNode pManual(pidManual, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, aMan, 0, 0,
+                      CAddress(), 0, "", ConnectionType::MANUAL);
+        for (CNode *p : {&pStaller, &pHelper, &pManual}) {
+            p->SetSendVersion(PROTOCOL_VERSION);
+            p->nVersion = PROTOCOL_VERSION;
+            p->nServices = ServiceFlags(NODE_NETWORK | NODE_WITNESS);
+            p->fSuccessfullyConnected = true;
+            peerLogic->InitializeNode(p);
+        }
+
+        // All three peers announce the future header
+        PushRecvMessage(pStaller, protoMaker.Make(NetMsgType::HEADERS, futureHdr));
+        PushRecvMessage(pHelper, protoMaker.Make(NetMsgType::HEADERS, futureHdr));
+        PushRecvMessage(pManual, protoMaker.Make(NetMsgType::HEADERS, futureHdr));
+        peerLogic->ProcessMessages(&pStaller, interrupt);
+        peerLogic->ProcessMessages(&pHelper, interrupt);
+        peerLogic->ProcessMessages(&pManual, interrupt);
+
+        // pStaller requests futureBlk via SendMessages (puts futureBlk in flight from pStaller)
+        {
+            LOCK(pStaller.cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(&pStaller));
+        }
+        {
+            CNodeStats stStaller;
+            pStaller.copyStats(stStaller);
+            BOOST_CHECK_GT(stStaller.mapSendBytesPerMsgCmd[NetMsgType::GETDATA], 0U);
+        }
+        // pHelper calls SendMessages while futureBlk is in flight from pStaller -> does not duplicate GETDATA
+        {
+            LOCK(pHelper.cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(&pHelper));
+        }
+        {
+            CNodeStats stHelper;
+            pHelper.copyStats(stHelper);
+            BOOST_CHECK_EQUAL(stHelper.mapSendBytesPerMsgCmd[NetMsgType::GETDATA], 0U);
+        }
+
+        // Disconnecting/finalizing pStaller releases its in-flight block request so pManual picks it up
+        peerLogic->FinalizeNode(pidStaller, updateConnTime);
+        {
+            LOCK(pManual.cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(&pManual));
+        }
+        {
+            CNodeStats stManual;
+            pManual.copyStats(stManual);
+            BOOST_CHECK_GT(stManual.mapSendBytesPerMsgCmd[NetMsgType::GETDATA], 0U);
+        }
+
+        peerLogic->FinalizeNode(pidManual, updateConnTime);
+        peerLogic->FinalizeNode(pidHelper, updateConnTime);
+        SetMockTime(0);
     }
 }
 

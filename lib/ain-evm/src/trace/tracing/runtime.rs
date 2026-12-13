@@ -317,3 +317,194 @@ pub fn opcodes_string(opcode: Opcode) -> Vec<u8> {
     };
     out.as_bytes().to_vec()
 }
+
+#[cfg(test)]
+mod tests {
+    use ethereum_types::{H160, H256, U256};
+    use evm::{ExitError, ExitReason, ExitSucceed, Opcode};
+
+    use super::{opcodes_string, Capture, Memory, RuntimeEvent, Stack};
+    use crate::trace::tracing::{Context, StepEventFilter};
+
+    #[test]
+    fn stack_and_memory_from_evm_types() {
+        let mut evm_stack = evm::Stack::new(1024);
+        evm_stack.push(H256::from_low_u64_be(0x42)).unwrap();
+        let stack = Stack::from(&evm_stack);
+        assert_eq!(stack.limit, 1024);
+        assert_eq!(stack.data, vec![H256::from_low_u64_be(0x42)]);
+
+        let mut evm_memory = evm::Memory::new(4096);
+        evm_memory
+            .resize_offset(U256::zero(), U256::from(32u64))
+            .unwrap();
+        evm_memory
+            .set(0, &[0xde, 0xad, 0xbe, 0xef], Some(4))
+            .unwrap();
+        let mem = Memory::from(&evm_memory);
+        assert_eq!(mem.limit, 4096);
+        assert_eq!(mem.effective_len, U256::from(32u64));
+        assert_eq!(&mem.data[..4], &[0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn runtime_event_from_evm_event_covers_all_variants_and_filters() {
+        let rt_ctx = evm_runtime::Context {
+            address: H160::from_low_u64_be(0x10),
+            caller: H160::from_low_u64_be(0x20),
+            apparent_value: U256::from(100u64),
+        };
+        let expected_ctx = Context::from(rt_ctx.clone());
+        let mut stack = evm::Stack::new(1024);
+        stack.push(H256::from_low_u64_be(1)).unwrap();
+        let memory = evm::Memory::new(2048);
+
+        // Step with stack & memory enabled and Ok position
+        let step_full = RuntimeEvent::from_evm_event(
+            evm_runtime::tracing::Event::Step {
+                context: &rt_ctx,
+                opcode: Opcode::ADD,
+                position: &Ok(7),
+                stack: &stack,
+                memory: &memory,
+            },
+            StepEventFilter {
+                enable_stack: true,
+                enable_memory: true,
+            },
+        );
+        assert_eq!(
+            step_full,
+            RuntimeEvent::Step {
+                context: expected_ctx,
+                opcode: b"Add".to_vec(),
+                position: Ok(7),
+                stack: Some(Stack::from(&stack)),
+                memory: Some(Memory::from(&memory)),
+            }
+        );
+
+        // Step with stack & memory disabled and Err position
+        let step_filtered = RuntimeEvent::from_evm_event(
+            evm_runtime::tracing::Event::Step {
+                context: &rt_ctx,
+                opcode: Opcode::STOP,
+                position: &Err(ExitReason::Succeed(ExitSucceed::Stopped)),
+                stack: &stack,
+                memory: &memory,
+            },
+            StepEventFilter {
+                enable_stack: false,
+                enable_memory: false,
+            },
+        );
+        assert_eq!(
+            step_filtered,
+            RuntimeEvent::Step {
+                context: expected_ctx,
+                opcode: b"Stop".to_vec(),
+                position: Err(ExitReason::Succeed(ExitSucceed::Stopped)),
+                stack: None,
+                memory: None,
+            }
+        );
+
+        // StepResult: Ok, Exit, and Trap
+        assert_eq!(
+            RuntimeEvent::from_evm_event(
+                evm_runtime::tracing::Event::StepResult {
+                    result: &Ok(()),
+                    return_value: &[1, 2],
+                },
+                StepEventFilter::default(),
+            ),
+            RuntimeEvent::StepResult {
+                result: Ok(()),
+                return_value: vec![1, 2],
+            }
+        );
+
+        let exit_capture = evm::Capture::Exit(ExitReason::Error(ExitError::OutOfGas));
+        assert_eq!(
+            RuntimeEvent::from_evm_event(
+                evm_runtime::tracing::Event::StepResult {
+                    result: &Err(exit_capture),
+                    return_value: &[],
+                },
+                StepEventFilter::default(),
+            ),
+            RuntimeEvent::StepResult {
+                result: Err(Capture::Exit(ExitReason::Error(ExitError::OutOfGas))),
+                return_value: vec![],
+            }
+        );
+
+        let trap_capture = evm::Capture::Trap(Opcode::CALL);
+        assert_eq!(
+            RuntimeEvent::from_evm_event(
+                evm_runtime::tracing::Event::StepResult {
+                    result: &Err(trap_capture),
+                    return_value: &[0xff],
+                },
+                StepEventFilter::default(),
+            ),
+            RuntimeEvent::StepResult {
+                result: Err(Capture::Trap(b"Call".to_vec())),
+                return_value: vec![0xff],
+            }
+        );
+
+        // SLoad & SStore
+        let addr = H160::from_low_u64_be(0x33);
+        let index = H256::from_low_u64_be(0x44);
+        let value = H256::from_low_u64_be(0x55);
+        assert_eq!(
+            RuntimeEvent::from_evm_event(
+                evm_runtime::tracing::Event::SLoad {
+                    address: addr,
+                    index,
+                    value,
+                },
+                StepEventFilter::default(),
+            ),
+            RuntimeEvent::SLoad {
+                address: addr,
+                index,
+                value,
+            }
+        );
+        assert_eq!(
+            RuntimeEvent::from_evm_event(
+                evm_runtime::tracing::Event::SStore {
+                    address: addr,
+                    index,
+                    value,
+                },
+                StepEventFilter::default(),
+            ),
+            RuntimeEvent::SStore {
+                address: addr,
+                index,
+                value,
+            }
+        );
+    }
+
+    #[test]
+    fn opcodes_string_covers_all_256_opcodes() {
+        for byte in 0u8..=255 {
+            let name = String::from_utf8(opcodes_string(Opcode(byte))).unwrap();
+            assert!(!name.is_empty());
+        }
+        assert_eq!(opcodes_string(Opcode(0)), b"Stop");
+        assert_eq!(opcodes_string(Opcode(1)), b"Add");
+        assert_eq!(opcodes_string(Opcode(84)), b"SLoad");
+        assert_eq!(opcodes_string(Opcode(85)), b"SStore");
+        assert_eq!(opcodes_string(Opcode(96)), b"Push1");
+        assert_eq!(opcodes_string(Opcode(127)), b"Push32");
+        assert_eq!(opcodes_string(Opcode(241)), b"Call");
+        assert_eq!(opcodes_string(Opcode(253)), b"Revert");
+        assert_eq!(opcodes_string(Opcode(255)), b"SelfDestruct");
+        assert_eq!(opcodes_string(Opcode(12)), b"Unknown(12)");
+    }
+}

@@ -1103,4 +1103,259 @@ mod tests {
         // There are 5 main nested calls for a total of 56 elements in the callstack: 1 main + 55 nested.
         assert_eq!(listener.entries[0].len(), (depth * (subdepth + 1)) + 1);
     }
+
+    #[test]
+    fn finish_transaction_handles_leftover_call_create_and_tx_cost_only() {
+        // Leftover Call context (early exit without Exit event)
+        let mut call_listener = Listener::default();
+        call_listener.gasometer_event(GasometerEvent::RecordTransaction {
+            cost: 21_000,
+            snapshot: test_snapshot(),
+        });
+        do_transact_call_event(&mut call_listener);
+        call_listener.gasometer_event(GasometerEvent::RecordCost {
+            cost: 100,
+            snapshot: Snapshot {
+                gas_limit: 50_000,
+                memory_gas: 0,
+                used_gas: 100,
+                refunded_gas: 0,
+            },
+        });
+        call_listener.finish_transaction();
+        assert_eq!(call_listener.entries.len(), 1);
+        assert!(matches!(
+            call_listener.entries[0][&0].inner,
+            CallInner::Call {
+                res: CallResult::Error(_),
+                ..
+            }
+        ));
+
+        // Leftover Create context (early exit without Exit event)
+        let mut create_listener = Listener::default();
+        do_transact_create_event(&mut create_listener);
+        create_listener.finish_transaction();
+        assert_eq!(create_listener.entries.len(), 1);
+        assert!(matches!(
+            create_listener.entries[0][&0].inner,
+            CallInner::Create {
+                res: CreateResult::Error { .. },
+                ..
+            }
+        ));
+
+        // Legacy mode: only RecordTransaction received (cannot pay data cost)
+        let mut legacy_listener = Listener::default();
+        legacy_listener.gasometer_event(GasometerEvent::RecordTransaction {
+            cost: 21_000,
+            snapshot: test_snapshot(),
+        });
+        legacy_listener.finish_transaction();
+        assert_eq!(legacy_listener.entries.len(), 1);
+        assert!(matches!(
+            legacy_listener.entries[0][&0].inner,
+            CallInner::Call {
+                res: CallResult::Error(ref msg),
+                ..
+            } if String::from_utf8_lossy(msg).contains("data cost")
+        ));
+    }
+
+    #[test]
+    fn legacy_mode_and_early_transact_step_result_and_traps() {
+        // Legacy mode: Call (static) -> StepResult(Exit(Succeed(Returned))) directly inserts entry
+        let mut legacy = Listener::default();
+        legacy.evm_event(test_emit_evm_event(TestEvmEvent::Call, true, None));
+        legacy.gasometer_event(GasometerEvent::RecordDynamicCost {
+            gas_cost: 500,
+            memory_gas: 100,
+            gas_refund: 0,
+            snapshot: Snapshot {
+                gas_limit: 10_000,
+                memory_gas: 100,
+                used_gas: 500,
+                refunded_gas: 0,
+            },
+        });
+        legacy.gasometer_event(GasometerEvent::RecordStipend {
+            stipend: 2300,
+            snapshot: Snapshot {
+                gas_limit: 10_000,
+                memory_gas: 100,
+                used_gas: 400,
+                refunded_gas: 0,
+            },
+        });
+        legacy.gasometer_event(GasometerEvent::RecordRefund {
+            refund: 50,
+            snapshot: test_snapshot(),
+        });
+        legacy.runtime_event(RuntimeEvent::StepResult {
+            result: Err(Capture::Exit(ExitReason::Succeed(ExitSucceed::Returned))),
+            return_value: vec![0xaa, 0xbb],
+        });
+        legacy.finish_transaction();
+        assert_eq!(legacy.entries.len(), 1);
+        assert!(matches!(
+            legacy.entries[0][&0].inner,
+            CallInner::Call {
+                call_type: CallType::StaticCall,
+                res: CallResult::Output(ref out),
+                ..
+            } if out == &vec![0xaa, 0xbb]
+        ));
+
+        // EarlyTransact mode: StepResult(Trap(DelegateCall)) + PrecompileSubcall + StepResult(Exit)
+        let mut early = Listener::default();
+        early.evm_event(test_emit_evm_event(
+            TestEvmEvent::TransactCreate2,
+            false,
+            None,
+        ));
+        early.evm_event(test_emit_evm_event(TestEvmEvent::Create, false, None));
+        early.runtime_event(RuntimeEvent::StepResult {
+            result: Err(Capture::Trap(b"DelegateCall".to_vec())),
+            return_value: vec![],
+        });
+        early.evm_event(test_emit_evm_event(TestEvmEvent::Call, false, None));
+        early.runtime_event(RuntimeEvent::StepResult {
+            result: Err(Capture::Exit(ExitReason::Succeed(ExitSucceed::Stopped))),
+            return_value: vec![],
+        });
+        early.evm_event(test_emit_evm_event(
+            TestEvmEvent::Exit,
+            false,
+            Some(ExitReason::Succeed(ExitSucceed::Stopped)),
+        ));
+        early.evm_event(EvmEvent::PrecompileSubcall {
+            code_address: H160::from_low_u64_be(1),
+            transfer: None,
+            input: vec![],
+            target_gas: None,
+            is_static: false,
+            context: test_context(),
+        });
+        early.evm_event(test_emit_evm_event(TestEvmEvent::Call, false, None));
+        early.evm_event(test_emit_evm_event(
+            TestEvmEvent::Exit,
+            false,
+            Some(ExitReason::Revert(evm::ExitRevert::Reverted)),
+        ));
+        early.evm_event(test_emit_evm_event(
+            TestEvmEvent::Exit,
+            false,
+            Some(ExitReason::Succeed(ExitSucceed::Returned)),
+        ));
+        early.finish_transaction();
+        assert_eq!(early.entries.len(), 1);
+        assert_eq!(early.entries[0].len(), 3);
+        assert!(matches!(
+            early.entries[0][&1].inner,
+            CallInner::Call {
+                call_type: CallType::DelegateCall,
+                ..
+            }
+        ));
+        assert!(matches!(
+            early.entries[0][&2].inner,
+            CallInner::Call {
+                call_type: CallType::Call,
+                res: CallResult::Error(ref e),
+                ..
+            } if e == b"execution reverted"
+        ));
+    }
+
+    #[test]
+    fn exit_reasons_error_messages_and_listener_trait_dispatch() {
+        use std::borrow::Cow;
+
+        // Cover all ExitError variants in error_message()
+        let errors = vec![
+            (ExitError::StackUnderflow, "stack underflow"),
+            (ExitError::StackOverflow, "stack overflow"),
+            (ExitError::InvalidJump, "invalid jump"),
+            (ExitError::InvalidRange, "invalid range"),
+            (ExitError::DesignatedInvalid, "designated invalid"),
+            (ExitError::CallTooDeep, "call too deep"),
+            (ExitError::CreateCollision, "create collision"),
+            (ExitError::CreateContractLimit, "create contract limit"),
+            (ExitError::OutOfOffset, "out of offset"),
+            (ExitError::OutOfGas, "out of gas"),
+            (ExitError::OutOfFund, "out of funds"),
+            (ExitError::Other(Cow::Borrowed("custom err")), "custom err"),
+            (ExitError::PCUnderflow, "unexpected error"),
+        ];
+        for (err, expected) in errors {
+            assert_eq!(error_message(&err), expected.as_bytes());
+        }
+
+        // Cover Call & Create with Revert and Fatal exits, plus root Suicide and empty Exit
+        let mut listener = Listener::default();
+        assert_eq!(
+            listener.step_event_filter(),
+            StepEventFilter {
+                enable_memory: false,
+                enable_stack: false,
+            }
+        );
+
+        // First CallListNew is ignored; second CallListNew finishes tx 1 and starts tx 2
+        listener.event(Event::CallListNew());
+        listener.event(Event::Evm(test_emit_evm_event(
+            TestEvmEvent::Suicide,
+            false,
+            None,
+        )));
+        listener.event(Event::Evm(test_emit_evm_event(
+            TestEvmEvent::Create,
+            false,
+            None,
+        )));
+        listener.event(Event::Evm(test_emit_evm_event(
+            TestEvmEvent::Exit,
+            false,
+            Some(ExitReason::Revert(evm::ExitRevert::Reverted)),
+        )));
+        listener.event(Event::CallListNew());
+
+        listener.event(Event::Evm(test_emit_evm_event(
+            TestEvmEvent::TransactCreate,
+            false,
+            None,
+        )));
+        listener.event(Event::Evm(test_emit_evm_event(
+            TestEvmEvent::Exit,
+            false,
+            Some(ExitReason::Fatal(evm::ExitFatal::NotSupported)),
+        )));
+        listener.event(Event::Evm(test_emit_evm_event(
+            TestEvmEvent::TransactCall,
+            false,
+            None,
+        )));
+        listener.event(Event::Evm(test_emit_evm_event(
+            TestEvmEvent::Exit,
+            false,
+            Some(ExitReason::Fatal(evm::ExitFatal::NotSupported)),
+        )));
+        // Extra Exit on empty context_stack is safely ignored
+        listener.event(Event::Evm(test_emit_evm_event(
+            TestEvmEvent::Exit,
+            false,
+            Some(ExitReason::Succeed(ExitSucceed::Stopped)),
+        )));
+        listener.event(Event::Gasometer(test_emit_gasometer_event(
+            TestGasometerEvent::RecordCost,
+        )));
+        listener.event(Event::Runtime(test_emit_runtime_event(
+            TestRuntimeEvent::Step,
+        )));
+        listener.finish_transaction();
+
+        assert_eq!(listener.entries.len(), 2);
+        assert_eq!(listener.entries[0].len(), 2);
+        assert_eq!(listener.entries[1].len(), 2);
+    }
 }

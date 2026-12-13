@@ -35,6 +35,17 @@ void createTeams(std::vector<CKey>& signers, CAnchorData::CTeam& team) {
     }
 }
 
+CKeyID MakeEmbeddedTeamKey(uint64_t creationHeight, const uint256& blockHash) {
+    CKeyID keyData;
+    const size_t markerSize = spv::BtcAnchorMarker.size();
+    const size_t prefixLength = keyData.size() - markerSize - sizeof(uint64_t);
+    auto* ptr = keyData.begin();
+    std::memcpy(ptr, spv::BtcAnchorMarker.data(), markerSize);
+    std::memcpy(ptr + markerSize, &creationHeight, sizeof(uint64_t));
+    std::memcpy(ptr + markerSize + sizeof(uint64_t), blockHash.begin(), prefixLength);
+    return keyData;
+}
+
 BOOST_FIXTURE_TEST_SUITE(anchor_tests, SpvTestingSetup)
 
 BOOST_AUTO_TEST_CASE(anchor_order_logic)
@@ -577,6 +588,769 @@ BOOST_AUTO_TEST_CASE(is_anchor_tx_bounds_and_malformed_inputs)
         BOOST_CHECK_EQUAL(decoded.rewardKeyType, expected.rewardKeyType);
         BOOST_CHECK(decoded.rewardKeyID == expected.rewardKeyID);
     }
+}
+
+BOOST_AUTO_TEST_CASE(anchor_embedded_data_subsidy_quorum_and_best_of_two)
+{
+    // GetAnchorEmbeddedData: invalid marker fails
+    {
+        CKeyID badKey;
+        std::fill(badKey.begin(), badKey.end(), 0xAA);
+        uint64_t extractedHeight = 0;
+        std::shared_ptr<std::vector<unsigned char>> prefix;
+        BOOST_CHECK(!GetAnchorEmbeddedData(badKey, extractedHeight, prefix));
+    }
+
+    // GetAnchorEmbeddedData: valid marker round-trips height and blockhash prefix
+    {
+        const uint64_t expectedHeight = 1234567ULL;
+        const uint256 blockHash = uint256S("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        const CKeyID encoded = MakeEmbeddedTeamKey(expectedHeight, blockHash);
+
+        uint64_t extractedHeight = 0;
+        std::shared_ptr<std::vector<unsigned char>> prefix;
+        BOOST_REQUIRE(GetAnchorEmbeddedData(encoded, extractedHeight, prefix));
+        BOOST_CHECK_EQUAL(extractedHeight, expectedHeight);
+        BOOST_REQUIRE(prefix != nullptr);
+        const size_t expectedPrefixLen = CKeyID().size() - spv::BtcAnchorMarker.size() - sizeof(uint64_t);
+        BOOST_REQUIRE_EQUAL(prefix->size(), expectedPrefixLen);
+        BOOST_CHECK(std::equal(prefix->begin(), prefix->end(), blockHash.begin()));
+    }
+
+    // GetAnchorSubsidy
+    {
+        const auto& consensus = Params().GetConsensus();
+        BOOST_CHECK_EQUAL(GetAnchorSubsidy(100, 200, consensus), 0);
+        BOOST_CHECK_EQUAL(GetAnchorSubsidy(100, 100, consensus), consensus.spv.anchorSubsidy);
+        const int threePeriods = 3 * consensus.spv.subsidyIncreasePeriod;
+        BOOST_CHECK_EQUAL(
+            GetAnchorSubsidy(100 + threePeriods + 5, 100, consensus),
+            consensus.spv.anchorSubsidy + 3 * consensus.spv.subsidyIncreaseValue);
+    }
+
+    // GetMinAnchorQuorum (mainnet: 1 + (size * 2) / 3)
+    {
+        std::vector<CKey> signers;
+        CAnchorData::CTeam team;
+        createTeams(signers, team);  // 5 members
+        BOOST_CHECK_EQUAL(GetMinAnchorQuorum(team), 4u);
+
+        CAnchorData::CTeam team3;
+        for (int i = 0; i < 3; ++i) team3.insert(signers[i].GetPubKey().GetID());
+        BOOST_CHECK_EQUAL(GetMinAnchorQuorum(team3), 3u);
+
+        CAnchorData::CTeam team1;
+        team1.insert(signers[0].GetPubKey().GetID());
+        BOOST_CHECK_EQUAL(GetMinAnchorQuorum(team1), 1u);
+    }
+
+    // BestOfTwo nullptr handling
+    {
+        CAnchorIndex::AnchorRec rec;
+        rec.btcHeight = 10;
+        BOOST_CHECK(BestOfTwo(nullptr, &rec) == &rec);
+        BOOST_CHECK(BestOfTwo(&rec, nullptr) == &rec);
+        BOOST_CHECK(BestOfTwo(nullptr, nullptr) == nullptr);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(anchor_auth_message_signing_and_create_anchor)
+{
+    std::vector<CKey> signers;
+    CAnchorData::CTeam team;
+    createTeams(signers, team);
+
+    CAnchorData data;
+    data.previousAnchor = uint256S("0000000000000000000000000000000000000000000000000000000000000001");
+    data.height = 150;
+    data.blockHash = uint256S("0000000000000000000000000000000000000000000000000000000000000099");
+    data.nextTeam = team;
+
+    const uint256 signHash1 = data.GetSignHash();
+    BOOST_CHECK(!signHash1.IsNull());
+    data.height = 151;
+    BOOST_CHECK(data.GetSignHash() != signHash1);
+    data.height = 150;
+    BOOST_CHECK(data.GetSignHash() == signHash1);
+
+    // Unsigned auth message
+    CAnchorAuthMessage unsignedMsg(data);
+    BOOST_CHECK(unsignedMsg.GetSignature().empty());
+    CPubKey recovered;
+    BOOST_CHECK(!unsignedMsg.GetPubKey(recovered));
+    BOOST_CHECK(unsignedMsg.GetSigner().IsNull());
+
+    // Invalid key fails SignWithKey
+    CKey invalidKey;
+    BOOST_CHECK(!unsignedMsg.SignWithKey(invalidKey));
+    BOOST_CHECK(unsignedMsg.GetSignature().empty());
+
+    // Valid signing & key recovery
+    std::vector<CAnchorAuthMessage> auths;
+    for (int i = 0; i < 4; ++i) {
+        CAnchorAuthMessage msg(data);
+        BOOST_REQUIRE(msg.SignWithKey(signers[i]));
+        BOOST_CHECK(!msg.GetSignature().empty());
+        BOOST_CHECK(!msg.GetHash().IsNull());
+        CPubKey pk;
+        BOOST_REQUIRE(msg.GetPubKey(pk));
+        BOOST_CHECK(pk == signers[i].GetPubKey());
+        BOOST_CHECK(msg.GetSigner() == signers[i].GetPubKey().GetID());
+        auths.push_back(msg);
+    }
+    BOOST_CHECK(auths[0].GetHash() != auths[1].GetHash());
+
+    // CAnchor::Create with empty auths returns default anchor
+    const CTxDestination pkDest = PKHash(signers[0].GetPubKey());
+    CAnchor emptyAnchor = CAnchor::Create({}, pkDest);
+    BOOST_CHECK_EQUAL(emptyAnchor.height, 0u);
+    BOOST_CHECK(emptyAnchor.sigs.empty());
+
+    // CAnchor::Create with PKHash, WitV0KeyHash, ScriptHash
+    CAnchor anchorPk = CAnchor::Create(auths, pkDest);
+    BOOST_CHECK_EQUAL(anchorPk.height, 150u);
+    BOOST_CHECK_EQUAL(anchorPk.sigs.size(), 4u);
+    BOOST_CHECK_EQUAL(anchorPk.rewardKeyType, PKHashType);
+    BOOST_CHECK(anchorPk.rewardKeyID == signers[0].GetPubKey().GetID());
+    BOOST_CHECK(anchorPk.CheckAuthSigs(team));
+
+    const CTxDestination witDest = WitnessV0KeyHash(signers[1].GetPubKey());
+    CAnchor anchorWit = CAnchor::Create(auths, witDest);
+    BOOST_CHECK_EQUAL(anchorWit.rewardKeyType, WitV0KeyHashType);
+    BOOST_CHECK(anchorWit.rewardKeyID == signers[1].GetPubKey().GetID());
+
+    const CTxDestination scriptDest = ScriptHash(CScript() << OP_TRUE);
+    CAnchor anchorScript = CAnchor::Create(auths, scriptDest);
+    BOOST_CHECK_EQUAL(anchorScript.rewardKeyType, ScriptHashType);
+
+    // CheckAuthSigs fails with fewer than quorum sigs
+    CAnchor shortAnchor = anchorPk;
+    shortAnchor.sigs.resize(2);
+    BOOST_CHECK(!shortAnchor.CheckAuthSigs(team));
+
+    // CheckAuthSigs fails with duplicate sigs (unique keys < quorum)
+    CAnchor dupAnchor = anchorPk;
+    for (auto& sig : dupAnchor.sigs) {
+        sig = auths[0].GetSignature();
+    }
+    BOOST_CHECK(!dupAnchor.CheckAuthSigs(team));
+}
+
+BOOST_AUTO_TEST_CASE(anchor_index_crud_pending_unrewarded_and_load)
+{
+    LOCK(cs_main);
+    spv::CFakeSpvWrapper* fspv = static_cast<spv::CFakeSpvWrapper*>(spv::pspv.get());
+
+    // WriteBlock / ReadBlockHash
+    const uint256 missingBlock = panchors->ReadBlockHash(999);
+    BOOST_CHECK(missingBlock.IsNull());
+    const uint256 btcHash1 = uint256S("000000000000000000000000000000000000000000000000000000000000b001");
+    BOOST_CHECK(panchors->WriteBlock(10, btcHash1));
+    BOOST_CHECK(panchors->ReadBlockHash(10) == btcHash1);
+
+    // GetNextTeam with null hash returns genesis team; missing hash returns empty
+    BOOST_CHECK(panchors->GetNextTeam(uint256{}) == Params().GetGenesisTeam());
+    BOOST_CHECK(panchors->GetNextTeam(uint256S("deadbeef")).empty());
+
+    // GetAnchorConfirmations for nullptr / unknown tx
+    BOOST_CHECK_EQUAL(panchors->GetAnchorConfirmations(static_cast<const CAnchorIndex::AnchorRec*>(nullptr)), -1);
+    BOOST_CHECK_EQUAL(panchors->GetAnchorConfirmations(uint256S("deadbeef")), -1);
+
+    // Build chain of 3 anchors: tx1 (btcHeight 10) -> tx2 (btcHeight 12) -> tx3 (btcHeight 19)
+    std::vector<CKey> signers;
+    CAnchorData::CTeam team1;
+    createTeams(signers, team1);
+
+    const uint256 tx1 = uint256S("a100000000000000000000000000000000000000000000000000000000000001");
+    const uint256 tx2 = uint256S("a200000000000000000000000000000000000000000000000000000000000002");
+    const uint256 tx3 = uint256S("a300000000000000000000000000000000000000000000000000000000000003");
+
+    CAnchor a1;
+    a1.height = 15;
+    a1.nextTeam = team1;
+    BOOST_REQUIRE(panchors->AddAnchor(a1, tx1, 10));
+
+    CAnchor a2;
+    a2.height = 30;
+    a2.previousAnchor = tx1;
+    BOOST_REQUIRE(panchors->AddAnchor(a2, tx2, 12));
+
+    CAnchor a3;
+    a3.height = 45;
+    a3.previousAnchor = tx2;
+    BOOST_REQUIRE(panchors->AddAnchor(a3, tx3, 19));
+
+    BOOST_CHECK(panchors->GetNextTeam(tx1) == team1);
+    BOOST_REQUIRE(panchors->GetAnchorByBtcTx(tx2) != nullptr);
+    BOOST_CHECK_EQUAL(panchors->GetAnchorByBtcTx(tx2)->anchor.height, 30u);
+
+    // ForEachAnchorByBtcHeight: full traversal (descending) and early stop
+    std::vector<uint32_t> visitedHeights;
+    panchors->ForEachAnchorByBtcHeight([&](const CAnchorIndex::AnchorRec& rec) {
+        visitedHeights.push_back(rec.btcHeight);
+        return true;
+    });
+    BOOST_REQUIRE_EQUAL(visitedHeights.size(), 3u);
+    BOOST_CHECK_EQUAL(visitedHeights[0], 19u);
+    BOOST_CHECK_EQUAL(visitedHeights[1], 12u);
+    BOOST_CHECK_EQUAL(visitedHeights[2], 10u);
+
+    size_t earlyCount = 0;
+    panchors->ForEachAnchorByBtcHeight([&](const CAnchorIndex::AnchorRec&) {
+        ++earlyCount;
+        return false;
+    });
+    BOOST_CHECK_EQUAL(earlyCount, 1u);
+
+    // Set SPV height to 20:
+    // tx3 (btcHeight 19) has 2 confs (< 6, skipped by GetUnrewarded, >= minConfirmations=1? mainnet minConfirmations=6!)
+    // Let's check with spvLastHeight = 24:
+    // tx3 (19): 6 confs, tx2 (12): 13 confs, tx1 (10): 15 confs.
+    // With spvLastHeight = 20: tx1 has 11 confs, tx2 has 9 confs, tx3 has 2 confs.
+    fspv->lastBlockHeight = 20;
+    panchors->UpdateLastHeight(20);
+    BOOST_CHECK_EQUAL(panchors->GetAnchorConfirmations(tx1), 11);
+    BOOST_CHECK_EQUAL(panchors->GetAnchorConfirmations(tx2), 9);
+    BOOST_CHECK_EQUAL(panchors->GetAnchorConfirmations(tx3), 2);
+
+    // When spvLastHeight < btcHeight -> 0 confirmations
+    panchors->UpdateLastHeight(5);
+    BOOST_CHECK_EQUAL(panchors->GetAnchorConfirmations(tx1), 0);
+
+    // Activate at height 24 so tx3 is active (6 confs), mark tx1 as rewarded, verify GetUnrewarded returns {tx2, tx3}
+    fspv->lastBlockHeight = 24;
+    panchors->UpdateLastHeight(24);
+    BOOST_CHECK(panchors->ActivateBestAnchor(true));
+    BOOST_REQUIRE(panchors->GetActiveAnchor() != nullptr);
+    BOOST_CHECK(panchors->GetActiveAnchor()->txHash == tx3);
+
+    pcustomcsview->AddRewardForAnchor(tx1, uint256S("9999"));
+    auto unrewarded = panchors->GetUnrewarded();
+    BOOST_CHECK_EQUAL(unrewarded.count(tx1), 0u);
+    BOOST_CHECK_EQUAL(unrewarded.count(tx2), 1u);
+    BOOST_CHECK_EQUAL(unrewarded.count(tx3), 1u);
+
+    // Pending DB operations
+    CAnchorIndex::AnchorRec pendingRec{a3, uint256S("b1"), 25};
+    BOOST_CHECK(panchors->AddToAnchorPending(pendingRec));
+    CAnchorIndex::AnchorRec fetchedPending;
+    BOOST_CHECK(panchors->GetPendingByBtcTx(pendingRec.txHash, fetchedPending));
+    BOOST_CHECK_EQUAL(fetchedPending.btcHeight, 25u);
+
+    size_t pendingCount = 0;
+    panchors->ForEachPending([&](const uint256&, CAnchorIndex::AnchorRec&) { ++pendingCount; });
+    BOOST_CHECK_EQUAL(pendingCount, 1u);
+
+    panchors->DeletePendingByBtcTx(pendingRec.txHash);
+    BOOST_CHECK(!panchors->GetPendingByBtcTx(pendingRec.txHash, fetchedPending));
+    // Deleting non-existent pending is a safe no-op
+    panchors->DeletePendingByBtcTx(pendingRec.txHash);
+
+    // DeleteAnchorByBtcTx on active chain parent reverts top to previousAnchor
+    BOOST_CHECK(!panchors->DeleteAnchorByBtcTx(uint256S("deadbeef")));
+    BOOST_CHECK(panchors->DeleteAnchorByBtcTx(tx2));
+    BOOST_REQUIRE(panchors->GetActiveAnchor() != nullptr);
+    BOOST_CHECK(panchors->GetActiveAnchor()->txHash == tx1);
+
+    // Load reloads persisted anchors from LevelDB and re-activates
+    BOOST_CHECK(panchors->Load());
+    BOOST_REQUIRE(panchors->GetActiveAnchor() != nullptr);
+    BOOST_CHECK(panchors->GetActiveAnchor()->txHash == tx1);
+
+    // CheckActiveAnchor prunes auths older than confirmed anchor height + 1
+    CAnchorAuthMessage oldAuth;
+    oldAuth.height = 10;
+    CAnchorAuthMessage newAuth;
+    newAuth.height = 50;
+    panchorauths->AddAuth(oldAuth);
+    panchorauths->AddAuth(newAuth);
+    panchors->CheckActiveAnchor(24, true);
+    BOOST_CHECK(panchorauths->GetAuth(oldAuth.GetHash()) == nullptr);
+    BOOST_CHECK(panchorauths->GetAuth(newAuth.GetHash()) != nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(validate_anchor_and_confirm_messages)
+{
+    LOCK(cs_main);
+
+    const uint64_t dakotaHeight = static_cast<uint64_t>(Params().GetConsensus().DF6DakotaHeight);
+    const uint256 blockHash = uint256S("1111111111111111111111111111111111111111111111111111111111111111");
+
+    // ValidateAnchor: nextTeam size != 1 fails
+    {
+        CAnchor anc;
+        BOOST_CHECK(!ValidateAnchor(anc));
+        std::vector<CKey> signers;
+        createTeams(signers, anc.nextTeam);
+        BOOST_CHECK(!ValidateAnchor(anc));
+    }
+
+    // ValidateAnchor: sigs.size() > anchoringTeamSize fails
+    {
+        CAnchor anc;
+        anc.nextTeam.insert(MakeEmbeddedTeamKey(dakotaHeight, blockHash));
+        anc.sigs.resize(Params().GetConsensus().mn.anchoringTeamSize + 1);
+        BOOST_CHECK(!ValidateAnchor(anc));
+    }
+
+    // ValidateAnchor: bad marker fails
+    {
+        CAnchor anc;
+        CKeyID badKey;
+        std::fill(badKey.begin(), badKey.end(), 0x55);
+        anc.nextTeam.insert(badKey);
+        BOOST_CHECK(!ValidateAnchor(anc));
+    }
+
+    // ValidateAnchor: creation height < DF6DakotaHeight fails
+    {
+        CAnchor anc;
+        anc.nextTeam.insert(MakeEmbeddedTeamKey(dakotaHeight - 1, blockHash));
+        BOOST_CHECK(!ValidateAnchor(anc));
+    }
+
+    // ValidateAnchor: creation height >= DF6DakotaHeight with valid marker passes
+    {
+        CAnchor anc;
+        anc.nextTeam.insert(MakeEmbeddedTeamKey(dakotaHeight, blockHash));
+        BOOST_CHECK(ValidateAnchor(anc));
+    }
+
+    // CAnchorConfirmData & CAnchorConfirmDataPlus sign hashes
+    std::vector<CKey> signers;
+    CAnchorData::CTeam team;
+    createTeams(signers, team);
+
+    const uint256 btcTxHash = uint256S("cc00000000000000000000000000000000000000000000000000000000000001");
+    CAnchorConfirmData cdata{btcTxHash, 100, 50, signers[0].GetPubKey().GetID(), PKHashType};
+    CAnchorConfirmDataPlus cdataPlus{btcTxHash, 100, 50, signers[0].GetPubKey().GetID(), PKHashType, blockHash, 700000};
+    BOOST_CHECK(!cdata.GetSignHash().IsNull());
+    BOOST_CHECK(!cdataPlus.GetSignHash().IsNull());
+    BOOST_CHECK(cdata.GetSignHash() != cdataPlus.GetSignHash());
+
+    // CAnchorConfirmMessage::CreateSigned with valid & invalid keys
+    CAnchor anchor;
+    anchor.height = 100;
+    anchor.blockHash = blockHash;
+    anchor.rewardKeyID = signers[0].GetPubKey().GetID();
+    anchor.rewardKeyType = PKHashType;
+    anchor.nextTeam.insert(MakeEmbeddedTeamKey(dakotaHeight, blockHash));
+
+    auto signedOpt = CAnchorConfirmMessage::CreateSigned(anchor, 50, btcTxHash, signers[0], 700000);
+    BOOST_REQUIRE(signedOpt.has_value());
+    BOOST_CHECK(!signedOpt->GetHash().IsNull());
+    BOOST_CHECK(signedOpt->GetSigner() == signers[0].GetPubKey().GetID());
+
+    CKey invalidKey;
+    auto badSignedOpt = CAnchorConfirmMessage::CreateSigned(anchor, 50, btcTxHash, invalidKey, 700000);
+    BOOST_REQUIRE(badSignedOpt.has_value());
+    BOOST_CHECK(badSignedOpt->GetSigner().IsNull());
+
+    // CAnchorFinalizationMessage::CheckConfirmSigs & CAnchorFinalizationMessagePlus::CheckConfirmSigs
+    CAnchorFinalizationMessage finMsg(cdata);
+    finMsg.currentTeam = team;
+    BOOST_CHECK(!finMsg.CheckConfirmSigs());
+    std::vector<unsigned char> finSig;
+    BOOST_REQUIRE(signers[0].SignCompact(finMsg.GetSignHash(), finSig));
+    finMsg.sigs.push_back(finSig);
+    BOOST_CHECK(finMsg.CheckConfirmSigs());
+
+    CAnchorFinalizationMessagePlus finPlus(cdataPlus);
+    const int teamInterval = Params().GetConsensus().mn.anchoringTeamChange;
+    const int confirmTeamHeight = ((Params().GetConsensus().DF6DakotaHeight / teamInterval) + 1) * teamInterval;
+    // No confirm team set at confirmTeamHeight -> returns 0
+    BOOST_CHECK_EQUAL(finPlus.CheckConfirmSigs(confirmTeamHeight), 0u);
+    pcustomcsview->SetAnchorTeams(team, team, confirmTeamHeight);
+    for (int i = 0; i < 3; ++i) {
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(signers[i].SignCompact(finPlus.GetSignHash(), sig));
+        finPlus.sigs.push_back(sig);
+    }
+    BOOST_CHECK_EQUAL(finPlus.CheckConfirmSigs(confirmTeamHeight), 3u);
+}
+
+BOOST_AUTO_TEST_CASE(anchor_auth_index_and_awaiting_confirms_containers)
+{
+    LOCK(cs_main);
+
+    std::vector<CKey> signers;
+    CAnchorData::CTeam team;
+    createTeams(signers, team);
+
+    // CAnchorAuthIndex: AddAuth, GetAuth, GetVote, ForEachAnchorAuthByHeight, PruneOlderThan
+    CAnchorAuthMessage m1;
+    m1.height = 100;
+    m1.blockHash = uint256S("01");
+    BOOST_REQUIRE(m1.SignWithKey(signers[0]));
+
+    CAnchorAuthMessage m2;
+    m2.height = 200;
+    m2.blockHash = uint256S("02");
+    BOOST_REQUIRE(m2.SignWithKey(signers[1]));
+
+    BOOST_CHECK(panchorauths->AddAuth(m1));
+    BOOST_CHECK(!panchorauths->AddAuth(m1));  // duplicate
+    BOOST_CHECK(panchorauths->AddAuth(m2));
+
+    BOOST_REQUIRE(panchorauths->GetAuth(m1.GetHash()) != nullptr);
+    BOOST_CHECK(panchorauths->GetAuth(uint256S("9999")) == nullptr);
+    BOOST_REQUIRE(panchorauths->GetVote(m1.GetSignHash(), signers[0].GetPubKey().GetID()) != nullptr);
+    BOOST_CHECK(panchorauths->GetVote(m1.GetSignHash(), signers[2].GetPubKey().GetID()) == nullptr);
+
+    std::vector<uint32_t> heights;
+    panchorauths->ForEachAnchorAuthByHeight([&](const CAnchorAuthIndex::Auth& a) {
+        heights.push_back(a.height);
+        return true;
+    });
+    BOOST_REQUIRE_EQUAL(heights.size(), 2u);
+    BOOST_CHECK_EQUAL(heights[0], 200u);
+    BOOST_CHECK_EQUAL(heights[1], 100u);
+
+    size_t stopped = 0;
+    panchorauths->ForEachAnchorAuthByHeight([&](const CAnchorAuthIndex::Auth&) {
+        ++stopped;
+        return false;
+    });
+    BOOST_CHECK_EQUAL(stopped, 1u);
+
+    panchorauths->PruneOlderThan(150);
+    BOOST_CHECK(panchorauths->GetAuth(m1.GetHash()) == nullptr);
+    BOOST_CHECK(panchorauths->GetAuth(m2.GetHash()) != nullptr);
+
+    // CAnchorAwaitingConfirms: Add, GetConfirm, ForEachConfirm, GetQuorumFor, EraseAnchor, Clear
+    panchorAwaitingConfirms->Clear();
+    const uint256 btcTx = uint256S("dd00000000000000000000000000000000000000000000000000000000000001");
+    CAnchor anchor;
+    anchor.height = 100;
+    anchor.blockHash = uint256S("aa");
+    anchor.rewardKeyID = signers[0].GetPubKey().GetID();
+    anchor.rewardKeyType = PKHashType;
+
+    // Add 3 valid team confirms + 1 outsider confirm (quorum for 5-member team is 4)
+    CKey outsider;
+    outsider.MakeNewKey(true);
+    auto outsiderMsg = CAnchorConfirmMessage::CreateSigned(anchor, 50, btcTx, outsider, 700100);
+    BOOST_REQUIRE(outsiderMsg.has_value());
+    BOOST_CHECK(panchorAwaitingConfirms->Add(*outsiderMsg));
+    BOOST_CHECK(!panchorAwaitingConfirms->Add(*outsiderMsg));  // duplicate
+
+    for (int i = 0; i < 3; ++i) {
+        auto cm = CAnchorConfirmMessage::CreateSigned(anchor, 50, btcTx, signers[i], 700100);
+        BOOST_REQUIRE(cm.has_value());
+        BOOST_CHECK(panchorAwaitingConfirms->Add(*cm));
+        BOOST_CHECK(panchorAwaitingConfirms->GetConfirm(cm->GetHash()) != nullptr);
+    }
+    BOOST_CHECK(panchorAwaitingConfirms->GetConfirm(uint256S("9999")) == nullptr);
+
+    // 4 total confirms, but only 3 from team -> quorum (4) not met
+    BOOST_CHECK(panchorAwaitingConfirms->GetQuorumFor(team).empty());
+
+    // Add 4th team signer -> quorum met
+    auto cm4 = CAnchorConfirmMessage::CreateSigned(anchor, 50, btcTx, signers[3], 700100);
+    BOOST_REQUIRE(cm4.has_value());
+    BOOST_CHECK(panchorAwaitingConfirms->Add(*cm4));
+    auto quorumRes = panchorAwaitingConfirms->GetQuorumFor(team);
+    BOOST_CHECK_EQUAL(quorumRes.size(), 4u);
+
+    size_t confirmCount = 0;
+    panchorAwaitingConfirms->ForEachConfirm([&](const CAnchorConfirmMessage&) { ++confirmCount; });
+    BOOST_CHECK_EQUAL(confirmCount, 5u);
+
+    BOOST_CHECK(panchorAwaitingConfirms->EraseAnchor(btcTx));
+    BOOST_CHECK(!panchorAwaitingConfirms->EraseAnchor(btcTx));
+    panchorAwaitingConfirms->Clear();
+}
+
+struct RegtestSpvChainSetup : public TestChain100Setup {
+    int origDakotaHeight;
+    RegtestSpvChainSetup() {
+        origDakotaHeight = Params().GetConsensus().DF6DakotaHeight;
+        const_cast<Consensus::Params&>(Params().GetConsensus()).DF6DakotaHeight = 1;
+        spv::pspv = std::make_unique<spv::CFakeSpvWrapper>();
+    }
+    ~RegtestSpvChainSetup() {
+        spv::pspv->Disconnect();
+        spv::pspv.reset();
+        const_cast<Consensus::Params&>(Params().GetConsensus()).DF6DakotaHeight = origDakotaHeight;
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(contextual_validate_anchor_validate_auth_and_create_best_anchor, RegtestSpvChainSetup)
+{
+    LOCK(cs_main);
+
+    const auto& consensus = Params().GetConsensus();
+    const int freq = consensus.mn.anchoringFrequency;          // 15 on regtest
+    const int64_t timeDepth = consensus.mn.anchoringTimeDepth; // 3h on regtest
+
+    // Space block timestamps so that at creationHeight = 60, block 30 is > 3h older than block 60
+    // and block 31 is within 3h of block 60.
+    const uint64_t creationHeight = 60;
+    const uint32_t expectedAnchorHeight = 30;
+    const uint32_t baseTime = ::ChainActive()[0]->nTime;
+    for (int h = 0; h <= ::ChainActive().Height(); ++h) {
+        if (h <= static_cast<int>(expectedAnchorHeight)) {
+            ::ChainActive()[h]->nTime = baseTime + h * 10;
+        } else {
+            ::ChainActive()[h]->nTime = baseTime + expectedAnchorHeight * 10 + static_cast<uint32_t>(timeDepth) + 600 + h * 10;
+        }
+    }
+
+    const CBlockIndex* creationBlock = ::ChainActive()[creationHeight];
+    const CBlockIndex* anchorBlockIdx = ::ChainActive()[expectedAnchorHeight];
+    BOOST_REQUIRE(creationBlock != nullptr);
+    BOOST_REQUIRE(anchorBlockIdx != nullptr);
+
+    CAnchorData validData;
+    validData.height = expectedAnchorHeight;
+    validData.blockHash = anchorBlockIdx->GetBlockHash();
+    validData.nextTeam.insert(MakeEmbeddedTeamKey(creationHeight, creationBlock->GetBlockHash()));
+
+    CBlockIndex outBlock;
+    uint64_t outCreationHeight = 0;
+
+    // 1. Valid ContextualValidateAnchor
+    BOOST_CHECK(ContextualValidateAnchor(validData, outBlock, outCreationHeight));
+    BOOST_CHECK_EQUAL(outCreationHeight, creationHeight);
+    BOOST_CHECK(outBlock.GetBlockHash() == anchorBlockIdx->GetBlockHash());
+
+    // 2. Missing previousAnchor fails
+    {
+        CAnchorData d = validData;
+        d.previousAnchor = uint256S("000000000000000000000000000000000000000000000000000000000000dead");
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+    }
+
+    // 3. previousAnchor height >= anchor.height fails
+    {
+        CAnchor prevAnc;
+        prevAnc.height = expectedAnchorHeight;
+        const uint256 prevTx = uint256S("aa11");
+        BOOST_REQUIRE(panchors->AddAnchor(prevAnc, prevTx, 10));
+        CAnchorData d = validData;
+        d.previousAnchor = prevTx;
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+        BOOST_REQUIRE(panchors->DeleteAnchorByBtcTx(prevTx));
+    }
+
+    // 4. anchor.height not in active chain sets outCreationHeight = max
+    {
+        CAnchorData d = validData;
+        d.height = static_cast<uint32_t>(::ChainActive().Height() + 50);
+        outCreationHeight = 0;
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+        BOOST_CHECK_EQUAL(outCreationHeight, std::numeric_limits<uint64_t>::max());
+    }
+
+    // 5. blockHash mismatch fails
+    {
+        CAnchorData d = validData;
+        d.blockHash = uint256S("ffffffff");
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+    }
+
+    // 6. nextTeam empty fails
+    {
+        CAnchorData d = validData;
+        d.nextTeam.clear();
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+    }
+
+    // 7. bad embedded marker fails
+    {
+        CAnchorData d = validData;
+        d.nextTeam.clear();
+        CKeyID bad;
+        std::fill(bad.begin(), bad.end(), 0x11);
+        d.nextTeam.insert(bad);
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+    }
+
+    // 8. creationHeight not divisible by anchoringFrequency fails
+    {
+        CAnchorData d = validData;
+        d.nextTeam.clear();
+        d.nextTeam.insert(MakeEmbeddedTeamKey(creationHeight + 1, creationBlock->GetBlockHash()));
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+    }
+
+    // 9. creationHeight not in active chain sets outCreationHeight = max
+    {
+        const uint64_t futureCreation = static_cast<uint64_t>(((::ChainActive().Height() / freq) + 2) * freq);
+        CAnchorData d = validData;
+        d.nextTeam.clear();
+        d.nextTeam.insert(MakeEmbeddedTeamKey(futureCreation, creationBlock->GetBlockHash()));
+        outCreationHeight = 0;
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+        BOOST_CHECK_EQUAL(outCreationHeight, std::numeric_limits<uint64_t>::max());
+    }
+
+    // 10. hashPrefix mismatch fails
+    {
+        CAnchorData d = validData;
+        d.nextTeam.clear();
+        d.nextTeam.insert(MakeEmbeddedTeamKey(creationHeight, uint256S("9999999999999999")));
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+    }
+
+    // 11. anchor.height mismatch vs computed height fails
+    {
+        CAnchorData d = validData;
+        d.height = expectedAnchorHeight - freq;
+        d.blockHash = ::ChainActive()[d.height]->GetBlockHash();
+        BOOST_CHECK(!ContextualValidateAnchor(d, outBlock, outCreationHeight));
+    }
+
+    // ValidateAuth & CreateBestAnchor
+    std::vector<CKey> signers;
+    CAnchorData::CTeam team;
+    createTeams(signers, team);
+
+    CAnchorAuthMessage auth(validData);
+
+    // No auth team at creationHeight -> ValidateAuth fails
+    BOOST_REQUIRE(auth.SignWithKey(signers[0]));
+    BOOST_CHECK(!panchorauths->ValidateAuth(auth));
+
+    // Register auth team
+    pcustomcsview->SetAnchorTeams(team, team, static_cast<int>(creationHeight));
+
+    // Unsigned auth -> cannot recover pubkey -> fails
+    CAnchorAuthMessage unsignedAuth(validData);
+    BOOST_CHECK(!panchorauths->ValidateAuth(unsignedAuth));
+
+    // Outsider signer -> not in team -> fails
+    CKey outsider;
+    outsider.MakeNewKey(true);
+    CAnchorAuthMessage outsiderAuth(validData);
+    BOOST_REQUIRE(outsiderAuth.SignWithKey(outsider));
+    BOOST_CHECK(!panchorauths->ValidateAuth(outsiderAuth));
+
+    // Out-of-range height -> fails
+    CAnchorAuthMessage futureAuth(validData);
+    futureAuth.height = static_cast<uint32_t>(::ChainActive().Height() + 10);
+    BOOST_REQUIRE(futureAuth.SignWithKey(signers[0]));
+    BOOST_CHECK(!panchorauths->ValidateAuth(futureAuth));
+
+    // Valid auth passes ValidateAuth
+    BOOST_CHECK(panchorauths->ValidateAuth(auth));
+
+    // CreateBestAnchor picks valid auth when regtest quorum (1) is met
+    BOOST_CHECK(panchorauths->AddAuth(auth));
+    const CTxDestination rewardDest = PKHash(signers[0].GetPubKey());
+    CAnchor best = panchorauths->CreateBestAnchor(rewardDest);
+    BOOST_CHECK_EQUAL(best.height, expectedAnchorHeight);
+    BOOST_CHECK(best.blockHash == anchorBlockIdx->GetBlockHash());
+    BOOST_CHECK_EQUAL(best.sigs.size(), 1u);
+
+    // Active top anchor checks in ValidateAuth:
+    // Add an active top anchor at height 15, then verify null previousAnchor and wrong previousAnchor fail
+    const uint256 topTx = uint256S("000000000000000000000000000000000000000000000000000000000000c001");
+    CAnchor topAnc;
+    topAnc.height = 15;
+    BOOST_REQUIRE(panchors->AddAnchor(topAnc, topTx, 10));
+    panchors->UpdateLastHeight(20);
+    BOOST_REQUIRE(panchors->ActivateBestAnchor(true));
+
+    // auth has null previousAnchor while topAnchor exists -> fails
+    BOOST_CHECK(!panchorauths->ValidateAuth(auth));
+
+    // auth has wrong previousAnchor -> fails
+    CAnchorAuthMessage wrongPrevAuth(validData);
+    wrongPrevAuth.previousAnchor = uint256S("000000000000000000000000000000000000000000000000000000000000c002");
+    BOOST_REQUIRE(wrongPrevAuth.SignWithKey(signers[0]));
+    BOOST_CHECK(!panchorauths->ValidateAuth(wrongPrevAuth));
+
+    // auth chains from topTx -> passes
+    CAnchorAuthMessage chainedAuth(validData);
+    chainedAuth.previousAnchor = topTx;
+    BOOST_REQUIRE(chainedAuth.SignWithKey(signers[0]));
+    BOOST_CHECK(panchorauths->ValidateAuth(chainedAuth));
+}
+
+BOOST_FIXTURE_TEST_CASE(awaiting_confirms_validate_and_revote, RegtestSpvChainSetup)
+{
+    LOCK(cs_main);
+
+    std::vector<CKey> signers;
+    CAnchorData::CTeam team;
+    createTeams(signers, team);
+
+    const int tipHeight = ::ChainActive().Height();
+    const uint32_t anchorHeight = 30;
+    const uint256 anchorBlockHash = ::ChainActive()[anchorHeight]->GetBlockHash();
+    const uint256 btcTx = uint256S("ee00000000000000000000000000000000000000000000000000000000000001");
+
+    CAnchor anchor;
+    anchor.height = anchorHeight;
+    anchor.blockHash = anchorBlockHash;
+    anchor.rewardKeyID = signers[0].GetPubKey().GetID();
+    anchor.rewardKeyType = PKHashType;
+
+    // 1. Unsigned confirm -> false
+    CAnchorConfirmMessage unsignedMsg;
+    BOOST_CHECK(!panchorAwaitingConfirms->Validate(unsignedMsg));
+
+    // 2. Signed confirm, no confirm team at tipHeight -> false
+    auto validMsgOpt = CAnchorConfirmMessage::CreateSigned(anchor, 15, btcTx, signers[0], 500);
+    BOOST_REQUIRE(validMsgOpt.has_value());
+    BOOST_CHECK(!panchorAwaitingConfirms->Validate(*validMsgOpt));
+
+    // ReVote with no confirm team is a safe no-op
+    panchorAwaitingConfirms->ReVote();
+
+    // 3. Set confirm team (aligned to anchoringTeamChange), outsider signer -> false
+    const int teamChange = Params().GetConsensus().mn.anchoringTeamChange;
+    const int alignedTeamHeight = tipHeight - (tipHeight % teamChange);
+    pcustomcsview->SetAnchorTeams(team, team, alignedTeamHeight);
+    CKey outsider;
+    outsider.MakeNewKey(true);
+    auto outsiderMsg = CAnchorConfirmMessage::CreateSigned(anchor, 15, btcTx, outsider, 500);
+    BOOST_REQUIRE(outsiderMsg.has_value());
+    BOOST_CHECK(!panchorAwaitingConfirms->Validate(*outsiderMsg));
+
+    // 4. Signer in confirm team, but no masternode registered -> false
+    BOOST_CHECK(!panchorAwaitingConfirms->Validate(*validMsgOpt));
+
+    // 5. Register active masternode for signers[0]
+    CMasternode mn;
+    mn.ownerType = 1;
+    mn.ownerAuthAddress = signers[0].GetPubKey().GetID();
+    mn.operatorType = 1;
+    mn.operatorAuthAddress = signers[0].GetPubKey().GetID();
+    mn.creationHeight = 1;
+    mn.resignHeight = -1;
+    mn.mintedBlocks = 1;
+    const uint256 mnId = uint256S("000000000000000000000000000000000000000000000000000000000000f001");
+    BOOST_REQUIRE(pcustomcsview->CreateMasternode(mnId, mn, 0).ok);
+
+    // 6. Anchor height out of range -> false
+    {
+        CAnchor badHeightAnc = anchor;
+        badHeightAnc.height = static_cast<uint32_t>(tipHeight + 50);
+        auto badHeightMsg = CAnchorConfirmMessage::CreateSigned(badHeightAnc, 15, btcTx, signers[0], 500);
+        BOOST_REQUIRE(badHeightMsg.has_value());
+        BOOST_CHECK(!panchorAwaitingConfirms->Validate(*badHeightMsg));
+    }
+
+    // 7. Block hash mismatch -> false
+    {
+        CAnchor badHashAnc = anchor;
+        badHashAnc.blockHash = uint256S("ffffffff");
+        auto badHashMsg = CAnchorConfirmMessage::CreateSigned(badHashAnc, 15, btcTx, signers[0], 500);
+        BOOST_REQUIRE(badHashMsg.has_value());
+        BOOST_CHECK(!panchorAwaitingConfirms->Validate(*badHashMsg));
+    }
+
+    // 8. Valid confirm passes Validate
+    BOOST_CHECK(panchorAwaitingConfirms->Validate(*validMsgOpt));
+
+    // 9. Already paid anchor -> false
+    pcustomcsview->AddRewardForAnchor(btcTx, uint256S("1234"));
+    BOOST_CHECK(!panchorAwaitingConfirms->Validate(*validMsgOpt));
+
+    // ReVote with confirm team set executes cleanly
+    panchorAwaitingConfirms->ReVote();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -140,3 +140,131 @@ pub fn get_dst20_system_tx_trace(
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use ethereum_types::{H160, U256};
+
+    use super::{
+        formatters::call_tracer::CallTracerInner,
+        get_dst20_system_tx_trace,
+        tracing::{Event, Listener, StepEventFilter},
+        types::single::{Call, TraceType, TracerInput, TransactionTrace},
+        EvmTracer,
+    };
+
+    #[derive(Default)]
+    struct RecordingListener {
+        events: Vec<Event>,
+        filter: StepEventFilter,
+    }
+
+    impl Listener for RecordingListener {
+        fn event(&mut self, event: Event) {
+            self.events.push(event);
+        }
+
+        fn step_event_filter(&self) -> StepEventFilter {
+            self.filter
+        }
+    }
+
+    #[test]
+    fn evm_tracer_proxies_gasometer_runtime_and_evm_events() {
+        let listener = Rc::new(RefCell::new(RecordingListener {
+            events: Vec::new(),
+            filter: StepEventFilter {
+                enable_stack: true,
+                enable_memory: false,
+            },
+        }));
+
+        // Exercise ListenerProxy forwarding for all three listener traits directly.
+        let tracer = Rc::new(RefCell::new(EvmTracer::new(Rc::clone(&listener))));
+        let mut proxy = super::ListenerProxy(Rc::clone(&tracer));
+        super::GasometerListener::event(
+            &mut proxy,
+            evm::gasometer::tracing::Event::RecordTransaction {
+                cost: 21_000,
+                snapshot: None,
+            },
+        );
+        super::RuntimeListener::event(
+            &mut proxy,
+            evm_runtime::tracing::Event::SLoad {
+                address: H160::from_low_u64_be(1),
+                index: Default::default(),
+                value: Default::default(),
+            },
+        );
+        super::EvmListener::event(
+            &mut proxy,
+            evm::tracing::Event::Suicide {
+                address: H160::from_low_u64_be(2),
+                target: H160::from_low_u64_be(3),
+                balance: U256::from(10u64),
+            },
+        );
+
+        // Also exercise EvmTracer::trace closure return value propagation.
+        let ret = EvmTracer::new(Rc::clone(&listener)).trace(|| 42u32);
+        assert_eq!(ret, 42);
+
+        let events = &listener.borrow().events;
+        assert_eq!(events.len(), 3);
+        assert!(matches!(events[0], Event::Gasometer(_)));
+        assert!(matches!(events[1], Event::Runtime(_)));
+        assert!(matches!(events[2], Event::Evm(_)));
+    }
+
+    #[test]
+    fn get_dst20_system_tx_trace_covers_all_tracer_variants() {
+        let addr = H160::from_low_u64_be(0xdead);
+
+        let raw = get_dst20_system_tx_trace(
+            addr,
+            (
+                TracerInput::None,
+                TraceType::Raw {
+                    disable_storage: false,
+                    disable_memory: false,
+                    disable_stack: false,
+                },
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            raw,
+            TransactionTrace::Raw {
+                gas,
+                failed: false,
+                ref return_value,
+                ref struct_logs,
+            } if gas == U256::zero() && return_value.is_empty() && struct_logs.is_empty()
+        ));
+
+        let blockscout =
+            get_dst20_system_tx_trace(addr, (TracerInput::Blockscout, TraceType::CallList))
+                .unwrap();
+        assert!(matches!(blockscout, TransactionTrace::CallList(ref v) if v.is_empty()));
+
+        let call_tracer =
+            get_dst20_system_tx_trace(addr, (TracerInput::CallTracer, TraceType::CallList))
+                .unwrap();
+        match call_tracer {
+            TransactionTrace::CallListNested(Call::CallTracer(call)) => {
+                assert_eq!(call.from, addr);
+                assert_eq!(call.gas, U256::MAX);
+                assert_eq!(call.gas_used, U256::zero());
+                assert!(matches!(call.inner, CallTracerInner::Create { .. }));
+            }
+            other => panic!("unexpected call_tracer variant: {other:?}"),
+        }
+
+        let err =
+            get_dst20_system_tx_trace(addr, (TracerInput::None, TraceType::CallList)).unwrap_err();
+        assert!(err.to_string().contains("failed to resolve tracer format"));
+    }
+}

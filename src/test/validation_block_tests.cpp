@@ -8,15 +8,24 @@
 #include <chainparams.h>
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
+#include <dfi/govvariables/attributes.h>
+#include <dfi/masternodes.h>
 #include <miner.h>
+#include <policy/policy.h>
 #include <pos.h>
+#include <pos_kernel.h>
 #include <random.h>
+#include <script/sign.h>
 #include <script/standard.h>
+#include <streams.h>
 #include <test/setup_common.h>
+#include <txmempool.h>
+#include <undo.h>
 #include <util/time.h>
 #include <validation.h>
 #include <validationinterface.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <thread>
@@ -387,4 +396,759 @@ BOOST_AUTO_TEST_CASE(mainnet_df25_height_alignment)
     BOOST_CHECK(!Consensus::IsDF25Active(6564034, consensus));
     BOOST_CHECK(Consensus::IsDF25Active(6564035, consensus));
 }
+
+namespace {
+
+// Build a valid PoS-signed regtest block on top of an arbitrary parent block index.
+std::shared_ptr<CBlock> BuildSignedBlock(const CBlockIndex* pprev,
+                                         const uint256& masternodeID,
+                                         uint32_t mintedBlocks,
+                                         const std::vector<CMutableTransaction>& txns = {},
+                                         int64_t timeOverride = 0,
+                                         uint32_t extraNonceSeed = 0)
+{
+    const auto it = testMasternodeKeys.find(masternodeID);
+    BOOST_REQUIRE(it != testMasternodeKeys.end());
+    const CKey& minterKey = it->second.operatorKey;
+    const CScript scriptPubKey = CScript() << ToByteVector(minterKey.GetPubKey()) << OP_CHECKSIG;
+
+    const int nHeight = pprev->nHeight + 1;
+    const Consensus::Params& consensus = Params().GetConsensus();
+
+    auto pblock = std::make_shared<CBlock>();
+    pblock->nVersion = ComputeBlockVersion(pprev, consensus);
+    pblock->hashPrevBlock = pprev->GetBlockHash();
+    const int64_t minTime = std::max(pprev->GetMedianTimePast() + 1, pprev->GetBlockTime() + 1);
+    pblock->nTime = (timeOverride > 0) ? timeOverride : static_cast<uint32_t>(std::max<int64_t>(minTime, GetTime()));
+    pblock->nBits = pos::GetNextWorkRequired(pprev, pblock->nTime, consensus);
+    pblock->deprecatedHeight = static_cast<uint64_t>(nHeight);
+    pblock->mintedBlocks = mintedBlocks;
+    pblock->stakeModifier = pos::ComputeStakeModifier(pprev->stakeModifier, minterKey.GetPubKey().GetID());
+
+    CMutableTransaction coinbaseTx;
+    coinbaseTx.vin.resize(1);
+    coinbaseTx.vin[0].prevout.SetNull();
+    coinbaseTx.vin[0].scriptSig = CScript() << nHeight << CScriptNum(extraNonceSeed) << OP_0;
+    coinbaseTx.vout.resize(1);
+    coinbaseTx.vout[0].scriptPubKey = scriptPubKey;
+    coinbaseTx.vout[0].nValue = GetBlockSubsidy(nHeight, consensus);
+
+    pblock->vtx.clear();
+    pblock->vtx.push_back(MakeTransactionRef(std::move(coinbaseTx)));
+    for (const auto& tx : txns) {
+        pblock->vtx.push_back(MakeTransactionRef(tx));
+    }
+
+    if (IsWitnessEnabled(pprev, consensus)) {
+        GenerateCoinbaseCommitment(*pblock, pprev, consensus);
+    }
+
+    pblock->hashMerkleRoot = BlockMerkleRoot(*pblock);
+    BOOST_REQUIRE(minterKey.SignCompact(pblock->GetHashToSign(), pblock->sig));
+    return pblock;
+}
+
+std::shared_ptr<CBlock> MineNextBlock(const uint256& masternodeID,
+                                      uint32_t& mintedCounter,
+                                      const std::vector<CMutableTransaction>& txns = {},
+                                      uint32_t extraNonceSeed = 0)
+{
+    const CBlockIndex* tip = nullptr;
+    {
+        LOCK(cs_main);
+        tip = ::ChainActive().Tip();
+    }
+    BOOST_REQUIRE(tip != nullptr);
+    auto block = BuildSignedBlock(tip, masternodeID, ++mintedCounter, txns, 0, extraNonceSeed);
+    bool newBlock = false;
+    BOOST_REQUIRE(ProcessNewBlock(Params(), block, /*fForceProcessing=*/true, &newBlock));
+    BOOST_CHECK(newBlock);
+    return block;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(reorg_and_fork_choice_paths)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    const uint256 mnB = std::next(testMasternodeKeys.begin())->first;
+    uint32_t mintedA = 0;
+    uint32_t mintedB = 0;
+
+    // Mine 5 blocks on chain A (heights 1..5).
+    std::vector<std::shared_ptr<CBlock>> chainA;
+    for (int i = 0; i < 5; ++i) {
+        chainA.push_back(MineNextBlock(mnA, mintedA, {}, static_cast<uint32_t>(i + 1)));
+    }
+
+    const CBlockIndex* forkPoint = nullptr;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE_EQUAL(::ChainActive().Height(), 5);
+        forkPoint = ::ChainActive()[2];
+    }
+    BOOST_REQUIRE(forkPoint != nullptr);
+
+    // Build a competing 3-block fork B from height 2 (heights 3..5, equal work -> no reorg yet).
+    const CBlockIndex* prevB = forkPoint;
+    std::vector<std::shared_ptr<CBlock>> forkB;
+    for (int i = 0; i < 3; ++i) {
+        auto blk = BuildSignedBlock(prevB, mnB, ++mintedB, {}, 0, static_cast<uint32_t>(100 + i));
+        bool isNew = false;
+        BOOST_REQUIRE(ProcessNewBlock(Params(), blk, /*fForceProcessing=*/true, &isNew));
+        BOOST_CHECK(isNew);
+        forkB.push_back(blk);
+        LOCK(cs_main);
+        prevB = LookupBlockIndex(blk->GetHash());
+        BOOST_REQUIRE(prevB != nullptr);
+    }
+
+    // Active tip should still be chainA[4] (first-seen tie-break).
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), 5);
+        BOOST_CHECK_EQUAL(::ChainActive().Tip()->GetBlockHash(), chainA.back()->GetHash());
+    }
+
+    // Add 4th block to fork B (height 6) -> triggers full reorg (DisconnectTip x3, ConnectTip x4).
+    auto reorgTip = BuildSignedBlock(prevB, mnB, ++mintedB, {}, 0, 200);
+    bool isNew = false;
+    BOOST_REQUIRE(ProcessNewBlock(Params(), reorgTip, /*fForceProcessing=*/true, &isNew));
+    BOOST_CHECK(isNew);
+
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), 6);
+        BOOST_CHECK_EQUAL(::ChainActive().Tip()->GetBlockHash(), reorgTip->GetHash());
+        ::ChainstateActive().CheckBlockIndex(Params().GetConsensus());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(invalidate_block_and_reset_failure_flags)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    uint32_t mintedA = 0;
+
+    std::vector<std::shared_ptr<CBlock>> blocks;
+    for (int i = 0; i < 6; ++i) {
+        blocks.push_back(MineNextBlock(mnA, mintedA, {}, static_cast<uint32_t>(i + 1)));
+    }
+
+    CBlockIndex* block3 = nullptr;
+    CBlockIndex* block6 = nullptr;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE_EQUAL(::ChainActive().Height(), 6);
+        block3 = ::ChainActive()[3];
+        block6 = ::ChainActive()[6];
+    }
+    BOOST_REQUIRE(block3 != nullptr);
+    BOOST_REQUIRE(block6 != nullptr);
+
+    // Invalidate block 3 -> disconnects heights 6, 5, 4, 3 and sets tip to height 2.
+    {
+        CValidationState state;
+        BOOST_REQUIRE(InvalidateBlock(state, Params(), block3));
+        BOOST_CHECK(state.IsValid());
+    }
+
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), 2);
+        BOOST_CHECK(!block3->IsValid());
+        BOOST_CHECK(!block6->IsValid());
+        BOOST_CHECK((block3->nStatus & BLOCK_FAILED_VALID) != 0);
+        BOOST_CHECK((block6->nStatus & BLOCK_FAILED_MASK) != 0);
+    }
+
+    // Submitting a header/block building on invalidated block 3 must be rejected as bad-prevblk.
+    {
+        auto badChild = BuildSignedBlock(block3, mnA, mintedA + 1, {}, 0, 999);
+        CValidationState state;
+        std::vector<CBlockHeader> hdrs{badChild->GetBlockHeader()};
+        BOOST_CHECK(!ProcessNewBlockHeaders(hdrs, state, Params()));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-prevblk");
+    }
+
+    // Reset failure flags and reactivate best chain -> restores height 6.
+    {
+        LOCK(cs_main);
+        ResetBlockFailureFlags(block3);
+        BOOST_CHECK((block3->nStatus & BLOCK_FAILED_MASK) == 0);
+        BOOST_CHECK((block6->nStatus & BLOCK_FAILED_MASK) == 0);
+    }
+    {
+        CValidationState state;
+        BOOST_REQUIRE(ActivateBestChain(state, Params()));
+        BOOST_CHECK(state.IsValid());
+    }
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), 6);
+        BOOST_CHECK_EQUAL(::ChainActive().Tip()->GetBlockHash(), blocks.back()->GetHash());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(precious_block_tie_break)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    const uint256 mnB = std::next(testMasternodeKeys.begin())->first;
+    uint32_t mintedA = 0;
+    uint32_t mintedB = 0;
+
+    // Mine 3 blocks on chain A.
+    for (int i = 0; i < 3; ++i) {
+        MineNextBlock(mnA, mintedA, {}, static_cast<uint32_t>(i + 1));
+    }
+
+    CBlockIndex* tipA = nullptr;
+    const CBlockIndex* forkBase = nullptr;
+    {
+        LOCK(cs_main);
+        tipA = ::ChainActive().Tip();
+        forkBase = ::ChainActive()[1];
+    }
+
+    // Build an equal-height fork B (heights 2..3).
+    const CBlockIndex* prevB = forkBase;
+    for (int i = 0; i < 2; ++i) {
+        auto blk = BuildSignedBlock(prevB, mnB, ++mintedB, {}, 0, static_cast<uint32_t>(50 + i));
+        BOOST_REQUIRE(ProcessNewBlock(Params(), blk, /*fForceProcessing=*/true, nullptr));
+        LOCK(cs_main);
+        prevB = LookupBlockIndex(blk->GetHash());
+    }
+    CBlockIndex* tipB = nullptr;
+    {
+        LOCK(cs_main);
+        tipB = LookupBlockIndex(prevB->GetBlockHash());
+        BOOST_REQUIRE_EQUAL(::ChainActive().Tip(), tipA);
+    }
+
+    // Marking tipB precious reorganizes to tipB; marking tipA precious reorganizes back.
+    {
+        CValidationState state;
+        BOOST_REQUIRE(PreciousBlock(state, Params(), tipB));
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Tip(), tipB);
+    }
+    {
+        CValidationState state;
+        BOOST_REQUIRE(PreciousBlock(state, Params(), tipA));
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Tip(), tipA);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(contextual_header_and_block_rejection_paths)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    uint32_t mintedA = 0;
+
+    // Mine 2 blocks so we have a non-genesis tip.
+    MineNextBlock(mnA, mintedA, {}, 1);
+    MineNextBlock(mnA, mintedA, {}, 2);
+
+    CBlockIndex* tip = nullptr;
+    {
+        LOCK(cs_main);
+        tip = ::ChainActive().Tip();
+    }
+    BOOST_REQUIRE(tip != nullptr);
+
+    // 1. Header with nTime <= MTP -> time-too-old
+    {
+        auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, tip->GetMedianTimePast(), 10);
+        CValidationState state;
+        BOOST_CHECK(!ProcessNewBlockHeaders({blk->GetBlockHeader()}, state, Params()));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "time-too-old");
+    }
+
+    // 2. Header with nTime far in the future -> time-too-new
+    {
+        const int64_t tooFuture = GetTime() + MAX_FUTURE_BLOCK_TIME + 3600;
+        auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, tooFuture, 11);
+        CValidationState state;
+        BOOST_CHECK(!ProcessNewBlockHeaders({blk->GetBlockHeader()}, state, Params()));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "time-too-new");
+    }
+
+    // 3. Header with wrong nBits -> bad-diffbits
+    {
+        auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, 0, 12);
+        blk->nBits ^= 1;
+        CValidationState state;
+        BOOST_CHECK(!ProcessNewBlockHeaders({blk->GetBlockHeader()}, state, Params()));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-diffbits");
+    }
+
+    // 4. Header with incorrect deprecatedHeight when DF12FortCanningMuseumHeight is active -> incorrect-height
+    {
+        auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+        const int origH = consensus.DF12FortCanningMuseumHeight;
+        consensus.DF12FortCanningMuseumHeight = 1;
+        auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, 0, 13);
+        blk->deprecatedHeight = 999;
+        CValidationState state;
+        BOOST_CHECK(!ProcessNewBlockHeaders({blk->GetBlockHeader()}, state, Params()));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "incorrect-height");
+        consensus.DF12FortCanningMuseumHeight = origH;
+    }
+
+    // 5. Header with AscendingBlockTime enabled and nTime <= prev->GetBlockTime() -> time-before-prev
+    {
+        LOCK(cs_main);
+        auto attrs = pcustomcsview->GetAttributes();
+        CDataStructureV0 ascKey{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::AscendingBlockTime};
+        attrs->SetValue(ascKey, true);
+        BOOST_REQUIRE(pcustomcsview->SetVariable(*attrs));
+    }
+    {
+        auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, tip->GetBlockTime(), 14);
+        CValidationState state;
+        BOOST_CHECK(!ProcessNewBlockHeaders({blk->GetBlockHeader()}, state, Params()));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "time-before-prev");
+    }
+    {
+        LOCK(cs_main);
+        auto attrs = pcustomcsview->GetAttributes();
+        CDataStructureV0 ascKey{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::AscendingBlockTime};
+        attrs->SetValue(ascKey, false);
+        BOOST_REQUIRE(pcustomcsview->SetVariable(*attrs));
+    }
+
+    // 6. TestBlockValidity: valid block passes; bad BIP34 height, non-final tx, and witness commitment errors fail
+    {
+        auto validBlk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, 0, 15);
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(TestBlockValidity(state, Params(), *validBlk, tip, /*fCheckMerkleRoot=*/true));
+    }
+
+    // 6a. Bad BIP34 coinbase height -> bad-cb-height
+    {
+        auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+        const int origBip34 = consensus.BIP34Height;
+        consensus.BIP34Height = 1;
+        auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, 0, 16);
+        CMutableTransaction cb(*blk->vtx[0]);
+        cb.vin[0].scriptSig = CScript() << 9999 << OP_0;
+        blk->vtx[0] = MakeTransactionRef(std::move(cb));
+        blk->hashMerkleRoot = BlockMerkleRoot(*blk);
+        {
+            LOCK(cs_main);
+            CValidationState state;
+            BOOST_CHECK(!TestBlockValidity(state, Params(), *blk, tip, /*fCheckMerkleRoot=*/true));
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cb-height");
+        }
+        consensus.BIP34Height = origBip34;
+    }
+
+    // 6b. Non-final transaction -> bad-txns-nonfinal
+    {
+        CMutableTransaction nonFinal;
+        nonFinal.nLockTime = 500000;
+        nonFinal.vin.emplace_back(COutPoint(uint256S("aa"), 0), CScript() << OP_TRUE, 0);
+        nonFinal.vout.emplace_back(1000, CScript() << OP_TRUE);
+        auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {nonFinal}, 0, 17);
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(!TestBlockValidity(state, Params(), *blk, tip, /*fCheckMerkleRoot=*/true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-nonfinal");
+    }
+
+    // 6c-6e. Witness commitment checks require Segwit active at tip->nHeight + 1
+    // (earlier TestChain100Setup suites may have forced -segwitheight=432 in gArgs).
+    {
+        auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+        const int origSegwitHeight = consensus.SegwitHeight;
+        struct SegwitGuard {
+            Consensus::Params& c;
+            int h;
+            ~SegwitGuard() { c.SegwitHeight = h; }
+        } segwitGuard{consensus, origSegwitHeight};
+        consensus.SegwitHeight = 0;
+
+        // Helper to locate witness commitment output index in coinbase
+        auto findWitnessCommitmentIndex = [](const CBlock& blk) -> int {
+            int commitPos = -1;
+            if (!blk.vtx.empty()) {
+                for (size_t o = 0; o < blk.vtx[0]->vout.size(); ++o) {
+                    const auto& spk = blk.vtx[0]->vout[o].scriptPubKey;
+                    if (spk.size() >= 38 && spk[0] == OP_RETURN && spk[1] == 0x24 && spk[2] == 0xaa &&
+                        spk[3] == 0x21 && spk[4] == 0xa9 && spk[5] == 0xed) {
+                        commitPos = static_cast<int>(o);
+                    }
+                }
+            }
+            return commitPos;
+        };
+
+        // 6c. Bad witness nonce size -> bad-witness-nonce-size
+        {
+            auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, 0, 18);
+            CMutableTransaction cb(*blk->vtx[0]);
+            cb.vin[0].scriptWitness.stack.clear();
+            cb.vin[0].scriptWitness.stack.push_back(std::vector<unsigned char>(16, 0));
+            blk->vtx[0] = MakeTransactionRef(std::move(cb));
+            blk->hashMerkleRoot = BlockMerkleRoot(*blk);
+            LOCK(cs_main);
+            CValidationState state;
+            BOOST_CHECK(!TestBlockValidity(state, Params(), *blk, tip, /*fCheckMerkleRoot=*/true));
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-witness-nonce-size");
+        }
+
+        // 6d. Bad witness merkle commitment -> bad-witness-merkle-match
+        {
+            auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, 0, 19);
+            CMutableTransaction cb(*blk->vtx[0]);
+            int commitPos = findWitnessCommitmentIndex(*blk);
+            BOOST_REQUIRE(commitPos != -1);
+            cb.vout[commitPos].scriptPubKey[6] ^= 0xff;
+            blk->vtx[0] = MakeTransactionRef(std::move(cb));
+            blk->hashMerkleRoot = BlockMerkleRoot(*blk);
+            LOCK(cs_main);
+            CValidationState state;
+            BOOST_CHECK(!TestBlockValidity(state, Params(), *blk, tip, /*fCheckMerkleRoot=*/true));
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-witness-merkle-match");
+        }
+
+        // 6e. Unexpected witness data without commitment -> unexpected-witness
+        {
+            auto blk = BuildSignedBlock(tip, mnA, mintedA + 1, {}, 0, 20);
+            CMutableTransaction cb(*blk->vtx[0]);
+            int commitPos = findWitnessCommitmentIndex(*blk);
+            if (commitPos != -1) {
+                cb.vout.erase(cb.vout.begin() + commitPos);
+            }
+            // Keep witness stack on coinbase without commitment output
+            cb.vin[0].scriptWitness.stack.assign(1, std::vector<unsigned char>(32, 0));
+            blk->vtx[0] = MakeTransactionRef(std::move(cb));
+            blk->hashMerkleRoot = BlockMerkleRoot(*blk);
+            LOCK(cs_main);
+            CValidationState state;
+            BOOST_CHECK(!TestBlockValidity(state, Params(), *blk, tip, /*fCheckMerkleRoot=*/true));
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), "unexpected-witness");
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(verify_db_disk_io_and_erase_block_data)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    const uint256 mnB = std::next(testMasternodeKeys.begin())->first;
+    uint32_t mintedA = 0;
+    uint32_t mintedB = 0;
+
+    std::vector<std::shared_ptr<CBlock>> mined;
+    for (int i = 0; i < 5; ++i) {
+        mined.push_back(MineNextBlock(mnA, mintedA, {}, static_cast<uint32_t>(i + 1)));
+    }
+
+    // 1. CVerifyDB across check levels 1..4
+    CCoinsView* coinsView = nullptr;
+    {
+        LOCK(cs_main);
+        coinsView = &::ChainstateActive().CoinsTip();
+    }
+    for (int level = 1; level <= 4; ++level) {
+        BOOST_CHECK(CVerifyDB().VerifyDB(Params(), coinsView, level, 5));
+    }
+
+    // 2. ReadRawBlockFromDisk (valid position, wrong magic, null position)
+    CBlockIndex* tip = nullptr;
+    {
+        LOCK(cs_main);
+        tip = ::ChainActive().Tip();
+    }
+    BOOST_REQUIRE(tip != nullptr);
+
+    {
+        std::vector<uint8_t> raw;
+        BOOST_CHECK(ReadRawBlockFromDisk(raw, tip->GetBlockPos(), Params().MessageStart()));
+        BOOST_CHECK(!raw.empty());
+
+        CMessageHeader::MessageStartChars badMagic = {0x00, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> rawBad;
+        BOOST_CHECK(!ReadRawBlockFromDisk(rawBad, tip->GetBlockPos(), badMagic));
+        BOOST_CHECK(!ReadRawBlockFromDisk(rawBad, FlatFilePos(), Params().MessageStart()));
+    }
+
+    // 3. UndoReadFromDisk on a mined block
+    {
+        CBlockUndo undo;
+        BOOST_CHECK(UndoReadFromDisk(undo, tip));
+    }
+
+    // 4. GetTransaction (genesis tx, mined coinbase via block index, unknown tx)
+    {
+        CTransactionRef txOut;
+        uint256 hashBlock;
+        const uint256 genTxHash = Params().GenesisBlock().vtx[0]->GetHash();
+        BOOST_CHECK(GetTransaction(genTxHash, txOut, Params().GetConsensus(), hashBlock, nullptr));
+        BOOST_CHECK_EQUAL(hashBlock, Params().GenesisBlock().GetHash());
+
+        const uint256 cbHash = mined.back()->vtx[0]->GetHash();
+        BOOST_CHECK(GetTransaction(cbHash, txOut, Params().GetConsensus(), hashBlock, tip));
+        BOOST_CHECK_EQUAL(hashBlock, tip->GetBlockHash());
+        BOOST_CHECK_EQUAL(txOut->GetHash(), cbHash);
+
+        BOOST_CHECK(!GetTransaction(uint256S("deadbeef"), txOut, Params().GetConsensus(), hashBlock, tip));
+    }
+
+    // 5. FlushStateToDisk across modes
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        BOOST_CHECK(::ChainstateActive().FlushStateToDisk(Params(), state, FlushStateMode::IF_NEEDED));
+        BOOST_CHECK(::ChainstateActive().FlushStateToDisk(Params(), state, FlushStateMode::PERIODIC));
+        BOOST_CHECK(::ChainstateActive().FlushStateToDisk(Params(), state, FlushStateMode::ALWAYS));
+    }
+
+    // 6. RewindBlockIndex on a clean active chain + side-branch block
+    const CBlockIndex* base = nullptr;
+    {
+        LOCK(cs_main);
+        base = ::ChainActive()[2];
+    }
+    auto sideBlock = BuildSignedBlock(base, mnB, ++mintedB, {}, 0, 777);
+    BOOST_REQUIRE(ProcessNewBlock(Params(), sideBlock, /*fForceProcessing=*/true, nullptr));
+    BOOST_CHECK(RewindBlockIndex(Params()));
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), 5);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(load_external_block_file_in_and_out_of_order)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    uint32_t mintedA = 0;
+
+    // Mine 1 block to establish base tip.
+    MineNextBlock(mnA, mintedA, {}, 1);
+
+    // Build 3 blocks off-chain (b1 -> b2 -> b3) by chaining headers without submitting them yet.
+    const CBlockIndex* tip = nullptr;
+    {
+        LOCK(cs_main);
+        tip = ::ChainActive().Tip();
+    }
+    auto b1 = BuildSignedBlock(tip, mnA, ++mintedA, {}, 0, 101);
+    CBlockIndex idx1(*b1);
+    idx1.pprev = const_cast<CBlockIndex*>(tip);
+    idx1.nHeight = tip->nHeight + 1;
+    uint256 h1 = b1->GetHash();
+    idx1.phashBlock = &h1;
+
+    auto b2 = BuildSignedBlock(&idx1, mnA, ++mintedA, {}, 0, 102);
+    CBlockIndex idx2(*b2);
+    idx2.pprev = &idx1;
+    idx2.nHeight = idx1.nHeight + 1;
+    uint256 h2 = b2->GetHash();
+    idx2.phashBlock = &h2;
+
+    auto b3 = BuildSignedBlock(&idx2, mnA, ++mintedA, {}, 0, 103);
+
+    // Serialize into a temporary FILE* with:
+    // - garbage prefix bytes + bad-size header (exercises scanner skip branches)
+    // - b2 before b1 (exercises out-of-order parent buffering), then b1, then b3
+    FILE* fp = std::tmpfile();
+    BOOST_REQUIRE(fp != nullptr);
+
+    auto writeBlockRecord = [&](const CBlock& blk) {
+        CDataStream ss(SER_DISK, CLIENT_VERSION);
+        ss << blk;
+        const unsigned int sz = static_cast<unsigned int>(ss.size());
+        BOOST_REQUIRE_EQUAL(std::fwrite(Params().MessageStart(), 1, CMessageHeader::MESSAGE_START_SIZE, fp),
+                            CMessageHeader::MESSAGE_START_SIZE);
+        BOOST_REQUIRE_EQUAL(std::fwrite(&sz, sizeof(sz), 1, fp), 1u);
+        BOOST_REQUIRE_EQUAL(std::fwrite(ss.data(), 1, ss.size(), fp), ss.size());
+    };
+
+    // Write garbage + invalid small size record
+    const unsigned char junk[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    BOOST_REQUIRE_EQUAL(std::fwrite(junk, 1, sizeof(junk), fp), sizeof(junk));
+    const unsigned int tinySize = 10;
+    BOOST_REQUIRE_EQUAL(std::fwrite(Params().MessageStart(), 1, CMessageHeader::MESSAGE_START_SIZE, fp),
+                        CMessageHeader::MESSAGE_START_SIZE);
+    BOOST_REQUIRE_EQUAL(std::fwrite(&tinySize, sizeof(tinySize), 1, fp), 1u);
+
+    // Write b2 (out of order -> skipped when dbp==nullptr), then b1, b2, b3 in order
+    writeBlockRecord(*b2);
+    writeBlockRecord(*b1);
+    writeBlockRecord(*b2);
+    writeBlockRecord(*b3);
+    std::rewind(fp);
+
+    // LoadExternalBlockFile takes ownership of fp and closes it.
+    LoadExternalBlockFile(Params(), fp);
+
+    {
+        CValidationState state;
+        BOOST_REQUIRE(ActivateBestChain(state, Params()));
+        BOOST_CHECK(state.IsValid());
+    }
+
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), 4);
+        BOOST_CHECK_EQUAL(::ChainActive().Tip()->GetBlockHash(), b3->GetHash());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(enforce_mn_version_gate_rewind_and_fork_invalidation)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    const uint256 mnB = std::next(testMasternodeKeys.begin())->first;
+    uint32_t mintedA = 0;
+    uint32_t mintedB = 0;
+
+    // Mine 4 real blocks on regtest (with real block/undo data on disk).
+    for (int i = 0; i < 4; ++i) {
+        MineNextBlock(mnA, mintedA, {}, static_cast<uint32_t>(i + 1));
+    }
+
+    // Also mine a non-active side-branch block at height 3 off height 2.
+    const CBlockIndex* block2 = nullptr;
+    {
+        LOCK(cs_main);
+        block2 = ::ChainActive()[2];
+    }
+    auto sideBlk = BuildSignedBlock(block2, mnB, ++mintedB, {}, 0, 500);
+    BOOST_REQUIRE(ProcessNewBlock(Params(), sideBlk, /*fForceProcessing=*/true, nullptr));
+
+    auto& consensus = const_cast<Consensus::Params&>(Params().GetConsensus());
+    const int origGateHeight = consensus.nMNVersionGateHeight;
+    const int64_t origGateMinTime = consensus.nMNVersionGateMinTime;
+    struct Guard {
+        Consensus::Params& c;
+        int h;
+        int64_t t;
+        ~Guard() {
+            c.nMNVersionGateHeight = h;
+            c.nMNVersionGateMinTime = t;
+        }
+    } guard{consensus, origGateHeight, origGateMinTime};
+
+    // Activate version gate at height 3; all existing blocks lack VERSION_BIT_BALANCE_OVERFLOW.
+    consensus.nMNVersionGateHeight = 3;
+    consensus.nMNVersionGateMinTime = 0;
+
+    CValidationState state;
+    int nRewound = -1;
+    BOOST_REQUIRE(EnforceMNVersionGate(state, Params(), /*fAllowRewind=*/true, nRewound));
+    BOOST_CHECK(state.IsValid());
+    BOOST_CHECK_EQUAL(nRewound, 2);
+
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), 2);
+        const CBlockIndex* sideIdx = LookupBlockIndex(sideBlk->GetHash());
+        BOOST_REQUIRE(sideIdx != nullptr);
+        BOOST_CHECK(!sideIdx->IsValid());
+    }
+
+    // Running EnforceMNVersionGate again when active chain is clean should be a no-op (nRewound == 0).
+    {
+        CValidationState state2;
+        int nRewound2 = -1;
+        BOOST_REQUIRE(EnforceMNVersionGate(state2, Params(), /*fAllowRewind=*/true, nRewound2));
+        BOOST_CHECK_EQUAL(nRewound2, 0);
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(reorg_with_mempool_tx_and_input_checks, TestChain100Setup)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    const uint256 mnB = std::next(testMasternodeKeys.begin())->first;
+
+    // Build a valid transaction spending matured coinbase #0.
+    CMutableTransaction spendTx;
+    spendTx.nVersion = 2;
+    spendTx.vin.emplace_back(COutPoint(m_coinbase_txns[0]->GetHash(), 0), CScript(), 0);
+    spendTx.vout.emplace_back(m_coinbase_txns[0]->vout[0].nValue - 10000,
+                              CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG);
+
+    const int nHashType = SIGHASH_ALL | SIGHASH_FORKID;
+    std::vector<unsigned char> vchSig;
+    uint256 sigHash = SignatureHash(m_coinbase_txns[0]->vout[0].scriptPubKey,
+                                    spendTx,
+                                    0,
+                                    nHashType,
+                                    m_coinbase_txns[0]->vout[0].nValue,
+                                    SigVersion::BASE);
+    BOOST_REQUIRE(coinbaseKey.Sign(sigHash, vchSig));
+    vchSig.push_back(static_cast<unsigned char>(nHashType));
+    spendTx.vin[0].scriptSig << vchSig;
+
+    CTransactionRef txRef = MakeTransactionRef(spendTx);
+
+    // 1. CheckFinalTx, CheckSequenceLocks, and CheckInputs on the valid tx
+    {
+        LOCK2(cs_main, ::mempool.cs);
+        BOOST_CHECK(CheckFinalTx(*txRef));
+        LockPoints lp;
+        BOOST_CHECK(CheckSequenceLocks(::mempool, *txRef, STANDARD_LOCKTIME_VERIFY_FLAGS, &lp, false));
+
+        const unsigned int verifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_DF25_FORKID;
+        CValidationState state;
+        PrecomputedTransactionData txdata(*txRef);
+        BOOST_CHECK(CheckInputs(*txRef, state, ::ChainstateActive().CoinsTip(), /*fScriptChecks=*/true,
+                                verifyFlags, /*cacheSigStore=*/false, /*cacheFullScriptStore=*/false,
+                                txdata));
+
+        // Corrupt signature -> CheckInputs fails
+        CMutableTransaction badSpend(spendTx);
+        badSpend.vin[0].scriptSig = CScript() << OP_0;
+        CTransaction badTx(badSpend);
+        CValidationState badState;
+        PrecomputedTransactionData badTxdata(badTx);
+        BOOST_CHECK(!CheckInputs(badTx, badState, ::ChainstateActive().CoinsTip(), /*fScriptChecks=*/true,
+                                 verifyFlags, false, false, badTxdata));
+    }
+
+    // 2. Accept tx into mempool
+    {
+        LOCK(cs_main);
+        CValidationState state;
+        bool missingInputs = false;
+        BOOST_REQUIRE_MESSAGE(
+            AcceptToMemoryPool(::mempool, state, txRef, &missingInputs, nullptr, /*bypass_limits=*/true, 0),
+            state.GetRejectReason() + ": " + state.GetDebugMessage());
+        BOOST_CHECK(!missingInputs);
+        BOOST_CHECK(::mempool.exists(txRef->GetHash()));
+    }
+
+    const CBlockIndex* forkBase = nullptr;
+    {
+        LOCK(cs_main);
+        forkBase = ::ChainActive().Tip();
+    }
+
+    // 3. Mine spendTx into block A1 -> tx is removed from mempool.
+    CreateAndProcessBlock({spendTx}, CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG, mnA);
+    {
+        LOCK(::mempool.cs);
+        BOOST_CHECK(!::mempool.exists(txRef->GetHash()));
+    }
+
+    // 4. Build a 2-block empty fork B1 -> B2 off forkBase -> reorgs away A1 and returns spendTx to mempool!
+    uint32_t mintedB = 0;
+    auto b1 = BuildSignedBlock(forkBase, mnB, ++mintedB, {}, 0, 301);
+    BOOST_REQUIRE(ProcessNewBlock(Params(), b1, /*fForceProcessing=*/true, nullptr));
+    const CBlockIndex* idxB1 = nullptr;
+    {
+        LOCK(cs_main);
+        idxB1 = LookupBlockIndex(b1->GetHash());
+    }
+    auto b2 = BuildSignedBlock(idxB1, mnB, ++mintedB, {}, 0, 302);
+    BOOST_REQUIRE(ProcessNewBlock(Params(), b2, /*fForceProcessing=*/true, nullptr));
+
+    {
+        LOCK2(cs_main, ::mempool.cs);
+        BOOST_CHECK_EQUAL(::ChainActive().Tip()->GetBlockHash(), b2->GetHash());
+        BOOST_CHECK(::mempool.exists(txRef->GetHash()));
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
