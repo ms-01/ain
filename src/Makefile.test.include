@@ -193,6 +193,8 @@ DEFI_TESTS =\
   test/tokens_oracles_consensus_tests.cpp \
   test/smartcontracts_tokenlock_consensus_tests.cpp \
   test/icxorders_consensus_tests.cpp \
+  test/masternodes_consensus_tests.cpp \
+  test/mn_checks_tests.cpp \
   test/empty_template_tests.cpp \
   test/evm_tests.cpp
 
