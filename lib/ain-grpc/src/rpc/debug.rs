@@ -325,3 +325,73 @@ impl MetachainDebugRPCServer for MetachainDebugRPCModule {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ethereum_types::U256;
+    use serde_json::json;
+
+    use super::{FeeEstimate, MetachainDebugRPCModule, MetachainDebugRPCServer};
+    use crate::tests::harness::TestServices;
+
+    #[test]
+    fn fee_estimate_serde_roundtrip() {
+        let original = FeeEstimate {
+            used_gas: U256::from(21_000u64),
+            gas_fee: U256::from(420_000_000_000_000u64),
+            burnt_fee: U256::from(210_000_000_000_000u64),
+            priority_fee: U256::from(210_000_000_000_000u64),
+        };
+        let encoded = serde_json::to_value(&original).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "used_gas": "0x5208",
+                "gas_fee": "0x17dfcdece4000",
+                "burnt_fee": "0xbefe6f672000",
+                "priority_fee": "0xbefe6f672000"
+            })
+        );
+
+        let decoded: FeeEstimate = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.used_gas, original.used_gas);
+        assert_eq!(decoded.gas_fee, original.gas_fee);
+        assert_eq!(decoded.burnt_fee, original.burnt_fee);
+        assert_eq!(decoded.priority_fee, original.priority_fee);
+    }
+
+    #[tokio::test]
+    async fn debug_rpc_module_registers_methods_and_rejects_malformed_params() {
+        let services = TestServices::new();
+        let rpc = MetachainDebugRPCModule::new(services.evm.clone()).into_rpc();
+
+        let methods: Vec<&str> = rpc.method_names().collect();
+        assert!(methods.contains(&"debug_traceTransaction"));
+        assert!(methods.contains(&"debug_traceCall"));
+        assert!(methods.contains(&"debug_traceBlockByNumber"));
+        assert!(methods.contains(&"debug_traceBlockByHash"));
+        assert!(methods.contains(&"debug_feeEstimate"));
+
+        // Invalid hash parameter is rejected by JSON-RPC deserialization before C++ FFI.
+        let (resp, _) = rpc
+            .raw_json_request(
+                r#"{"jsonrpc":"2.0","id":1,"method":"debug_traceTransaction","params":["not-a-hash"]}"#,
+                1,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602);
+
+        // Missing required parameters for debug_traceBlockByNumber returns invalid params.
+        let (resp, _) = rpc
+            .raw_json_request(
+                r#"{"jsonrpc":"2.0","id":2,"method":"debug_traceBlockByNumber","params":[]}"#,
+                1,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602);
+    }
+}

@@ -204,4 +204,43 @@ mod filter_topics_tests {
             vec![vec![topic(TOPIC_A)], vec![], vec![topic(TOPIC_C)]]
         );
     }
+
+    #[test]
+    fn sub_id_provider_and_pubsub_result_serialization() {
+        use ethereum_types::{H256, U256};
+        use jsonrpsee::core::traits::IdProvider;
+        use serde_json::json;
+
+        use crate::subscription::{MetachainSubIdProvider, PubSubResult, SyncStatus};
+
+        let provider = MetachainSubIdProvider;
+        let id1 = provider.next_id();
+        let id2 = provider.next_id();
+        assert_ne!(id1, id2);
+        let id1_str = serde_json::to_string(&id1).unwrap();
+        assert!(id1_str.starts_with("\"0x"));
+        assert_eq!(id1_str.len(), 2 + 2 + 32); // quotes + "0x" + 32 hex chars
+
+        let tx_res = PubSubResult::TransactionHash(H256::from_low_u64_be(0x42));
+        assert_eq!(
+            serde_json::to_value(&tx_res).unwrap(),
+            json!("0x0000000000000000000000000000000000000000000000000000000000000042")
+        );
+
+        let sync_res = PubSubResult::SyncState(SyncStatus {
+            syncing: true,
+            starting_block: U256::from(1),
+            current_block: U256::from(50),
+            highest_block: U256::from(100),
+        });
+        assert_eq!(
+            serde_json::to_value(&sync_res).unwrap(),
+            json!({
+                "syncing": true,
+                "startingBlock": "0x1",
+                "currentBlock": "0x32",
+                "highestBlock": "0x64"
+            })
+        );
+    }
 }
