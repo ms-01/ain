@@ -1,0 +1,683 @@
+// Copyright (c) 2026 The DeFi Blockchain Developers
+// Distributed under the MIT software license, see the accompanying
+// file LICENSE or http://www.opensource.org/licenses/mit-license.php.
+
+#include <chainparams.h>
+#include <coins.h>
+#include <dfi/consensus/loans.h>
+#include <dfi/errors.h>
+#include <dfi/govvariables/attributes.h>
+#include <dfi/loan.h>
+#include <dfi/masternodes.h>
+#include <dfi/mn_checks.h>
+#include <dfi/oracles.h>
+#include <dfi/vault.h>
+#include <key.h>
+#include <script/standard.h>
+#include <test/setup_common.h>
+#include <validation.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace {
+
+uint256 NextLoanTestTx() {
+    static int counter = 5000;
+    std::stringstream ss;
+    ss << std::hex << counter++;
+    return uint256S(ss.str());
+}
+
+CScript MakeKeyScript(unsigned char seed) {
+    CKey key;
+    std::vector<unsigned char> secret(32, seed);
+    key.Set(secret.begin(), secret.end(), true);
+    return GetScriptForDestination(PKHash(key.GetPubKey()));
+}
+
+CTransaction MakeAuthTx(CCoinsViewCache &coins, const CScript &authScript, const uint256 &prevHash) {
+    COutPoint out(prevHash, 0);
+    coins.AddCoin(out, Coin(CTxOut(COIN, authScript, DCT_ID{0}), 1, false), false);
+    CMutableTransaction mtx;
+    mtx.vin.emplace_back(out);
+    mtx.vout.emplace_back(0, CScript() << OP_RETURN);
+    return CTransaction(mtx);
+}
+
+CScript GetFoundationScript() {
+    const auto &members = Params().GetConsensus().foundationMembers;
+    BOOST_REQUIRE(!members.empty());
+    return *members.begin();
+}
+
+Consensus::Params MakeTestConsensus() {
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF10EunosPayaHeight = 5;
+    consensus.DF11FortCanningHeight = 10;
+    consensus.DF12FortCanningMuseumHeight = 15;
+    consensus.DF14FortCanningHillHeight = 20;
+    consensus.DF15FortCanningRoadHeight = 25;
+    consensus.DF16FortCanningCrunchHeight = 30;
+    consensus.DF17FortCanningSpringHeight = 35;
+    consensus.DF18FortCanningGreatWorldHeight = 40;
+    consensus.DF19FortCanningEpilogueHeight = 45;
+    consensus.DF20GrandCentralHeight = 50;
+    consensus.DF21GrandCentralEpilogueHeight = 55;
+    consensus.DF22MetachainHeight = 60;
+    consensus.DF23Height = 65;
+    consensus.DF24Height = 70;
+    consensus.DF25Height = 100;
+    return consensus;
+}
+
+void SetupOracleAndFixedPrices(CCustomCSView &mnview,
+                               const std::vector<std::pair<std::string, CAmount>> &usdPrices,
+                               uint64_t timestamp) {
+    // Appoint 2 oracles so GetAggregatePrice satisfies mainnet quorum (>= 2 live oracles)
+    for (unsigned char seed : {0x98, 0x99}) {
+        COracle oracle;
+        oracle.weightage = 10;
+        oracle.oracleAddress = MakeKeyScript(seed);
+        for (const auto &[sym, price] : usdPrices) {
+            oracle.availablePairs.insert({sym, "USD"});
+            oracle.tokenPrices[sym]["USD"] = {price, static_cast<int64_t>(timestamp)};
+        }
+        BOOST_REQUIRE(mnview.AppointOracle(NextLoanTestTx(), oracle).ok);
+    }
+
+    for (const auto &[sym, price] : usdPrices) {
+        CFixedIntervalPrice fip;
+        fip.priceFeedId = {sym, "USD"};
+        fip.priceRecord[0] = price;
+        fip.priceRecord[1] = price;
+        fip.timestamp = static_cast<int64_t>(timestamp);
+        BOOST_REQUIRE(mnview.SetFixedIntervalPrice(fip).ok);
+    }
+}
+
+DCT_ID CreateBaseToken(CCustomCSView &mnview,
+                       const Consensus::Params &consensus,
+                       const std::string &symbol,
+                       bool isDAT = true,
+                       bool isLoan = false) {
+    CTokenImplementation tok;
+    tok.flags = static_cast<uint8_t>(CToken::TokenFlags::Default);
+    if (isDAT) {
+        tok.flags |= static_cast<uint8_t>(CToken::TokenFlags::DAT);
+    }
+    if (isLoan) {
+        tok.flags |= static_cast<uint8_t>(CToken::TokenFlags::LoanToken);
+    }
+    tok.symbol = symbol;
+    tok.name = symbol;
+    tok.creationTx = NextLoanTestTx();
+    BlockContext ctx{200, 1000, consensus, &mnview};
+    auto res = mnview.CreateToken(tok, ctx);
+    BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+    return *res.val;
+}
+
+CLoanSchemeMessage MakeSchemeMsg(const std::string &id, uint32_t ratio, CAmount rate, uint64_t updateHeight = 0) {
+    CLoanSchemeMessage msg;
+    msg.identifier = id;
+    msg.ratio = ratio;
+    msg.rate = rate;
+    msg.updateHeight = updateHeight;
+    return msg;
+}
+
+CDestroyLoanSchemeMessage MakeDestroySchemeMsg(const std::string &id, uint64_t destroyHeight = 0) {
+    CDestroyLoanSchemeMessage msg;
+    msg.identifier = id;
+    msg.destroyHeight = destroyHeight;
+    return msg;
+}
+
+}  // namespace
+
+BOOST_FIXTURE_TEST_SUITE(loan_consensus_tests, TestingSetup)
+
+BOOST_AUTO_TEST_CASE(loan_scheme_create_update_default_destroy) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    const CScript foundation = GetFoundationScript();
+    const CScript nonFoundation = MakeKeyScript(0x02);
+    const Consensus::Params consensus = MakeTestConsensus();
+    const CTransaction authTx = MakeAuthTx(coins, foundation, NextLoanTestTx());
+    const CTransaction unauthTx = MakeAuthTx(coins, nonFoundation, NextLoanTestTx());
+
+    auto runScheme = [&](const auto &msg, const CTransaction &tx, uint32_t height) -> Res {
+        mnview.SetLastHeight(height - 1);
+        CCustomCSView tmp(mnview);
+        BlockContext blockCtx{height, 1000, consensus, &tmp};
+        TransactionContext txCtx{coins, tx, blockCtx};
+        auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        if (res.ok) {
+            tmp.Flush();
+        }
+        return res;
+    };
+
+    // 1. CLoanSchemeMessage validation errors
+    {
+        auto msg = MakeSchemeMsg("MIN150", 150, 2 * COIN);
+        BOOST_CHECK(!runScheme(msg, unauthTx, 80).ok);  // missing foundation auth
+
+        auto badRatio = MakeSchemeMsg("BAD1", 99, 2 * COIN);
+        BOOST_CHECK_EQUAL(runScheme(badRatio, authTx, 80).msg, "minimum collateral ratio cannot be less than 100");
+
+        auto badRate = MakeSchemeMsg("BAD2", 150, 999999);
+        BOOST_CHECK_EQUAL(runScheme(badRate, authTx, 80).msg, "interest rate cannot be less than 0.01");
+
+        auto emptyId = MakeSchemeMsg("", 150, 2 * COIN);
+        BOOST_CHECK_EQUAL(runScheme(emptyId, authTx, 80).msg, "id cannot be empty or more than 8 chars long");
+
+        auto longId = MakeSchemeMsg("TOO_LONG_ID", 150, 2 * COIN);
+        BOOST_CHECK_EQUAL(runScheme(longId, authTx, 80).msg, "id cannot be empty or more than 8 chars long");
+
+        // Update on non-existent scheme rejected
+        auto missingUpdate = MakeSchemeMsg("NOPE", 150, 2 * COIN, 90);
+        BOOST_CHECK(!runScheme(missingUpdate, authTx, 80).ok);
+    }
+
+    // 2. Create first scheme -> auto-set as default
+    {
+        auto s1 = MakeSchemeMsg("MIN150", 150, 2 * COIN);
+        auto res = runScheme(s1, authTx, 80);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        auto def = mnview.GetDefaultLoanScheme();
+        BOOST_REQUIRE(def.has_value());
+        BOOST_CHECK_EQUAL(*def, "MIN150");
+
+        // Duplicate (ratio, rate) rejected
+        auto dupVals = MakeSchemeMsg("MIN150B", 150, 2 * COIN);
+        BOOST_CHECK(!runScheme(dupVals, authTx, 80).ok);
+
+        // Duplicate id without updateHeight rejected
+        auto dupId = MakeSchemeMsg("MIN150", 175, 3 * COIN);
+        BOOST_CHECK(!runScheme(dupId, authTx, 80).ok);
+
+        // Past updateHeight rejected
+        auto pastUpdate = MakeSchemeMsg("MIN150", 160, 2 * COIN, 79);
+        BOOST_CHECK(!runScheme(pastUpdate, authTx, 80).ok);
+
+        // Delayed update stored; duplicate delayed (ratio, rate) rejected
+        auto delayedUpdate = MakeSchemeMsg("MIN150", 160, 2 * COIN, 120);
+        BOOST_REQUIRE(runScheme(delayedUpdate, authTx, 80).ok);
+        auto dupDelayed = MakeSchemeMsg("OTHER", 160, 2 * COIN);
+        BOOST_CHECK(!runScheme(dupDelayed, authTx, 80).ok);
+
+        // Create second scheme
+        auto s2 = MakeSchemeMsg("MIN200", 200, 1 * COIN);
+        BOOST_REQUIRE(runScheme(s2, authTx, 80).ok);
+    }
+
+    // 3. CDefaultLoanSchemeMessage checks
+    {
+        BOOST_CHECK(!runScheme(CDefaultLoanSchemeMessage{""}, authTx, 80).ok);
+        BOOST_CHECK(!runScheme(CDefaultLoanSchemeMessage{"MISSING"}, authTx, 80).ok);
+        BOOST_CHECK(!runScheme(CDefaultLoanSchemeMessage{"MIN150"}, authTx, 80).ok);  // already default
+
+        // Schedule MIN200 for delayed destroy -> cannot set as default
+        BOOST_REQUIRE(runScheme(MakeDestroySchemeMsg("MIN200", 150), authTx, 80).ok);
+        BOOST_CHECK(!runScheme(CDefaultLoanSchemeMessage{"MIN200"}, authTx, 80).ok);
+
+        // Create MIN300 and switch default to it
+        BOOST_REQUIRE(runScheme(MakeSchemeMsg("MIN300", 300, 1 * COIN), authTx, 80).ok);
+        BOOST_REQUIRE(runScheme(CDefaultLoanSchemeMessage{"MIN300"}, authTx, 80).ok);
+        BOOST_CHECK_EQUAL(*mnview.GetDefaultLoanScheme(), "MIN300");
+    }
+
+    // 4. CDestroyLoanSchemeMessage: cannot destroy default or past height; immediate destroy migrates vaults
+    {
+        BOOST_CHECK(!runScheme(MakeDestroySchemeMsg(""), authTx, 80).ok);
+        BOOST_CHECK(!runScheme(MakeDestroySchemeMsg("UNKNOWN"), authTx, 80).ok);
+        BOOST_CHECK(!runScheme(MakeDestroySchemeMsg("MIN300"), authTx, 80).ok);  // default
+        BOOST_CHECK(!runScheme(MakeDestroySchemeMsg("MIN150", 79), authTx, 80).ok);  // past
+
+        // Attach a vault with an active loan to MIN150 and destroy MIN150 post-DF25 (height 105)
+        const CVaultId vaultId = NextLoanTestTx();
+        CVaultData vault;
+        vault.ownerAddress = MakeKeyScript(0x05);
+        vault.schemeId = "MIN150";
+        BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+
+        const DCT_ID dusdId = CreateBaseToken(mnview, consensus, "DUSD", true, true);
+        CLoanSetLoanTokenImplementation lt;
+        lt.symbol = "DUSD";
+        lt.name = "DUSD";
+        lt.interest = 5 * COIN;
+        lt.fixedIntervalPriceId = {"DUSD", "USD"};
+        lt.creationTx = NextLoanTestTx();
+        BOOST_REQUIRE(mnview.SetLoanToken(lt, dusdId).ok);
+        BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, 10 * COIN}).ok);
+        BOOST_REQUIRE(mnview.IncreaseInterest(80, vaultId, "MIN150", dusdId, 5 * COIN, 10 * COIN).ok);
+
+        auto res = runScheme(MakeDestroySchemeMsg("MIN150"), authTx, 105);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        BOOST_CHECK(!mnview.GetLoanScheme("MIN150").has_value());
+        auto migratedVault = mnview.GetVault(vaultId);
+        BOOST_REQUIRE(migratedVault.has_value());
+        BOOST_CHECK_EQUAL(migratedVault->schemeId, "MIN300");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(loan_and_collateral_token_setup_and_update) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    const CScript foundation = GetFoundationScript();
+    const Consensus::Params consensus = MakeTestConsensus();
+    const CTransaction authTx = MakeAuthTx(coins, foundation, NextLoanTestTx());
+
+    SetupOracleAndFixedPrices(mnview, {{"DFI", 2 * COIN}, {"DUSD", COIN}, {"TSLA", 100 * COIN}}, 1000);
+    const DCT_ID usdtId = CreateBaseToken(mnview, consensus, "USDT", true, false);
+    SetupOracleAndFixedPrices(mnview, {{"USDT", COIN}}, 1000);
+
+    // 1. Pre-DF16 CLoanSetCollateralTokenMessage checks
+    {
+        const uint32_t preHeight = 20;
+        mnview.SetLastHeight(preHeight - 1);
+        BlockContext blockCtx{preHeight, 1000, consensus, &mnview};
+        TransactionContext txCtx{coins, authTx, blockCtx};
+
+        CLoanSetCollateralTokenMessage missingTok;
+        missingTok.idToken = DCT_ID{9999};
+        missingTok.factor = COIN;
+        missingTok.fixedIntervalPriceId = {"USDT", "USD"};
+        BOOST_CHECK(!CLoansConsensus(blockCtx, txCtx)(missingTok).ok);
+
+        CLoanSetCollateralTokenMessage pastActivate;
+        pastActivate.idToken = usdtId;
+        pastActivate.factor = COIN;
+        pastActivate.fixedIntervalPriceId = {"USDT", "USD"};
+        pastActivate.activateAfterBlock = 10;
+        BOOST_CHECK(!CLoansConsensus(blockCtx, txCtx)(pastActivate).ok);
+
+        CLoanSetCollateralTokenMessage noOracle;
+        noOracle.idToken = usdtId;
+        noOracle.factor = COIN;
+        noOracle.fixedIntervalPriceId = {"NO_FEED", "USD"};
+        BOOST_CHECK(!CLoansConsensus(blockCtx, txCtx)(noOracle).ok);
+
+        CLoanSetCollateralTokenMessage validPre;
+        validPre.idToken = usdtId;
+        validPre.factor = COIN;
+        validPre.fixedIntervalPriceId = {"USDT", "USD"};
+        BOOST_REQUIRE(CLoansConsensus(blockCtx, txCtx)(validPre).ok);
+    }
+
+    // 2. Post-DF16 CLoanSetCollateralTokenMessage migrates into ATTRIBUTES
+    const uint32_t postHeight = static_cast<uint32_t>(
+        std::max({Params().GetConsensus().DF16FortCanningCrunchHeight,
+                  Params().GetConsensus().DF22MetachainHeight,
+                  Params().GetConsensus().DF24Height}) +
+        100);
+    {
+        mnview.SetLastHeight(postHeight - 1);
+        BlockContext blockCtx{postHeight, 1000, consensus, &mnview};
+        TransactionContext txCtx{coins, authTx, blockCtx};
+
+        CLoanSetCollateralTokenMessage msg;
+        msg.idToken = DCT_ID{0};  // DFI
+        msg.factor = COIN;
+        msg.fixedIntervalPriceId = {"DFI", "USD"};
+        auto res = CLoansConsensus{blockCtx, txCtx}(msg);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        auto attrs = mnview.GetAttributes();
+        BOOST_CHECK_EQUAL(
+            attrs->GetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralEnabled}, false),
+            true);
+    }
+
+    // 3. CLoanSetLoanTokenMessage & CLoanUpdateLoanTokenMessage
+    {
+        // Pre-DF18 rejects negative interest
+        mnview.SetLastHeight(34);
+        BlockContext pre18Ctx{35, 1000, consensus, &mnview};
+        TransactionContext pre18Tx{coins, authTx, pre18Ctx};
+        CLoanSetLoanTokenMessage negMsg;
+        negMsg.symbol = "TSLA";
+        negMsg.name = "Tesla";
+        negMsg.fixedIntervalPriceId = {"TSLA", "USD"};
+        negMsg.mintable = true;
+        negMsg.interest = -COIN;
+        BOOST_CHECK_EQUAL(CLoansConsensus(pre18Ctx, pre18Tx)(negMsg).msg, "interest rate cannot be less than 0!");
+
+        // Post-DF16/DF24 creates loan token via ATTRIBUTES
+        mnview.SetLastHeight(postHeight - 1);
+        BlockContext postCtx{postHeight, 1000, consensus, &mnview};
+        TransactionContext postTx{coins, authTx, postCtx};
+
+        CLoanSetLoanTokenMessage createMsg;
+        createMsg.symbol = "TSLA";
+        createMsg.name = "Tesla";
+        createMsg.fixedIntervalPriceId = {"TSLA", "USD"};
+        createMsg.mintable = true;
+        createMsg.interest = 3 * COIN;
+        auto createRes = CLoansConsensus{postCtx, postTx}(createMsg);
+        BOOST_REQUIRE_MESSAGE(createRes.ok, createRes.msg);
+
+        auto createdTok = mnview.GetToken("TSLA");
+        BOOST_REQUIRE(createdTok.has_value());
+
+        // Update unknown token fails
+        CLoanUpdateLoanTokenMessage badUpd;
+        badUpd.tokenTx = NextLoanTestTx();
+        BOOST_CHECK(!CLoansConsensus(postCtx, postTx)(badUpd).ok);
+
+        // Update existing loan token (disable minting, adjust interest)
+        CLoanUpdateLoanTokenMessage updMsg;
+        updMsg.tokenTx = createdTok->second->creationTx;
+        updMsg.symbol = "TSLA";
+        updMsg.name = "Tesla Updated";
+        updMsg.fixedIntervalPriceId = {"TSLA", "USD"};
+        updMsg.mintable = false;
+        updMsg.interest = 2 * COIN;
+        auto updRes = CLoansConsensus{postCtx, postTx}(updMsg);
+        BOOST_REQUIRE_MESSAGE(updRes.ok, updRes.msg);
+
+        auto attrs = mnview.GetAttributes();
+        BOOST_CHECK_EQUAL(
+            attrs->GetValue(CDataStructureV0{AttributeTypes::Token, createdTok->first.v, TokenKeys::LoanMintingEnabled},
+                            true),
+            false);
+        BOOST_CHECK_EQUAL(
+            attrs->GetValue(
+                CDataStructureV0{AttributeTypes::Token, createdTok->first.v, TokenKeys::LoanMintingInterest}, CAmount{0}),
+            2 * COIN);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(take_loan_and_payback_loan_invariants) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    const CScript vaultOwner = MakeKeyScript(0x22);
+    const CScript otherUser = MakeKeyScript(0x23);
+    const Consensus::Params consensus = MakeTestConsensus();
+
+    const CTransaction ownerTx = MakeAuthTx(coins, vaultOwner, NextLoanTestTx());
+    const CTransaction otherTx = MakeAuthTx(coins, otherUser, NextLoanTestTx());
+
+    const uint32_t h = 80;
+    mnview.SetLastHeight(h - 1);
+    SetupOracleAndFixedPrices(mnview, {{"DFI", 2 * COIN}, {"DUSD", COIN}, {"TSLA", 10 * COIN}}, 1000);
+
+    // Setup scheme, collateral (DFI), and loan tokens (DUSD, TSLA)
+    auto scheme = MakeSchemeMsg("MIN150", 150, 2 * COIN);
+    BOOST_REQUIRE(mnview.StoreLoanScheme(scheme).ok);
+    BOOST_REQUIRE(mnview.StoreDefaultLoanScheme("MIN150").ok);
+
+    const DCT_ID dusdId = CreateBaseToken(mnview, consensus, "DUSD", true, true);
+    const DCT_ID tslaId = CreateBaseToken(mnview, consensus, "TSLA", true, true);
+
+    {
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralFactor}, COIN);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DFI", "USD"});
+
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingInterest}, 0LL);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DUSD", "USD"});
+
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::LoanMintingEnabled}, false);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::LoanMintingInterest}, 5 * COIN);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"TSLA", "USD"});
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+    }
+
+    const CVaultId vaultId = NextLoanTestTx();
+    CVaultData vault;
+    vault.ownerAddress = vaultOwner;
+    vault.schemeId = "MIN150";
+    BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+
+    auto runTake = [&](const CLoanTakeLoanMessage &msg, const CTransaction &tx, uint32_t height) -> Res {
+        CCustomCSView tmp(mnview);
+        BlockContext blockCtx{height, 1000, consensus, &tmp};
+        TransactionContext txCtx{coins, tx, blockCtx};
+        auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        if (res.ok) {
+            tmp.Flush();
+        }
+        return res;
+    };
+
+    // 1. TakeLoan error paths
+    {
+        CLoanTakeLoanMessage msg{NextLoanTestTx(), {}, {{{dusdId, 10 * COIN}}}};
+        BOOST_CHECK(!runTake(msg, ownerTx, h).ok);  // missing vault
+
+        msg.vaultId = vaultId;
+        BOOST_CHECK(!runTake(msg, otherTx, h).ok);  // wrong owner auth
+        BOOST_CHECK(!runTake(msg, ownerTx, h).ok);  // no collateral
+
+        // Deposit 100 DFI ($200 at $2/DFI)
+        BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {DCT_ID{0}, 100 * COIN}).ok);
+
+        // Zero amount rejected post-DF18
+        CLoanTakeLoanMessage zeroMsg{vaultId, {}, {{{dusdId, 0}}}};
+        BOOST_CHECK(!runTake(zeroMsg, ownerTx, h).ok);
+
+        // Unknown loan token rejected
+        CLoanTakeLoanMessage unknownTok{vaultId, {}, {{{DCT_ID{999}, 10 * COIN}}}};
+        BOOST_CHECK(!runTake(unknownTok, ownerTx, h).ok);
+
+        // Non-mintable loan token rejected
+        CLoanTakeLoanMessage nonMintable{vaultId, {}, {{{tslaId, 1 * COIN}}}};
+        BOOST_CHECK(!runTake(nonMintable, ownerTx, h).ok);
+
+        // Exceeds collateralization ratio ($200 / $150 = 133% < 150%) rejected
+        CLoanTakeLoanMessage overBorrow{vaultId, {}, {{{dusdId, 150 * COIN}}}};
+        BOOST_CHECK(!runTake(overBorrow, ownerTx, h).ok);
+
+        // Under liquidation rejected
+        vault.isUnderLiquidation = true;
+        BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+        BOOST_CHECK(!runTake(CLoanTakeLoanMessage{vaultId, {}, {{{dusdId, 10 * COIN}}}}, ownerTx, h).ok);
+        vault.isUnderLiquidation = false;
+        BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+    }
+
+    // 2. Valid TakeLoan: borrow 100 DUSD ($200 / $100 = 200% >= 150%)
+    {
+        CLoanTakeLoanMessage msg{vaultId, {}, {{{dusdId, 100 * COIN}}}};
+        auto res = runTake(msg, ownerTx, h);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        BOOST_CHECK_EQUAL(mnview.GetBalance(vaultOwner, dusdId).nValue, 100 * COIN);
+        auto loans = mnview.GetLoanTokens(vaultId);
+        BOOST_REQUIRE(loans.has_value());
+        BOOST_CHECK_EQUAL(loans->balances.at(dusdId), 100 * COIN);
+    }
+
+    auto runPaybackV1 = [&](const CLoanPaybackLoanMessage &msg, const CTransaction &tx, uint32_t height) -> Res {
+        CCustomCSView tmp(mnview);
+        BlockContext blockCtx{height, 1000, consensus, &tmp};
+        TransactionContext txCtx{coins, tx, blockCtx};
+        auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        if (res.ok) {
+            tmp.Flush();
+        }
+        return res;
+    };
+
+    // 3. PaybackLoan error paths
+    {
+        // Missing auth
+        BOOST_CHECK(!runPaybackV1(CLoanPaybackLoanMessage{vaultId, vaultOwner, {{{dusdId, 10 * COIN}}}}, otherTx, h).ok);
+        // Zero amount rejected post-DF18 in CLoanPaybackLoanV2Message
+        {
+            CLoanPaybackLoanV2Message zeroV2{vaultId, vaultOwner, {{dusdId, CBalances{{{dusdId, 0}}}}}};
+            CCustomCSView tmp(mnview);
+            BlockContext blockCtx{h, 1000, consensus, &tmp};
+            TransactionContext txCtx{coins, ownerTx, blockCtx};
+            BOOST_CHECK(!CLoansConsensus(blockCtx, txCtx)(zeroV2).ok);
+        }
+        // Payback with DFI disabled by default
+        BOOST_REQUIRE(mnview.AddBalance(vaultOwner, {DCT_ID{0}, 50 * COIN}).ok);
+        BOOST_CHECK(!runPaybackV1(CLoanPaybackLoanMessage{vaultId, vaultOwner, {{{DCT_ID{0}, 5 * COIN}}}}, ownerTx, h).ok);
+    }
+
+    // 4. Same-token partial payback at same height (zero accrued interest)
+    {
+        auto res = runPaybackV1(CLoanPaybackLoanMessage{vaultId, vaultOwner, {{{dusdId, 40 * COIN}}}}, ownerTx, h);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        BOOST_CHECK_EQUAL(mnview.GetBalance(vaultOwner, dusdId).nValue, 60 * COIN);
+        BOOST_CHECK_EQUAL(mnview.GetLoanTokens(vaultId)->balances.at(dusdId), 60 * COIN);
+    }
+
+    // 5. Enable DFI payback for DUSD and pay back remaining 60 DUSD with DFI (with overpayment)
+    {
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::PaybackDFI}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::PaybackDFIFeePCT}, COIN / 100);
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+        const CAmount dfiBefore = mnview.GetBalance(vaultOwner, DCT_ID{0}).nValue;
+        const CAmount burnBefore = mnview.GetBalance(consensus.burnAddress, DCT_ID{0}).nValue;
+        // Overpay with 40 DFI (worth ~$79.20 after 1% fee, > 60 DUSD) -> only needed DFI should be burned
+        auto res = runPaybackV1(CLoanPaybackLoanMessage{vaultId, vaultOwner, {{{DCT_ID{0}, 40 * COIN}}}}, ownerTx, h);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        BOOST_CHECK(!mnview.GetLoanTokens(vaultId).has_value());
+        const CAmount dfiSpent = dfiBefore - mnview.GetBalance(vaultOwner, DCT_ID{0}).nValue;
+        BOOST_CHECK(dfiSpent > 30 * COIN && dfiSpent < 31 * COIN);
+        BOOST_CHECK_EQUAL(mnview.GetBalance(consensus.burnAddress, DCT_ID{0}).nValue - burnBefore, dfiSpent);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(payback_with_collateral_paths) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    const CScript vaultOwner = MakeKeyScript(0x32);
+    const CScript nonOwner = MakeKeyScript(0x33);
+    const Consensus::Params consensus = MakeTestConsensus();
+
+    const CTransaction ownerTx = MakeAuthTx(coins, vaultOwner, NextLoanTestTx());
+    const CTransaction nonOwnerTx = MakeAuthTx(coins, nonOwner, NextLoanTestTx());
+
+    const uint32_t h = 105;  // post-DF25
+    mnview.SetLastHeight(h - 1);
+    SetupOracleAndFixedPrices(mnview, {{"DFI", 2 * COIN}, {"DUSD", COIN}}, 1000);
+
+    auto scheme = MakeSchemeMsg("MIN150", 150, 2 * COIN);
+    BOOST_REQUIRE(mnview.StoreLoanScheme(scheme).ok);
+    BOOST_REQUIRE(mnview.StoreDefaultLoanScheme("MIN150").ok);
+
+    const DCT_ID dusdId = CreateBaseToken(mnview, consensus, "DUSD", true, true);
+
+    auto setAttrs = [&](bool paybackCollateralEnabled) {
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralFactor}, COIN);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DFI", "USD"});
+
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanCollateralEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanCollateralFactor}, COIN);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingInterest}, 5 * COIN);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DUSD", "USD"});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanPaybackCollateral},
+                        paybackCollateralEnabled);
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+    };
+
+    setAttrs(/*paybackCollateralEnabled=*/false);
+
+    const CVaultId vaultId = NextLoanTestTx();
+    CVaultData vault;
+    vault.ownerAddress = vaultOwner;
+    vault.schemeId = "MIN150";
+    BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+    BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {DCT_ID{0}, 200 * COIN}).ok);  // $400 DFI collateral
+    BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {dusdId, 50 * COIN}).ok);     // $50 DUSD collateral
+    BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, 30 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddMintedTokens(dusdId, 100 * COIN).ok);
+    BOOST_REQUIRE(mnview.IncreaseInterest(h, vaultId, "MIN150", dusdId, 5 * COIN, 30 * COIN).ok);
+
+    auto runPWC = [&](const CPaybackWithCollateralMessage &msg, const CTransaction &tx, uint32_t height) -> Res {
+        BlockContext blockCtx{height, 1000, consensus, &mnview};
+        TransactionContext txCtx{coins, tx, blockCtx};
+        return CLoansConsensus{blockCtx, txCtx}(msg);
+    };
+
+    // 1. Disabled attribute rejected
+    BOOST_CHECK_EQUAL(runPWC(CPaybackWithCollateralMessage{vaultId}, ownerTx, h).msg,
+                      DeFiErrors::LoanPaybackWithCollateralDisable().msg);
+
+    // 2. Non-owner rejected via CPaybackWithCollateralMessage and post-DF25 PaybackLoanV2 sentinel
+    setAttrs(/*paybackCollateralEnabled=*/true);
+    BOOST_CHECK(!runPWC(CPaybackWithCollateralMessage{vaultId}, nonOwnerTx, h).ok);
+    {
+        CLoanPaybackLoanV2Message sentinel{vaultId, nonOwner, {{dusdId, CBalances{{{dusdId, 999999999999999999LL}}}}}};
+        BlockContext blockCtx{h, 1000, consensus, &mnview};
+        TransactionContext txCtx{coins, nonOwnerTx, blockCtx};
+        BOOST_CHECK_EQUAL(CLoansConsensus(blockCtx, txCtx)(sentinel).msg, DeFiErrors::TXMissingInput().msg);
+    }
+
+    // 3. Common case: DUSD collateral (50) > DUSD loan (30) + accrued interest (at h+10)
+    {
+        const uint32_t payHeight = h + 10;
+        const auto rate = mnview.GetInterestRate(vaultId, dusdId, payHeight);
+        BOOST_REQUIRE(rate.has_value());
+        const CAmount expectedInterest = TotalInterest(*rate, payHeight);
+        BOOST_CHECK(expectedInterest > 0);
+
+        const CAmount burnBefore = mnview.GetBalance(consensus.burnAddress, dusdId).nValue;
+        auto res = runPWC(CPaybackWithCollateralMessage{vaultId}, ownerTx, payHeight);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        // Loan cleared; remaining DUSD collateral = 50 - (30 + expectedInterest)
+        BOOST_CHECK(!mnview.GetLoanTokens(vaultId).has_value());
+        const auto coll = mnview.GetVaultCollaterals(vaultId);
+        BOOST_REQUIRE(coll.has_value());
+        BOOST_CHECK_EQUAL(coll->balances.at(dusdId), 50 * COIN - (30 * COIN + expectedInterest));
+        BOOST_CHECK_EQUAL(mnview.GetBalance(consensus.burnAddress, dusdId).nValue - burnBefore, expectedInterest);
+    }
+
+    // 4. Case where loan + interest > collateralDUSD: wipes all DUSD collateral and partially reduces loan
+    {
+        const CVaultId vault2 = NextLoanTestTx();
+        CVaultData v2;
+        v2.ownerAddress = vaultOwner;
+        v2.schemeId = "MIN150";
+        BOOST_REQUIRE(mnview.StoreVault(vault2, v2).ok);
+        BOOST_REQUIRE(mnview.AddVaultCollateral(vault2, {DCT_ID{0}, 200 * COIN}).ok);  // $400 DFI
+        BOOST_REQUIRE(mnview.AddVaultCollateral(vault2, {dusdId, 20 * COIN}).ok);      // $20 DUSD
+        BOOST_REQUIRE(mnview.AddLoanToken(vault2, {dusdId, 100 * COIN}).ok);
+        BOOST_REQUIRE(mnview.AddMintedTokens(dusdId, 100 * COIN).ok);
+        BOOST_REQUIRE(mnview.IncreaseInterest(h, vault2, "MIN150", dusdId, 5 * COIN, 100 * COIN).ok);
+
+        const uint32_t payHeight = h + 5;
+        const CAmount expectedInterest = TotalInterest(*mnview.GetInterestRate(vault2, dusdId, payHeight), payHeight);
+        auto res = runPWC(CPaybackWithCollateralMessage{vault2}, ownerTx, payHeight);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        const auto coll2 = mnview.GetVaultCollaterals(vault2);
+        BOOST_REQUIRE(coll2.has_value());
+        BOOST_CHECK_EQUAL(coll2->balances.count(dusdId), 0u);  // DUSD collateral fully consumed
+        const auto loans2 = mnview.GetLoanTokens(vault2);
+        BOOST_REQUIRE(loans2.has_value());
+        BOOST_CHECK_EQUAL(loans2->balances.at(dusdId), 100 * COIN - (20 * COIN - expectedInterest));
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END()

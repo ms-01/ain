@@ -1646,3 +1646,340 @@ fn execute_tx_rejects_malformed_transferdomain_and_dst20_bridge_without_panic() 
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn tracking_stack_state_commits_reverts_and_discards_token_migrations() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use evm::executor::stack::{MemoryStackState, StackState, StackSubstateMetadata};
+    use evm::Config;
+
+    use crate::{
+        executor::TrackingStackState,
+        precompiles::{TokenMigrationRecord, TokenSplitTracker},
+    };
+
+    let (_guard, backend, _trie_store, _storage, dir) = new_backend(Vicinity {
+        gas_price: U256::from(10u64),
+        origin: H160::from_low_u64_be(0x1111),
+        block_number: U256::from(42u64),
+        beneficiary: H160::from_low_u64_be(0x2222),
+        timestamp: 1_700_000_000u64,
+        block_difficulty: U256::from(3u64),
+        block_gas_limit: U256::from(30_000_000u64),
+        block_base_fee_per_gas: U256::from(5u64),
+        ..Vicinity::default()
+    });
+
+    let config = Config::shanghai();
+    let metadata = StackSubstateMetadata::new(1_000_000, &config);
+    let inner = MemoryStackState::new(metadata, &backend);
+    let tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
+    let mut state = TrackingStackState::new(inner, Rc::clone(&tracker));
+
+    // Verify Backend forwarding methods
+    assert_eq!(state.gas_price(), U256::from(10u64));
+    assert_eq!(state.origin(), H160::from_low_u64_be(0x1111));
+    assert_eq!(state.block_number(), U256::from(42u64));
+    assert_eq!(state.block_coinbase(), H160::from_low_u64_be(0x2222));
+    assert_eq!(state.block_timestamp(), U256::from(1_700_000_000u64));
+    assert_eq!(state.block_difficulty(), U256::from(3u64));
+    assert_eq!(state.block_gas_limit(), U256::from(30_000_000u64));
+    assert_eq!(state.block_base_fee_per_gas(), U256::from(5u64));
+
+    let addr = H160::from_low_u64_be(0x4444);
+    let slot = H256::from_low_u64_be(1);
+    let val = H256::from_low_u64_be(99);
+    state.touch(addr);
+    state.set_storage(addr, slot, val);
+    assert_eq!(state.storage(addr, slot), val);
+    state.set_code(addr, vec![0x60, 0x00, 0x00]);
+    assert_eq!(state.code_size(addr), U256::from(3));
+    state.inc_nonce(addr).unwrap();
+    assert_eq!(state.basic(addr).nonce, U256::from(1));
+
+    // Frame 1: enter -> record -> commit -> survives
+    state.enter(0, false);
+    tracker.borrow_mut().record(TokenMigrationRecord {
+        old_id: 1,
+        old_amount: 100,
+        new_id: 2,
+        new_amount: 200,
+    });
+    state.exit_commit().unwrap();
+
+    // Frame 2: enter -> record -> revert -> dropped
+    state.enter(0, false);
+    tracker.borrow_mut().record(TokenMigrationRecord {
+        old_id: 3,
+        old_amount: 50,
+        new_id: 4,
+        new_amount: 100,
+    });
+    state.exit_revert().unwrap();
+
+    // Frame 3: enter -> record -> discard -> dropped
+    state.enter(0, false);
+    tracker.borrow_mut().record(TokenMigrationRecord {
+        old_id: 5,
+        old_amount: 10,
+        new_id: 6,
+        new_amount: 20,
+    });
+    state.exit_discard().unwrap();
+
+    let committed = tracker.borrow_mut().take_committed();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].old_id, 1);
+    assert_eq!(committed[0].new_id, 2);
+
+    let (_values, _logs) = state.deconstruct();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn execute_tx_signed_tx_transfer_create_revert_nonce_and_gas_limit() {
+    use crate::transaction::{
+        system::ExecuteTx,
+        test_helpers::{legacy_tx_with, TxFields},
+    };
+
+    let base_fee = U256::from(10_000_000_000u64);
+    let (_guard, mut backend, _trie_store, _storage, dir) = new_backend(Vicinity {
+        block_number: U256::from(5),
+        block_gas_limit: U256::from(1_000_000u64),
+        block_base_fee_per_gas: base_fee,
+        beneficiary: H160::from_low_u64_be(0xbeef),
+        ..Vicinity::default()
+    });
+
+    let recipient = H160::from_low_u64_be(0xabcd);
+    let make_signed = |nonce: u64,
+                       gas_price: u64,
+                       gas_limit: u64,
+                       action: TransactionAction,
+                       value: U256,
+                       input: Vec<u8>|
+     -> SignedTx {
+        legacy_tx_with(
+            U256::from(gas_limit),
+            U256::from(gas_price),
+            action,
+            input,
+            TxFields::new(value, U256::from(nonce)),
+        )
+    };
+
+    let tx0 = make_signed(
+        0,
+        20_000_000_000,
+        21_000,
+        TransactionAction::Call(recipient),
+        U256::from(1_000_000_000_000_000_000u128),
+        Vec::new(),
+    );
+    let sender = tx0.sender;
+    let initial_balance = U256::from(10_000_000_000_000_000_000u128);
+
+    let mut executor = AinExecutor::new(&mut backend);
+    executor.add_balance(sender, initial_balance).unwrap();
+
+    // 1. Nonce mismatch fails
+    let bad_nonce_tx = make_signed(
+        3,
+        20_000_000_000,
+        21_000,
+        TransactionAction::Call(recipient),
+        U256::zero(),
+        Vec::new(),
+    );
+    let nonce_err = executor
+        .execute_tx(ExecuteTx::from(bad_nonce_tx), base_fee, None)
+        .unwrap_err()
+        .to_string();
+    assert!(nonce_err.contains("nonce check failed"), "got: {nonce_err}");
+
+    // 2. Successful EOA value transfer
+    let res0 = executor
+        .execute_tx(ExecuteTx::from(tx0), base_fee, None)
+        .expect("EOA transfer succeeds");
+    assert!(res0.exec_flag);
+    assert_eq!(res0.used_gas, U256::from(21_000u64));
+    assert_eq!(executor.get_nonce(&sender), U256::from(1));
+    assert_eq!(
+        executor.backend.get_balance(&recipient),
+        U256::from(1_000_000_000_000_000_000u128)
+    );
+    executor.update_total_gas_used(res0.used_gas);
+
+    // 3. Contract creation (deploys bytecode that logs 0-topic event and reverts when calldata starts with 0x01)
+    // Runtime bytecode: CALLDATASIZE ISZERO PUSH1 0x0a JUMPI PUSH1 0 PUSH1 0 REVERT JUMPDEST PUSH1 0 PUSH1 0 LOG0 STOP
+    let mut init_code = vec![
+        0x60, 0x11, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x11, 0x60, 0x00, 0xf3,
+    ];
+    let runtime_code = vec![
+        0x36, 0x15, 0x60, 0x0a, 0x57, 0x60, 0x00, 0x60, 0x00, 0xfd, 0x5b, 0x60, 0x00, 0x60, 0x00,
+        0xa0, 0x00,
+    ];
+    init_code.extend_from_slice(&runtime_code);
+
+    let deploy_tx = make_signed(
+        1,
+        20_000_000_000,
+        200_000,
+        TransactionAction::Create,
+        U256::zero(),
+        init_code,
+    );
+    let deploy_res = executor
+        .execute_tx(ExecuteTx::from(deploy_tx), base_fee, None)
+        .expect("contract deploy succeeds");
+    assert!(deploy_res.exec_flag);
+    assert!(deploy_res.used_gas > U256::from(21_000u64));
+    assert_eq!(executor.get_nonce(&sender), U256::from(2));
+
+    // Compute CREATE address for (sender, nonce=1) via RLP
+    let contract_addr = {
+        let mut s = rlp::RlpStream::new_list(2);
+        s.append(&sender);
+        s.append(&1u64);
+        H160::from_slice(&sp_core::hashing::keccak_256(&s.out())[12..])
+    };
+    assert_eq!(executor.backend.code(contract_addr), runtime_code);
+
+    // 4. Call deployed contract with empty calldata -> succeeds & emits 1 log
+    let call_ok = make_signed(
+        2,
+        20_000_000_000,
+        100_000,
+        TransactionAction::Call(contract_addr),
+        U256::zero(),
+        Vec::new(),
+    );
+    let call_res = executor
+        .execute_tx(ExecuteTx::from(call_ok), base_fee, None)
+        .expect("contract call succeeds");
+    assert!(call_res.exec_flag);
+    assert_eq!(call_res.logs.len(), 1);
+
+    // 5. Call deployed contract with non-empty calldata -> REVERT (exec_flag == false, 0 logs, nonce still increments)
+    let call_rev = make_signed(
+        3,
+        20_000_000_000,
+        100_000,
+        TransactionAction::Call(contract_addr),
+        U256::zero(),
+        vec![0x01],
+    );
+    let rev_res = executor
+        .execute_tx(ExecuteTx::from(call_rev), base_fee, None)
+        .expect("reverted tx returns ApplyTxResult");
+    assert!(!rev_res.exec_flag);
+    assert!(rev_res.logs.is_empty());
+    assert_eq!(executor.get_nonce(&sender), U256::from(4));
+
+    // 6. Block gas limit exceeded returns error
+    executor.update_total_gas_used(U256::from(990_000u64));
+    let over_limit = make_signed(
+        4,
+        20_000_000_000,
+        50_000,
+        TransactionAction::Call(recipient),
+        U256::zero(),
+        Vec::new(),
+    );
+    let limit_err = executor
+        .execute_tx(ExecuteTx::from(over_limit), base_fee, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        limit_err.contains("block size limit exceeded"),
+        "expected block size limit exceeded, got: {limit_err}"
+    );
+
+    let root = executor.commit(false).expect("commit succeeds");
+    assert_ne!(root, GENESIS_STATE_ROOT);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn execute_tx_transferdomain_and_dst20_nonce_and_codehash_checks() {
+    use ain_contracts::get_transfer_domain_contract;
+    use crate::transaction::system::{DST20Data, ExecuteTx, SystemTx, TransferDomainData};
+
+    let (_guard, mut backend, _trie_store, _storage, dir) = new_backend(Vicinity {
+        block_number: U256::from(10),
+        block_gas_limit: U256::from(30_000_000u64),
+        ..Vicinity::default()
+    });
+    let mut executor = AinExecutor::new(&mut backend);
+
+    let make_signed = |nonce: u64, to: H160, input: Vec<u8>| -> Box<SignedTx> {
+        let tx = TransactionV2::Legacy(LegacyTransaction {
+            nonce: U256::from(nonce),
+            gas_price: U256::zero(),
+            gas_limit: U256::zero(),
+            action: TransactionAction::Call(to),
+            value: U256::zero(),
+            input,
+            signature: TransactionSignature::new(27, LOWER_H256, LOWER_H256).unwrap(),
+        });
+        Box::new(SignedTx::try_from(tx).expect("valid signed tx"))
+    };
+
+    let td_addr = get_transfer_domain_contract().fixed_address;
+
+    // 1. TransferDomain nonce mismatch
+    let td_bad_nonce = make_signed(5, td_addr, vec![0u8; 100]);
+    let err = executor
+        .execute_tx(
+            ExecuteTx::SystemTx(SystemTx::TransferDomain(TransferDomainData {
+                signed_tx: td_bad_nonce,
+                direction: TransferDirection::EvmIn,
+            })),
+            U256::zero(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nonce check failed"), "got: {err}");
+
+    // 2. DST20Bridge nonce mismatch
+    let dst_bad_nonce = make_signed(5, H160::from_low_u64_be(0x5678), vec![0u8; 132]);
+    let err = executor
+        .execute_tx(
+            ExecuteTx::SystemTx(SystemTx::DST20Bridge(DST20Data {
+                signed_tx: dst_bad_nonce,
+                contract_address: H160::from_low_u64_be(0x5678),
+                direction: TransferDirection::EvmIn,
+            })),
+            U256::zero(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("nonce check failed"), "got: {err}");
+
+    // 3. TransferDomain codehash mismatch when fixed address holds unexpected bytecode
+    executor
+        .deploy_contract(td_addr, Bytes(vec![0x60, 0x00, 0x00]), Vec::new())
+        .unwrap();
+    let td_mismatch = make_signed(0, td_addr, vec![0u8; 100]);
+    let err = executor
+        .execute_tx(
+            ExecuteTx::SystemTx(SystemTx::TransferDomain(TransferDomainData {
+                signed_tx: td_mismatch,
+                direction: TransferDirection::EvmIn,
+            })),
+            U256::zero(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("transferdomain account codehash mismatch"),
+        "expected codehash mismatch, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

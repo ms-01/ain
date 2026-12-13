@@ -349,6 +349,30 @@ impl<'backend> AinExecutor<'backend> {
         system_tx: bool,
         block_ctx: Option<&BlockContext>,
     ) -> Result<(TxResponse, ReceiptV3)> {
+        let dvm_block = resolve_dvm_block(
+            block_ctx.map(|ctx| ctx.dvm_block),
+            self.backend.vicinity.dvm_block,
+        );
+        let df25_active = dvm_block.is_some_and(|h| h >= ain_cpp_imports::get_df25_height());
+        self.exec_with_df25(
+            signed_tx,
+            gas_limit,
+            base_fee,
+            system_tx,
+            block_ctx,
+            df25_active,
+        )
+    }
+
+    pub(crate) fn exec_with_df25(
+        &mut self,
+        signed_tx: &SignedTx,
+        gas_limit: U256,
+        base_fee: U256,
+        system_tx: bool,
+        block_ctx: Option<&BlockContext>,
+        df25_active: bool,
+    ) -> Result<(TxResponse, ReceiptV3)> {
         self.backend.update_vicinity_from_tx(signed_tx)?;
         trace!(
             "[Executor] Executing EVM TX with vicinity : {:?}",
@@ -375,11 +399,6 @@ impl<'backend> AinExecutor<'backend> {
         }
 
         let metadata = StackSubstateMetadata::new(ctx.gas_limit, &Self::CONFIG);
-        let dvm_block = resolve_dvm_block(
-            block_ctx.map(|ctx| ctx.dvm_block),
-            self.backend.vicinity.dvm_block,
-        );
-        let df25_active = is_df25_active(dvm_block, ain_cpp_imports::get_df25_height());
         let token_split_tracker = Rc::new(RefCell::new(TokenSplitTracker::new()));
         let state = TrackingStackState::new(
             MemoryStackState::new(metadata, self.backend),
@@ -645,7 +664,8 @@ impl<'backend> AinExecutor<'backend> {
                     signed_tx.sender, contract_address, amount, direction
                 );
 
-                let df25_active = is_df25_active(dvm_block, ain_cpp_imports::get_df25_height());
+                let df25_active =
+                    dvm_block.is_some_and(|h| h >= ain_cpp_imports::get_df25_height());
 
                 if direction == TransferDirection::EvmIn {
                     let DST20BridgeInfo { address, storage } =

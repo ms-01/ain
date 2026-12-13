@@ -259,6 +259,7 @@ mod ffi {
 }
 
 pub use ffi::Attributes;
+pub use ffi::DST20Token;
 pub use ffi::DSTToken;
 pub use ffi::PoolPairCreationHeight;
 pub use ffi::SystemTxData;
