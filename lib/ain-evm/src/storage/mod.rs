@@ -226,3 +226,151 @@ impl Rollback for Storage {
         self.blockstore.disconnect_latest_block()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ethereum::{
+        Block, EIP658ReceiptData, LegacyTransaction, Log, PartialHeader, ReceiptV3,
+        TransactionAction, TransactionSignature, TransactionV2,
+    };
+    use ethereum_types::{Bloom, H160, H256, U256};
+
+    use super::*;
+    use crate::{
+        log::LogService,
+        receipt::ReceiptService,
+        transaction::{SignedTx, LOWER_H256},
+    };
+
+    fn make_tx(nonce: u64, action: TransactionAction) -> SignedTx {
+        let tx = TransactionV2::Legacy(LegacyTransaction {
+            nonce: U256::from(nonce),
+            gas_price: U256::from(10_000_000_000u64),
+            gas_limit: U256::from(50_000u64),
+            action,
+            value: U256::zero(),
+            input: Vec::new(),
+            signature: TransactionSignature::new(27, LOWER_H256, LOWER_H256).unwrap(),
+        });
+        SignedTx::try_from(tx).unwrap()
+    }
+
+    fn make_block(number: u64, parent_hash: H256, txs: Vec<TransactionV2>) -> BlockAny {
+        let partial = PartialHeader {
+            parent_hash,
+            beneficiary: H160::from_low_u64_be(0xbeef),
+            state_root: H256::from_low_u64_be(number),
+            receipts_root: H256::zero(),
+            logs_bloom: Bloom::default(),
+            difficulty: U256::zero(),
+            number: U256::from(number),
+            gas_limit: U256::from(30_000_000u64),
+            gas_used: U256::from(21_000u64),
+            timestamp: 1_700_000_000 + number,
+            extra_data: Vec::new(),
+            mix_hash: H256::zero(),
+            nonce: Default::default(),
+            base_fee: U256::from(10_000_000_000u64),
+        };
+        Block::new(partial, txs, Vec::new())
+    }
+
+    #[test]
+    fn storage_cache_receipts_logs_rollback_and_restore() {
+        let dir = std::env::temp_dir().join(format!("ain_evm_storage_mod_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let storage = Arc::new(Storage::new(&dir).expect("open Storage"));
+
+        let stx1 = make_tx(0, TransactionAction::Create);
+        let stx2 = make_tx(1, TransactionAction::Call(H160::from_low_u64_be(0x3333)));
+        let b1 = make_block(1, H256::zero(), vec![stx1.transaction.clone()]);
+        let b2 = make_block(2, b1.header.hash(), vec![stx2.transaction.clone()]);
+
+        // Put block 1 & block 2
+        storage.put_block(&b1).unwrap();
+        storage.put_latest_block(Some(&b1)).unwrap();
+        storage.put_block(&b2).unwrap();
+        storage.put_latest_block(Some(&b2)).unwrap();
+
+        // Exercise cold miss -> cache warm hit paths
+        assert_eq!(storage.get_block_by_number(&U256::from(1)).unwrap().unwrap().header.hash(), b1.header.hash());
+        assert_eq!(storage.get_block_by_number(&U256::from(1)).unwrap().unwrap().header.hash(), b1.header.hash());
+        assert_eq!(storage.get_block_by_hash(&b2.header.hash()).unwrap().unwrap().header.number, U256::from(2));
+        assert_eq!(storage.get_block_by_hash(&b2.header.hash()).unwrap().unwrap().header.number, U256::from(2));
+        assert_eq!(storage.get_latest_block().unwrap().unwrap().header.number, U256::from(2));
+
+        assert_eq!(storage.get_transaction_by_hash(&stx1.hash()).unwrap().unwrap().hash(), stx1.hash());
+        assert_eq!(storage.get_transaction_by_hash(&stx1.hash()).unwrap().unwrap().hash(), stx1.hash());
+        assert_eq!(
+            storage.get_transaction_by_block_hash_and_index(&b1.header.hash(), 0).unwrap().unwrap().hash(),
+            stx1.hash()
+        );
+        assert_eq!(
+            storage.get_transaction_by_block_number_and_index(&U256::from(2), 0).unwrap().unwrap().hash(),
+            stx2.hash()
+        );
+
+        // Code put & get (cold miss -> cache hit)
+        let code_addr = H160::from_low_u64_be(0xabcd);
+        let code_hash = H256::from_low_u64_be(0x9999);
+        storage.put_code(U256::from(2), code_addr, code_hash, vec![0x60, 0x2a]).unwrap();
+        assert_eq!(storage.get_code_by_hash(code_addr, code_hash).unwrap().unwrap(), vec![0x60, 0x2a]);
+        assert_eq!(storage.get_code_by_hash(code_addr, code_hash).unwrap().unwrap(), vec![0x60, 0x2a]);
+
+        // Exercise ReceiptService + LogService against Storage
+        let log_emitter = H160::from_low_u64_be(0x7777);
+        let raw_receipt = ReceiptV3::EIP1559(EIP658ReceiptData {
+            status_code: 1,
+            used_gas: U256::from(25_000u64),
+            logs_bloom: Bloom::default(),
+            logs: vec![Log {
+                address: log_emitter,
+                topics: vec![H256::from_low_u64_be(0x42)],
+                data: vec![0xde, 0xad],
+            }],
+        });
+        let receipt_service = ReceiptService::new(Arc::clone(&storage));
+        let receipts_root = ReceiptService::get_receipts_root(&[(raw_receipt.clone(), None)]);
+        assert_ne!(receipts_root, H256::zero());
+
+        let generated = receipt_service
+            .generate_receipts(
+                &[Box::new(stx1.clone())],
+                vec![(raw_receipt, None)],
+                b1.header.hash(),
+                b1.header.number,
+                b1.header.base_fee,
+            )
+            .unwrap();
+        assert_eq!(generated.len(), 1);
+        assert!(generated[0].contract_address.is_some());
+        receipt_service.put_receipts(generated.clone()).unwrap();
+        assert!(storage.get_receipt(&stx1.hash()).unwrap().is_some());
+
+        let log_service = LogService::new(Arc::clone(&storage));
+        log_service.generate_logs_from_receipts(&generated, b1.header.number).unwrap();
+        let stored_logs = storage.get_logs(&b1.header.number).unwrap().unwrap();
+        assert_eq!(stored_logs.get(&log_emitter).unwrap().len(), 1);
+        assert_eq!(stored_logs.get(&log_emitter).unwrap()[0].data, vec![0xde, 0xad]);
+
+        // Disconnect block 2 -> cache & rocksdb rolled back to block 1
+        storage.disconnect_latest_block().unwrap();
+        assert_eq!(storage.get_latest_block().unwrap().unwrap().header.number, U256::from(1));
+        assert!(storage.get_block_by_number(&U256::from(2)).unwrap().is_none());
+        storage.flush().unwrap();
+        let hash_before = storage.hash_db_state().unwrap();
+        drop(receipt_service);
+        drop(log_service);
+        drop(storage);
+
+        // Restore from disk -> block 1 + state hash preserved
+        let restored = Storage::restore(&dir).expect("restore Storage");
+        assert_eq!(restored.get_latest_block().unwrap().unwrap().header.hash(), b1.header.hash());
+        assert_eq!(restored.hash_db_state().unwrap(), hash_before);
+        drop(restored);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

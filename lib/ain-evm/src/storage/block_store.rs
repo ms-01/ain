@@ -414,3 +414,194 @@ impl BlockStore {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ethereum::{
+        Block, EIP658ReceiptData, LegacyTransaction, PartialHeader, ReceiptV3,
+        TransactionAction, TransactionSignature, TransactionV2,
+    };
+    use ethereum_types::{Bloom, H160, H256, U256};
+
+    use super::*;
+    use crate::transaction::LOWER_H256;
+
+    fn sample_tx(nonce: u64, to: u64) -> TransactionV2 {
+        TransactionV2::Legacy(LegacyTransaction {
+            nonce: U256::from(nonce),
+            gas_price: U256::from(10_000_000_000u64),
+            gas_limit: U256::from(21_000u64),
+            action: TransactionAction::Call(H160::from_low_u64_be(to)),
+            value: U256::from(100u64),
+            input: Vec::new(),
+            signature: TransactionSignature::new(27, LOWER_H256, LOWER_H256).unwrap(),
+        })
+    }
+
+    fn sample_block(number: u64, parent_hash: H256, txs: Vec<TransactionV2>) -> BlockAny {
+        let partial = PartialHeader {
+            parent_hash,
+            beneficiary: H160::from_low_u64_be(0xbeef),
+            state_root: H256::from_low_u64_be(number + 1),
+            receipts_root: H256::zero(),
+            logs_bloom: Bloom::default(),
+            difficulty: U256::zero(),
+            number: U256::from(number),
+            gas_limit: U256::from(30_000_000u64),
+            gas_used: U256::from(21_000u64 * txs.len() as u64),
+            timestamp: 1_700_000_000 + number,
+            extra_data: Vec::new(),
+            mix_hash: H256::zero(),
+            nonce: Default::default(),
+            base_fee: U256::from(10_000_000_000u64),
+        };
+        Block::new(partial, txs, Vec::new())
+    }
+
+    fn sample_receipt(tx: &TransactionV2, block: &BlockAny, tx_index: usize) -> Receipt {
+        Receipt {
+            tx_hash: tx.hash(),
+            receipt: ReceiptV3::EIP1559(EIP658ReceiptData {
+                status_code: 1,
+                used_gas: U256::from(21_000u64),
+                logs_bloom: Bloom::default(),
+                logs: Vec::new(),
+            }),
+            block_hash: block.header.hash(),
+            block_number: block.header.number,
+            from: H160::from_low_u64_be(0x1111),
+            to: Some(H160::from_low_u64_be(0x2222)),
+            tx_index,
+            tx_type: 0,
+            contract_address: None,
+            logs_index: 0,
+            cumulative_gas: U256::from(21_000u64),
+            effective_gas_price: U256::from(10_000_000_000u64),
+        }
+    }
+
+    fn sample_log(tx_hash: H256, block: &BlockAny, address: H160, log_index: u64) -> LogIndex {
+        LogIndex {
+            block_hash: block.header.hash(),
+            block_number: block.header.number,
+            topics: vec![H256::from_low_u64_be(0xaa)],
+            data: vec![1, 2, 3],
+            log_index: U256::from(log_index),
+            address,
+            removed: false,
+            transaction_hash: tx_hash,
+            transaction_index: U256::zero(),
+        }
+    }
+
+    #[test]
+    fn block_store_crud_versioning_reopen_and_disconnect_latest_block() {
+        let dir = std::env::temp_dir().join(format!("ain_evm_block_store_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = BlockStore::new(&dir).expect("open BlockStore");
+
+        // Version control: startup sets CURRENT_VERSION, idempotent migrate, unsupported future version fails
+        assert_eq!(store.get_version().unwrap(), BlockStore::CURRENT_VERSION);
+        store.migrate().unwrap();
+
+        let tx1 = sample_tx(0, 0x100);
+        let block1 = sample_block(1, H256::zero(), vec![tx1.clone()]);
+        let b1_hash = block1.header.hash();
+        let rec1 = sample_receipt(&tx1, &block1, 0);
+        let addr1 = H160::from_low_u64_be(0xca01);
+        let code1_hash = H256::from_low_u64_be(0xc0de1);
+
+        store.put_block(&block1).unwrap();
+        store.put_latest_block(Some(&block1)).unwrap();
+        store.put_receipts(vec![rec1.clone()]).unwrap();
+        store
+            .put_logs(addr1, vec![sample_log(tx1.hash(), &block1, addr1, 0)], U256::from(1))
+            .unwrap();
+        store
+            .put_code(U256::from(1), addr1, &code1_hash, &[0x60, 0x01])
+            .unwrap();
+
+        let tx2 = sample_tx(1, 0x200);
+        let block2 = sample_block(2, b1_hash, vec![tx2.clone()]);
+        let b2_hash = block2.header.hash();
+        let rec2 = sample_receipt(&tx2, &block2, 0);
+        let addr2 = H160::zero();
+        let code2_hash = H256::from_low_u64_be(0xc0de2);
+
+        store.put_block(&block2).unwrap();
+        store.put_latest_block(Some(&block2)).unwrap();
+        store.put_receipts(vec![rec2.clone()]).unwrap();
+        store
+            .put_logs(addr2, vec![sample_log(tx2.hash(), &block2, addr2, 0)], U256::from(2))
+            .unwrap();
+        // Second put_logs on same block merges into existing HashMap
+        store
+            .put_logs(addr1, vec![sample_log(tx2.hash(), &block2, addr1, 1)], U256::from(2))
+            .unwrap();
+        store
+            .put_code(U256::from(2), addr2, &code2_hash, &[0x60, 0x02])
+            .unwrap();
+        store.flush().unwrap();
+
+        // Lookup checks across blocks, transactions, receipts, logs, code
+        assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b2_hash);
+        assert_eq!(store.get_block_by_number(&U256::from(1)).unwrap().unwrap().header.hash(), b1_hash);
+        assert_eq!(store.get_block_by_hash(&b2_hash).unwrap().unwrap().header.number, U256::from(2));
+        assert!(store.get_block_by_hash(&H256::from_low_u64_be(0xdead)).unwrap().is_none());
+
+        assert_eq!(store.get_transaction_by_hash(&tx2.hash()).unwrap().unwrap().hash(), tx2.hash());
+        assert!(store.get_transaction_by_hash(&H256::from_low_u64_be(0xdead)).unwrap().is_none());
+        assert_eq!(
+            store.get_transaction_by_block_hash_and_index(&b1_hash, 0).unwrap().unwrap().hash(),
+            tx1.hash()
+        );
+        assert!(store.get_transaction_by_block_hash_and_index(&b1_hash, 5).unwrap().is_none());
+        assert!(store.get_transaction_by_block_hash_and_index(&H256::from_low_u64_be(0xdead), 0).unwrap().is_none());
+        assert_eq!(
+            store.get_transaction_by_block_number_and_index(&U256::from(2), 0).unwrap().unwrap().hash(),
+            tx2.hash()
+        );
+        assert!(store.get_transaction_by_block_number_and_index(&U256::from(99), 0).is_err());
+
+        assert_eq!(store.get_receipt(&tx2.hash()).unwrap().unwrap().block_hash, b2_hash);
+        assert_eq!(store.get_logs(&U256::from(2)).unwrap().unwrap().len(), 2);
+        assert_eq!(store.get_code_by_hash(addr2, &code2_hash).unwrap().unwrap(), vec![0x60, 0x02]);
+
+        let state_hash = store.hash_db_state().unwrap();
+        assert!(!state_hash.is_empty());
+
+        // Disconnect block 2 -> block 2, tx2, rec2, logs@2, code2 removed; latest rolls back to block 1
+        store.disconnect_latest_block().unwrap();
+        assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b1_hash);
+        assert!(store.get_block_by_number(&U256::from(2)).unwrap().is_none());
+        assert!(store.get_block_by_hash(&b2_hash).unwrap().is_none());
+        assert!(store.get_transaction_by_hash(&tx2.hash()).unwrap().is_none());
+        assert!(store.get_receipt(&tx2.hash()).unwrap().is_none());
+        assert!(store.get_logs(&U256::from(2)).unwrap().is_none());
+        assert!(store.get_code_by_hash(addr2, &code2_hash).unwrap().is_none());
+
+        // Block 1 artifacts remain intact
+        assert_eq!(store.get_block_by_number(&U256::from(1)).unwrap().unwrap().header.hash(), b1_hash);
+        assert_eq!(store.get_transaction_by_hash(&tx1.hash()).unwrap().unwrap().hash(), tx1.hash());
+        assert_eq!(store.get_receipt(&tx1.hash()).unwrap().unwrap().block_hash, b1_hash);
+        assert_eq!(store.get_code_by_hash(addr1, &code1_hash).unwrap().unwrap(), vec![0x60, 0x01]);
+
+        // Unsupported version check
+        store.set_version(BlockStore::CURRENT_VERSION + 1).unwrap();
+        assert!(matches!(store.migrate(), Err(DBError::UnsupportedVersion)));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dump_arg_try_from_parses_all_variants_and_rejects_invalid() {
+        assert!(matches!(DumpArg::try_from("all".to_string()), Ok(DumpArg::All)));
+        assert!(matches!(DumpArg::try_from("blocks".to_string()), Ok(DumpArg::Blocks)));
+        assert!(matches!(DumpArg::try_from("txs".to_string()), Ok(DumpArg::Txs)));
+        assert!(matches!(DumpArg::try_from("receipts".to_string()), Ok(DumpArg::Receipts)));
+        assert!(matches!(DumpArg::try_from("blockmap".to_string()), Ok(DumpArg::BlockMap)));
+        assert!(matches!(DumpArg::try_from("logs".to_string()), Ok(DumpArg::Logs)));
+        assert!(DumpArg::try_from("invalid".to_string()).is_err());
+    }
+}

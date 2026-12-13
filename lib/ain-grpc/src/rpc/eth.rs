@@ -1319,6 +1319,13 @@ fn sign(address: H160, message: TransactionMessage) -> RpcResult<TransactionV2> 
     let secret_key = SecretKey::from_secret_bytes(priv_key)
         .map_err(|e| to_custom_err(format!("Error parsing SecretKey {e}")))?;
 
+    sign_with_secret_key(secret_key, message)
+}
+
+fn sign_with_secret_key(
+    secret_key: SecretKey,
+    message: TransactionMessage,
+) -> RpcResult<TransactionV2> {
     match message {
         TransactionMessage::Legacy(m) => {
             let hash = m.hash();
@@ -1511,5 +1518,97 @@ mod tests {
             resolve_nonce_dvm_block(Some(BlockNumber::Latest), Some(999), false, u64::MAX),
             Some(999)
         );
+    }
+
+    #[test]
+    fn sign_with_secret_key_recovers_expected_sender_across_all_tx_types() {
+        use ain_evm::transaction::SignedTx;
+        use ethereum::{
+            EIP1559TransactionMessage, EIP2930TransactionMessage, LegacyTransactionMessage,
+            TransactionAction, TransactionV2,
+        };
+        use ethereum_types::{H160, U256};
+        use secp256k1::SecretKey;
+
+        use super::sign_with_secret_key;
+        use crate::transaction_request::TransactionMessage;
+
+        let secret = SecretKey::from_secret_bytes([0x11u8; 32]).unwrap();
+        let to = H160::from_low_u64_be(0xdeadbeef);
+
+        // 1. Legacy pre-EIP-155 (chain_id = None)
+        let legacy_pre = sign_with_secret_key(
+            secret,
+            TransactionMessage::Legacy(LegacyTransactionMessage {
+                nonce: U256::from(1),
+                gas_price: U256::from(20_000_000_000u64),
+                gas_limit: U256::from(21_000u64),
+                action: TransactionAction::Call(to),
+                value: U256::from(1000u64),
+                input: Vec::new(),
+                chain_id: None,
+            }),
+        )
+        .expect("legacy pre-EIP155 signs");
+        assert!(matches!(legacy_pre, TransactionV2::Legacy(_)));
+        let signed_legacy_pre = SignedTx::try_from(legacy_pre).expect("valid SignedTx");
+        let expected_sender = signed_legacy_pre.sender;
+        assert_ne!(expected_sender, H160::zero());
+
+        // 2. Legacy EIP-155 (chain_id = Some(1133))
+        let legacy_155 = sign_with_secret_key(
+            secret,
+            TransactionMessage::Legacy(LegacyTransactionMessage {
+                nonce: U256::from(2),
+                gas_price: U256::from(20_000_000_000u64),
+                gas_limit: U256::from(21_000u64),
+                action: TransactionAction::Call(to),
+                value: U256::from(500u64),
+                input: vec![0xaa, 0xbb],
+                chain_id: Some(1133),
+            }),
+        )
+        .expect("legacy EIP155 signs");
+        let signed_legacy_155 = SignedTx::try_from(legacy_155).expect("valid SignedTx");
+        assert_eq!(signed_legacy_155.sender, expected_sender);
+
+        // 3. EIP-2930
+        let eip2930 = sign_with_secret_key(
+            secret,
+            TransactionMessage::EIP2930(EIP2930TransactionMessage {
+                chain_id: 1133,
+                nonce: U256::from(3),
+                gas_price: U256::from(25_000_000_000u64),
+                gas_limit: U256::from(30_000u64),
+                action: TransactionAction::Call(to),
+                value: U256::zero(),
+                input: vec![0x01],
+                access_list: Vec::new(),
+            }),
+        )
+        .expect("eip2930 signs");
+        assert!(matches!(eip2930, TransactionV2::EIP2930(_)));
+        let signed_2930 = SignedTx::try_from(eip2930).expect("valid SignedTx");
+        assert_eq!(signed_2930.sender, expected_sender);
+
+        // 4. EIP-1559
+        let eip1559 = sign_with_secret_key(
+            secret,
+            TransactionMessage::EIP1559(EIP1559TransactionMessage {
+                chain_id: 1133,
+                nonce: U256::from(4),
+                max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                max_fee_per_gas: U256::from(30_000_000_000u64),
+                gas_limit: U256::from(21_000u64),
+                action: TransactionAction::Call(to),
+                value: U256::from(42u64),
+                input: Vec::new(),
+                access_list: Vec::new(),
+            }),
+        )
+        .expect("eip1559 signs");
+        assert!(matches!(eip1559, TransactionV2::EIP1559(_)));
+        let signed_1559 = SignedTx::try_from(eip1559).expect("valid SignedTx");
+        assert_eq!(signed_1559.sender, expected_sender);
     }
 }
