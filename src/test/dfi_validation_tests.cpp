@@ -1048,8 +1048,10 @@ BOOST_AUTO_TEST_CASE(process_loan_events_schemes_liquidation_and_auctions) {
     // Vault 1: uses TEMP200 (migrated to MIN150 on destroy) and is undercollateralized (100 DFI vs 90 DUSD -> 111% < 150%)
     const CVaultId vaultId = NextValTestTx();
     CVaultData vault;
+    BOOST_CHECK(!vault.isUnderLiquidation);
     vault.ownerAddress = MakeOwnerScript(0x61);
     vault.schemeId = "TEMP200";
+    vault.isUnderLiquidation = false;
     BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
     BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {dfiId, 100 * COIN}).ok);
     BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, 90 * COIN}).ok);

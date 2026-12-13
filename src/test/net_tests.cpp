@@ -837,6 +837,9 @@ BOOST_AUTO_TEST_CASE(connman_node_lookup_disconnect_added_nodes_and_bandwidth)
     BOOST_REQUIRE(NetWhitelistPermissions::TryParse("noban,relay@192.0.2.0/24", wl, wl_err));
     opts.vWhitelistedRange.push_back(wl);
     connman.Init(opts);
+    BOOST_CHECK_EQUAL(connman.GetTotalBytesRecv(), 0U);
+    BOOST_CHECK_EQUAL(connman.GetTotalBytesSent(), 0U);
+    BOOST_CHECK(!connman.OutboundTargetReached(false));
 
     CAddress addr1(LookupNumeric("192.0.2.10", 8555), NODE_NETWORK);
     CAddress addr2(LookupNumeric("198.51.100.20", 8555), NODE_NETWORK);

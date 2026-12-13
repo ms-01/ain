@@ -26,7 +26,7 @@ struct CVaultMessage {
 };
 
 struct CVaultData : public CVaultMessage {
-    bool isUnderLiquidation;
+    bool isUnderLiquidation{false};
 
     ADD_SERIALIZE_METHODS;
 
