@@ -110,3 +110,113 @@ impl From<evm::gasometer::tracing::Event> for GasometerEvent {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{GasometerEvent, Snapshot};
+
+    fn evm_snapshot(
+        gas_limit: u64,
+        memory_gas: u64,
+        used_gas: u64,
+        refunded_gas: i64,
+    ) -> evm::gasometer::Snapshot {
+        evm::gasometer::Snapshot {
+            gas_limit,
+            memory_gas,
+            used_gas,
+            refunded_gas,
+        }
+    }
+
+    #[test]
+    fn snapshot_gas_and_conversions() {
+        let snap = Snapshot::from(Some(evm_snapshot(100_000, 3_000, 21_000, 4_800)));
+        assert_eq!(snap.gas_limit, 100_000);
+        assert_eq!(snap.memory_gas, 3_000);
+        assert_eq!(snap.used_gas, 21_000);
+        assert_eq!(snap.refunded_gas, 4_800);
+        assert_eq!(snap.gas(), 76_000);
+
+        // Saturating subtraction prevents underflow when used/memory exceeds limit.
+        let saturated = Snapshot {
+            gas_limit: 100,
+            memory_gas: 50,
+            used_gas: 80,
+            refunded_gas: 0,
+        };
+        assert_eq!(saturated.gas(), 0);
+
+        assert_eq!(Snapshot::from(None), Snapshot::default());
+    }
+
+    #[test]
+    fn gasometer_event_from_converts_all_variants() {
+        let raw_snap = Some(evm_snapshot(50_000, 100, 2_000, 15));
+        let expected_snap = Snapshot {
+            gas_limit: 50_000,
+            memory_gas: 100,
+            used_gas: 2_000,
+            refunded_gas: 15,
+        };
+
+        assert_eq!(
+            GasometerEvent::from(evm::gasometer::tracing::Event::RecordCost {
+                cost: 42,
+                snapshot: raw_snap,
+            }),
+            GasometerEvent::RecordCost {
+                cost: 42,
+                snapshot: expected_snap,
+            }
+        );
+
+        assert_eq!(
+            GasometerEvent::from(evm::gasometer::tracing::Event::RecordRefund {
+                refund: 1200,
+                snapshot: raw_snap,
+            }),
+            GasometerEvent::RecordRefund {
+                refund: 1200,
+                snapshot: expected_snap,
+            }
+        );
+
+        assert_eq!(
+            GasometerEvent::from(evm::gasometer::tracing::Event::RecordStipend {
+                stipend: 2300,
+                snapshot: None,
+            }),
+            GasometerEvent::RecordStipend {
+                stipend: 2300,
+                snapshot: Snapshot::default(),
+            }
+        );
+
+        assert_eq!(
+            GasometerEvent::from(evm::gasometer::tracing::Event::RecordDynamicCost {
+                gas_cost: 300,
+                memory_gas: 64,
+                gas_refund: -10,
+                snapshot: raw_snap,
+            }),
+            GasometerEvent::RecordDynamicCost {
+                gas_cost: 300,
+                memory_gas: 64,
+                gas_refund: -10,
+                snapshot: expected_snap,
+            }
+        );
+
+        assert_eq!(
+            GasometerEvent::from(evm::gasometer::tracing::Event::RecordTransaction {
+                cost: 21_000,
+                snapshot: raw_snap,
+            }),
+            GasometerEvent::RecordTransaction {
+                cost: 21_000,
+                snapshot: expected_snap,
+            }
+        );
+    }
+}

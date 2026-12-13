@@ -242,3 +242,236 @@ impl<'a> From<evm::tracing::Event<'a>> for EvmEvent {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ethereum_types::{H160, H256, U256};
+    use evm::{ExitReason, ExitSucceed};
+
+    use super::{CreateScheme, EvmEvent, Transfer};
+    use crate::trace::tracing::Context;
+
+    fn sample_runtime_context() -> evm_runtime::Context {
+        evm_runtime::Context {
+            address: H160::from_low_u64_be(0x11),
+            caller: H160::from_low_u64_be(0x22),
+            apparent_value: U256::from(500u64),
+        }
+    }
+
+    fn sample_runtime_transfer() -> evm_runtime::Transfer {
+        evm_runtime::Transfer {
+            source: H160::from_low_u64_be(0xaa),
+            target: H160::from_low_u64_be(0xbb),
+            value: U256::from(777u64),
+        }
+    }
+
+    #[test]
+    fn transfer_and_create_scheme_conversions() {
+        let transfer = Transfer::from(sample_runtime_transfer());
+        assert_eq!(transfer.source, H160::from_low_u64_be(0xaa));
+        assert_eq!(transfer.target, H160::from_low_u64_be(0xbb));
+        assert_eq!(transfer.value, U256::from(777u64));
+
+        let caller = H160::from_low_u64_be(0x01);
+        let code_hash = H256::from_low_u64_be(0x02);
+        let salt = H256::from_low_u64_be(0x03);
+        let fixed = H160::from_low_u64_be(0x04);
+
+        assert_eq!(
+            CreateScheme::from(evm_runtime::CreateScheme::Legacy { caller }),
+            CreateScheme::Legacy { caller }
+        );
+        assert_eq!(
+            CreateScheme::from(evm_runtime::CreateScheme::Create2 {
+                caller,
+                code_hash,
+                salt,
+            }),
+            CreateScheme::Create2 {
+                caller,
+                code_hash,
+                salt,
+            }
+        );
+        assert_eq!(
+            CreateScheme::from(evm_runtime::CreateScheme::Fixed(fixed)),
+            CreateScheme::Fixed(fixed)
+        );
+    }
+
+    #[test]
+    fn evm_event_from_converts_all_variants() {
+        let ctx = sample_runtime_context();
+        let expected_ctx = Context::from(ctx.clone());
+        let rt_transfer = sample_runtime_transfer();
+        let expected_transfer = Transfer::from(rt_transfer.clone());
+        let code_address = H160::from_low_u64_be(0x33);
+        let caller = H160::from_low_u64_be(0x44);
+        let target = H160::from_low_u64_be(0x55);
+
+        let call_with_transfer = EvmEvent::from(evm::tracing::Event::Call {
+            code_address,
+            transfer: &Some(rt_transfer.clone()),
+            input: &[1, 2, 3],
+            target_gas: Some(25_000),
+            is_static: false,
+            context: &ctx,
+        });
+        assert_eq!(
+            call_with_transfer,
+            EvmEvent::Call {
+                code_address,
+                transfer: Some(expected_transfer),
+                input: vec![1, 2, 3],
+                target_gas: Some(25_000),
+                is_static: false,
+                context: expected_ctx,
+            }
+        );
+
+        let call_without_transfer = EvmEvent::from(evm::tracing::Event::Call {
+            code_address,
+            transfer: &None,
+            input: &[],
+            target_gas: None,
+            is_static: true,
+            context: &ctx,
+        });
+        assert_eq!(
+            call_without_transfer,
+            EvmEvent::Call {
+                code_address,
+                transfer: None,
+                input: vec![],
+                target_gas: None,
+                is_static: true,
+                context: expected_ctx,
+            }
+        );
+
+        let create = EvmEvent::from(evm::tracing::Event::Create {
+            caller,
+            address: target,
+            scheme: evm_runtime::CreateScheme::Legacy { caller },
+            value: U256::from(10u64),
+            init_code: &[0x60, 0x00],
+            target_gas: Some(50_000),
+        });
+        assert_eq!(
+            create,
+            EvmEvent::Create {
+                caller,
+                address: target,
+                scheme: CreateScheme::Legacy { caller },
+                value: U256::from(10u64),
+                init_code: vec![0x60, 0x00],
+                target_gas: Some(50_000),
+            }
+        );
+
+        let suicide = EvmEvent::from(evm::tracing::Event::Suicide {
+            address: caller,
+            target,
+            balance: U256::from(99u64),
+        });
+        assert_eq!(
+            suicide,
+            EvmEvent::Suicide {
+                address: caller,
+                target,
+                balance: U256::from(99u64),
+            }
+        );
+
+        let exit = EvmEvent::from(evm::tracing::Event::Exit {
+            reason: &ExitReason::Succeed(ExitSucceed::Returned),
+            return_value: &[0xde, 0xad],
+        });
+        assert_eq!(
+            exit,
+            EvmEvent::Exit {
+                reason: ExitReason::Succeed(ExitSucceed::Returned),
+                return_value: vec![0xde, 0xad],
+            }
+        );
+
+        let transact_call = EvmEvent::from(evm::tracing::Event::TransactCall {
+            caller,
+            address: target,
+            value: U256::from(1u64),
+            data: &[0xaa, 0xbb],
+            gas_limit: 21_000,
+        });
+        assert_eq!(
+            transact_call,
+            EvmEvent::TransactCall {
+                caller,
+                address: target,
+                value: U256::from(1u64),
+                data: vec![0xaa, 0xbb],
+                gas_limit: 21_000,
+            }
+        );
+
+        let transact_create = EvmEvent::from(evm::tracing::Event::TransactCreate {
+            caller,
+            value: U256::from(2u64),
+            init_code: &[0x60, 0x01],
+            gas_limit: 100_000,
+            address: target,
+        });
+        assert_eq!(
+            transact_create,
+            EvmEvent::TransactCreate {
+                caller,
+                value: U256::from(2u64),
+                init_code: vec![0x60, 0x01],
+                gas_limit: 100_000,
+                address: target,
+            }
+        );
+
+        let salt = H256::from_low_u64_be(0x99);
+        let transact_create2 = EvmEvent::from(evm::tracing::Event::TransactCreate2 {
+            caller,
+            value: U256::from(3u64),
+            init_code: &[0x60, 0x02],
+            salt,
+            gas_limit: 120_000,
+            address: target,
+        });
+        assert_eq!(
+            transact_create2,
+            EvmEvent::TransactCreate2 {
+                caller,
+                value: U256::from(3u64),
+                init_code: vec![0x60, 0x02],
+                salt,
+                gas_limit: 120_000,
+                address: target,
+            }
+        );
+
+        let precompile_subcall = EvmEvent::from(evm::tracing::Event::PrecompileSubcall {
+            code_address,
+            transfer: &Some(rt_transfer),
+            input: &[0x04, 0x05],
+            target_gas: Some(15_000),
+            is_static: true,
+            context: &ctx,
+        });
+        assert_eq!(
+            precompile_subcall,
+            EvmEvent::PrecompileSubcall {
+                code_address,
+                transfer: Some(expected_transfer),
+                input: vec![0x04, 0x05],
+                target_gas: Some(15_000),
+                is_static: true,
+                context: expected_ctx,
+            }
+        );
+    }
+}

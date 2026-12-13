@@ -393,5 +393,171 @@ mod tests {
             .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(parsed["error"]["code"], -32602);
+
+        // Invalid hash parameter for debug_traceBlockByHash returns invalid params.
+        let (resp, _) = rpc
+            .raw_json_request(
+                r#"{"jsonrpc":"2.0","id":3,"method":"debug_traceBlockByHash","params":["0x1234"]}"#,
+                1,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602);
+
+        // Unknown field in TraceParams for debug_traceCall is rejected by serde(deny_unknown_fields).
+        let (resp, _) = rpc
+            .raw_json_request(
+                r#"{"jsonrpc":"2.0","id":4,"method":"debug_traceCall","params":[{},"latest",{"unknownField":true}]}"#,
+                1,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602);
+
+        // Malformed CallRequest for debug_feeEstimate returns invalid params.
+        let (resp, _) = rpc
+            .raw_json_request(
+                r#"{"jsonrpc":"2.0","id":5,"method":"debug_feeEstimate","params":["not-an-object"]}"#,
+                1,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn debug_trace_call_pipeline_with_harness_and_state_overrides() {
+        use std::collections::BTreeMap;
+
+        use ain_evm::{
+            bytes::Bytes,
+            core::EthCallArgs,
+            trace::types::single::{Call, TransactionTrace},
+        };
+        use ethereum_types::{H160, H256};
+
+        use crate::{
+            block::BlockNumber,
+            call_request::{override_to_overlay, CallStateOverride},
+            rpc::common::{resolve_block, selector_kind, SelectorKind},
+            tests::harness::{make_block, TestAccountState, TestServices},
+            trace::{handle_trace_params, TraceParams},
+        };
+
+        // PUSH1 0x00, SLOAD, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
+        let sload_return = vec![
+            0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let caller = H160::from_low_u64_be(0x1001);
+        let contract = H160::from_low_u64_be(0x2002);
+
+        let services = TestServices::new();
+        let root = services.commit_accounts(vec![
+            TestAccountState {
+                address: caller,
+                balance: U256::from(10_000_000_000_000_000_000u128),
+                nonce: U256::zero(),
+                code: None,
+                storage: BTreeMap::new(),
+            },
+            TestAccountState {
+                address: contract,
+                balance: U256::zero(),
+                nonce: U256::zero(),
+                code: Some(sload_return.clone()),
+                storage: BTreeMap::new(),
+            },
+        ]);
+        let b0 = make_block(0, H256::zero(), root, vec![]);
+        services.store_block(&b0);
+
+        // Verify pending selector detection used by debug_traceBlockByNumber
+        assert_eq!(selector_kind(&BlockNumber::Pending), SelectorKind::Pending);
+        let resolved = resolve_block(&services.evm.storage, Some(BlockNumber::Latest)).unwrap();
+        let block = resolved.committed();
+        assert_eq!(block.header.number, U256::zero());
+
+        // Override storage slot 0 to 0x55 and trace with default raw struct-log tracer
+        let mut state_diff = BTreeMap::new();
+        state_diff.insert(H256::zero(), H256::from_low_u64_be(0x55));
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            contract,
+            CallStateOverride {
+                balance: None,
+                nonce: None,
+                code: Some(Bytes::new(sload_return)),
+                state: Some(state_diff),
+                state_diff: None,
+            },
+        );
+
+        let raw_params = handle_trace_params(None).unwrap();
+        let raw_trace = services
+            .evm
+            .tracer
+            .trace_call(
+                EthCallArgs {
+                    caller,
+                    to: Some(contract),
+                    value: U256::zero(),
+                    data: &[],
+                    gas_limit: 500_000,
+                    gas_price: block.header.base_fee,
+                    access_list: Vec::new(),
+                    block_number: block.header.number,
+                },
+                Some(override_to_overlay(overrides)),
+                raw_params,
+                10 * 1024 * 1024,
+            )
+            .unwrap();
+        match raw_trace {
+            TransactionTrace::Raw {
+                failed,
+                return_value,
+                struct_logs,
+                ..
+            } => {
+                assert!(!failed);
+                assert_eq!(return_value.len(), 32);
+                assert_eq!(return_value[31], 0x55);
+                assert!(!struct_logs.is_empty());
+            }
+            other => panic!("expected Raw trace, got {other:?}"),
+        }
+
+        // Trace with callTracer selection
+        let call_params = handle_trace_params(Some(TraceParams {
+            tracer: Some("callTracer".to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let call_trace = services
+            .evm
+            .tracer
+            .trace_call(
+                EthCallArgs {
+                    caller,
+                    to: Some(contract),
+                    value: U256::zero(),
+                    data: &[],
+                    gas_limit: 500_000,
+                    gas_price: block.header.base_fee,
+                    access_list: Vec::new(),
+                    block_number: block.header.number,
+                },
+                None,
+                call_params,
+                10 * 1024 * 1024,
+            )
+            .unwrap();
+        assert!(matches!(
+            call_trace,
+            TransactionTrace::CallListNested(Call::CallTracer(_))
+        ));
     }
 }
