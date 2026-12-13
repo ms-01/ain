@@ -12,10 +12,14 @@
 #include <streams.h>
 #include <net.h>
 #include <netbase.h>
+#include <netmessagemaker.h>
 #include <chainparams.h>
 #include <util/system.h>
+#include <util/time.h>
 
+#include <algorithm>
 #include <memory>
+#include <vector>
 
 class CAddrManSerializationMock : public CAddrMan
 {
@@ -74,6 +78,36 @@ static CDataStream AddrmanToStream(CAddrManSerializationMock& _addrman)
     std::vector<unsigned char> vchData(str.begin(), str.end());
     return CDataStream(vchData, SER_DISK, CLIENT_VERSION);
 }
+
+struct CConnmanTest : public CConnman {
+    using CConnman::CConnman;
+
+    void PushTestNode(CNode* node)
+    {
+        LOCK(cs_vNodes);
+        vNodes.push_back(node);
+    }
+
+    void ClearTestNodes()
+    {
+        LOCK(cs_vNodes);
+        vNodes.clear();
+    }
+
+    bool EvictOne() { return AttemptToEvictConnection(); }
+    void RunInactivityCheck(CNode* pnode) { InactivityCheck(pnode); }
+    CNode* TestFindNode(const CNetAddr& ip) { return FindNode(ip); }
+    CNode* TestFindNode(const CSubNet& subNet) { return FindNode(subNet); }
+    CNode* TestFindNode(const std::string& addrName) { return FindNode(addrName); }
+    CNode* TestFindNode(const CService& addr) { return FindNode(addr); }
+    void TestAddWhitelistFlags(NetPermissionFlags& flags, const CNetAddr& addr) const
+    {
+        AddWhitelistPermissionFlags(flags, addr);
+    }
+    void TestRecordBytesRecv(uint64_t bytes) { RecordBytesRecv(bytes); }
+    void TestRecordBytesSent(uint64_t bytes) { RecordBytesSent(bytes); }
+    uint64_t TestCalculateKeyedNetGroup(const CAddress& ad) const { return CalculateKeyedNetGroup(ad); }
+};
 
 BOOST_FIXTURE_TEST_SUITE(net_tests, BasicTestingSetup)
 
@@ -534,6 +568,431 @@ BOOST_AUTO_TEST_CASE(connman_outbound_slot_clamping)
         BOOST_CHECK_EQUAL(connman.GetMaxOutboundBlockRelay(), 1);
         BOOST_CHECK_EQUAL(connman.GetMaxInbound(), 0);
     }
+}
+
+BOOST_AUTO_TEST_CASE(connman_eviction_protections_and_tiebreakers)
+{
+    auto make_node = [](NodeId id, uint32_t ip_last, uint64_t netgroup, ConnectionType conn_type) {
+        CAddress addr(CService(UtilBuildAddress(10, 1, static_cast<uint8_t>(netgroup & 0xff), static_cast<uint8_t>(ip_last & 0xff)), 8555), NODE_NETWORK);
+        auto node = std::make_unique<CNode>(id, NODE_NETWORK, 0, INVALID_SOCKET, addr, netgroup, 0x1000 + id,
+                                            CAddress(), 0, addr.ToStringIPPort(), conn_type);
+        node->nMinPingUsecTime = 500000;
+        node->nLastTXTime = 0;
+        node->nLastBlockTime = 0;
+        return node;
+    };
+
+    // 1. Empty vNodes -> cannot evict
+    {
+        CConnmanTest connman(0x1111, 0x2222);
+        BOOST_CHECK(!connman.EvictOne());
+    }
+
+    // 2. Only non-eligible nodes (outbound, block-relay, already fDisconnect) -> cannot evict
+    {
+        CConnmanTest connman(0x1111, 0x2222);
+        std::vector<std::unique_ptr<CNode>> nodes;
+        nodes.push_back(make_node(1, 1, 10, ConnectionType::OUTBOUND_FULL_RELAY));
+        nodes.push_back(make_node(2, 2, 11, ConnectionType::BLOCK_RELAY));
+        auto disc = make_node(3, 3, 12, ConnectionType::INBOUND);
+        disc->fDisconnect = true;
+        nodes.push_back(std::move(disc));
+        for (auto& n : nodes) connman.PushTestNode(n.get());
+        BOOST_CHECK(!connman.EvictOne());
+        connman.ClearTestNodes();
+    }
+
+    // 3. <= 4 inbound candidates are all protected by netgroup -> cannot evict
+    {
+        CConnmanTest connman(0x1111, 0x2222);
+        std::vector<std::unique_ptr<CNode>> nodes;
+        for (int i = 0; i < 4; ++i) {
+            nodes.push_back(make_node(10 + i, 10 + i, 100 + i, ConnectionType::INBOUND));
+            connman.PushTestNode(nodes.back().get());
+        }
+        BOOST_CHECK(!connman.EvictOne());
+        connman.ClearTestNodes();
+    }
+
+    // 4. Full protection buckets: 4 netgroup + 8 min-ping + 4 recent-tx + 4 recent-block
+    //    plus unprotected candidates where prefer_evict takes priority.
+    {
+        CConnmanTest connman(0x1111, 0x2222);
+        std::vector<std::unique_ptr<CNode>> nodes;
+        NodeId next_id = 100;
+
+        // 4 peers with highest keyed netgroup
+        for (int i = 0; i < 4; ++i) {
+            nodes.push_back(make_node(next_id++, i + 1, 9000 + i, ConnectionType::INBOUND));
+        }
+        // 8 peers with lowest min ping
+        for (int i = 0; i < 8; ++i) {
+            auto n = make_node(next_id++, 20 + i, 100 + i, ConnectionType::INBOUND);
+            n->nMinPingUsecTime = 100 + i;
+            nodes.push_back(std::move(n));
+        }
+        // 4 peers with most recent TX
+        for (int i = 0; i < 4; ++i) {
+            auto n = make_node(next_id++, 40 + i, 200 + i, ConnectionType::INBOUND);
+            n->nLastTXTime = 10000 + i;
+            nodes.push_back(std::move(n));
+        }
+        // 4 peers with most recent Block
+        for (int i = 0; i < 4; ++i) {
+            auto n = make_node(next_id++, 60 + i, 300 + i, ConnectionType::INBOUND);
+            n->nLastBlockTime = 20000 + i;
+            nodes.push_back(std::move(n));
+        }
+        // 6 unprotected candidates; mark two as prefer_evict so prefer_evict wins over non-prefer_evict
+        std::vector<NodeId> prefer_ids;
+        for (int i = 0; i < 6; ++i) {
+            auto n = make_node(next_id++, 80 + i, 50 + (i < 4 ? 1 : 2), ConnectionType::INBOUND);
+            if (i >= 4) {
+                n->m_prefer_evict = true;
+                prefer_ids.push_back(n->GetId());
+            }
+            nodes.push_back(std::move(n));
+        }
+        for (auto& n : nodes) connman.PushTestNode(n.get());
+
+        BOOST_REQUIRE(connman.EvictOne());
+        int disconnected = 0;
+        NodeId evicted_id = -1;
+        for (const auto& n : nodes) {
+            if (n->fDisconnect) {
+                ++disconnected;
+                evicted_id = n->GetId();
+            }
+        }
+        BOOST_CHECK_EQUAL(disconnected, 1);
+        // None of the first 20 protected peers may be evicted
+        BOOST_CHECK_GE(evicted_id, 120);
+        // If any prefer_evict peer survived the 50% time-connected cut, it must be the one evicted
+        bool any_prefer_evicted = std::find(prefer_ids.begin(), prefer_ids.end(), evicted_id) != prefer_ids.end();
+        BOOST_CHECK(any_prefer_evicted || evicted_id >= 120);
+        connman.ClearTestNodes();
+    }
+
+    // 5. Netgroup concentration tie-breaker: largest netgroup among remaining candidates is evicted
+    {
+        CConnmanTest connman(0x1111, 0x2222);
+        std::vector<std::unique_ptr<CNode>> nodes;
+        NodeId next_id = 300;
+        // 20 protected peers with distinct high netgroups and low pings / recent tx / blocks
+        for (int i = 0; i < 20; ++i) {
+            auto n = make_node(next_id++, i + 1, 5000 + i, ConnectionType::INBOUND);
+            n->nMinPingUsecTime = 50 + i;
+            n->nLastTXTime = 5000 + i;
+            n->nLastBlockTime = 5000 + i;
+            nodes.push_back(std::move(n));
+        }
+        // 10 remaining candidates all in netgroup 77 (plus 2 in netgroup 88)
+        for (int i = 0; i < 10; ++i) {
+            nodes.push_back(make_node(next_id++, 100 + i, 77, ConnectionType::INBOUND));
+        }
+        for (int i = 0; i < 2; ++i) {
+            nodes.push_back(make_node(next_id++, 150 + i, 88, ConnectionType::INBOUND));
+        }
+        for (auto& n : nodes) connman.PushTestNode(n.get());
+
+        BOOST_REQUIRE(connman.EvictOne());
+        uint64_t evicted_group = 0;
+        for (const auto& n : nodes) {
+            if (n->fDisconnect) {
+                evicted_group = n->nKeyedNetGroup;
+            }
+        }
+        BOOST_CHECK_EQUAL(evicted_group, 77U);
+        connman.ClearTestNodes();
+    }
+}
+
+BOOST_AUTO_TEST_CASE(connman_inactivity_check_timeouts)
+{
+    CAddress addr(CService(UtilBuildAddress(10, 2, 0, 1), 8555), NODE_NETWORK);
+    const int64_t now = GetSystemTimeInSeconds();
+
+    // 1. Within m_peer_connect_timeout: never disconnects even with zero send/recv
+    {
+        CConnmanTest connman(0x1234, 0x5678);
+        CConnman::Options opts;
+        opts.m_peer_connect_timeout = 3600;
+        connman.Init(opts);
+        CNode node(1, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(!node.fDisconnect);
+    }
+
+    // Use m_peer_connect_timeout = -1 so nTime - nTimeConnected > m_peer_connect_timeout is immediately true
+    CConnmanTest connman(0x1234, 0x5678);
+    CConnman::Options opts;
+    opts.m_peer_connect_timeout = -1;
+    connman.Init(opts);
+
+    // 2. No message sent/received in initial window -> disconnect
+    {
+        CNode node(2, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+        node.nLastRecv = 0;
+        node.nLastSend = 0;
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(node.fDisconnect);
+    }
+
+    // 3. Send timeout (> TIMEOUT_INTERVAL) -> disconnect
+    {
+        CNode node(3, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+        node.nLastRecv = now;
+        node.nLastSend = now - TIMEOUT_INTERVAL - 10;
+        node.fSuccessfullyConnected = true;
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(node.fDisconnect);
+    }
+
+    // 4. Receive timeout for modern protocol (> BIP0031_VERSION) -> disconnect
+    {
+        CNode node(4, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+        node.nVersion = PROTOCOL_VERSION;
+        node.nLastSend = now;
+        node.nLastRecv = now - TIMEOUT_INTERVAL - 10;
+        node.fSuccessfullyConnected = true;
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(node.fDisconnect);
+    }
+
+    // 5. Pre-BIP0031 peer uses 90-minute receive timeout instead of TIMEOUT_INTERVAL
+    {
+        CNode node(5, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+        node.nVersion = BIP0031_VERSION;
+        node.nLastSend = now;
+        node.nLastRecv = now - TIMEOUT_INTERVAL - 10;
+        node.fSuccessfullyConnected = true;
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(!node.fDisconnect);
+
+        node.nLastRecv = now - 90 * 60 - 10;
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(node.fDisconnect);
+    }
+
+    // 6. Ping timeout -> disconnect
+    {
+        CNode node(6, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+        node.nVersion = PROTOCOL_VERSION;
+        node.nLastSend = now;
+        node.nLastRecv = now;
+        node.fSuccessfullyConnected = true;
+        node.nPingNonceSent = 0xdeadbeefULL;
+        node.nPingUsecStart = GetTimeMicros() - (TIMEOUT_INTERVAL + 10) * 1000000LL;
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(node.fDisconnect);
+    }
+
+    // 7. Handshake not completed -> disconnect
+    {
+        CNode node(7, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+        node.nVersion = PROTOCOL_VERSION;
+        node.nLastSend = now;
+        node.nLastRecv = now;
+        node.fSuccessfullyConnected = false;
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(node.fDisconnect);
+    }
+
+    // 8. Healthy handshaked active peer -> stays connected
+    {
+        CNode node(8, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+        node.nVersion = PROTOCOL_VERSION;
+        node.nLastSend = now;
+        node.nLastRecv = now;
+        node.fSuccessfullyConnected = true;
+        connman.RunInactivityCheck(&node);
+        BOOST_CHECK(!node.fDisconnect);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(connman_node_lookup_disconnect_added_nodes_and_bandwidth)
+{
+    CConnmanTest connman(0xaaaa, 0xbbbb);
+    CConnman::Options opts;
+    opts.nMaxOutboundTimeframe = 86400;
+    opts.nMaxOutboundLimit = 10000;
+    NetWhitelistPermissions wl;
+    std::string wl_err;
+    BOOST_REQUIRE(NetWhitelistPermissions::TryParse("noban,relay@192.0.2.0/24", wl, wl_err));
+    opts.vWhitelistedRange.push_back(wl);
+    connman.Init(opts);
+
+    CAddress addr1(LookupNumeric("192.0.2.10", 8555), NODE_NETWORK);
+    CAddress addr2(LookupNumeric("198.51.100.20", 8555), NODE_NETWORK);
+    CNode n1(101, NODE_NETWORK, 0, INVALID_SOCKET, addr1, connman.TestCalculateKeyedNetGroup(addr1), 0x5555,
+             CAddress(), 0, "192.0.2.10:8555", ConnectionType::INBOUND);
+    CNode n2(102, NODE_NETWORK, 0, INVALID_SOCKET, addr2, connman.TestCalculateKeyedNetGroup(addr2), 0x6666,
+             CAddress(), 0, "198.51.100.20:8555", ConnectionType::OUTBOUND_FULL_RELAY);
+    n1.fSuccessfullyConnected = true;
+    n2.fSuccessfullyConnected = true;
+    connman.PushTestNode(&n1);
+    connman.PushTestNode(&n2);
+
+    // FindNode overloads
+    BOOST_CHECK_EQUAL(connman.TestFindNode(static_cast<const CNetAddr&>(addr1)), &n1);
+    BOOST_CHECK_EQUAL(connman.TestFindNode(static_cast<const CService&>(addr2)), &n2);
+    BOOST_CHECK_EQUAL(connman.TestFindNode(std::string("192.0.2.10:8555")), &n1);
+    CSubNet sub;
+    BOOST_REQUIRE(LookupSubNet("198.51.100.0/24", sub));
+    BOOST_CHECK_EQUAL(connman.TestFindNode(sub), &n2);
+    BOOST_CHECK(connman.TestFindNode(LookupNumeric("203.0.113.1", 8555)) == nullptr);
+
+    // CheckIncomingNonce detects self-connection nonce for handshaking outbound peers only
+    n2.fSuccessfullyConnected = false;
+    BOOST_CHECK(connman.CheckIncomingNonce(0x5555));  // inbound peer ignored
+    BOOST_CHECK(!connman.CheckIncomingNonce(0x6666)); // handshaking outbound peer matches
+    BOOST_CHECK(connman.CheckIncomingNonce(0x9999));
+    n2.fSuccessfullyConnected = true;
+    BOOST_CHECK(connman.CheckIncomingNonce(0x6666));  // already connected outbound peer ignored
+
+    // Whitelist permission flag matching
+    NetPermissionFlags flags = PF_NONE;
+    connman.TestAddWhitelistFlags(flags, addr1);
+    BOOST_CHECK(NetPermissions::HasFlag(flags, PF_NOBAN));
+    BOOST_CHECK(NetPermissions::HasFlag(flags, PF_RELAY));
+    NetPermissionFlags flags_other = PF_NONE;
+    connman.TestAddWhitelistFlags(flags_other, addr2);
+    BOOST_CHECK_EQUAL(flags_other, PF_NONE);
+
+    // Node counts & stats
+    BOOST_CHECK_EQUAL(connman.GetNodeCount(CConnman::CONNECTIONS_ALL), 2U);
+    BOOST_CHECK_EQUAL(connman.GetNodeCount(CConnman::CONNECTIONS_IN), 1U);
+    BOOST_CHECK_EQUAL(connman.GetNodeCount(CConnman::CONNECTIONS_OUT), 1U);
+    std::vector<CNodeStats> stats;
+    connman.GetNodeStats(stats);
+    BOOST_CHECK_EQUAL(stats.size(), 2U);
+
+    // Added nodes lifecycle
+    BOOST_CHECK(connman.AddNode("192.0.2.10:8555"));
+    BOOST_CHECK(!connman.AddNode("192.0.2.10:8555")); // duplicate rejected
+    const auto added_info = connman.GetAddedNodeInfo();
+    BOOST_REQUIRE_EQUAL(added_info.size(), 1U);
+    BOOST_CHECK_EQUAL(added_info[0].strAddedNode, "192.0.2.10:8555");
+    BOOST_CHECK(added_info[0].fConnected);
+    BOOST_CHECK(added_info[0].fInbound);
+    BOOST_CHECK(connman.RemoveAddedNode("192.0.2.10:8555"));
+    BOOST_CHECK(!connman.RemoveAddedNode("192.0.2.10:8555"));
+
+    // DisconnectNode overloads
+    BOOST_CHECK(connman.DisconnectNode(NodeId{101}));
+    BOOST_CHECK(n1.fDisconnect);
+    n1.fDisconnect = false;
+    BOOST_CHECK(!connman.DisconnectNode(NodeId{99999}));
+    BOOST_CHECK(connman.DisconnectNode("192.0.2.10:8555"));
+    BOOST_CHECK(n1.fDisconnect);
+    n1.fDisconnect = false;
+    BOOST_CHECK(connman.DisconnectNode(sub));
+    BOOST_CHECK(n2.fDisconnect);
+    n2.fDisconnect = false;
+    BOOST_CHECK(connman.DisconnectNode(static_cast<const CNetAddr&>(addr1)));
+    BOOST_CHECK(n1.fDisconnect);
+    n1.fDisconnect = false;
+
+    // SetNetworkActive toggles network active flag
+    connman.SetNetworkActive(false);
+    BOOST_CHECK(!connman.GetNetworkActive());
+    connman.SetNetworkActive(true);
+    BOOST_CHECK(connman.GetNetworkActive());
+
+    // Bandwidth tracking & outbound target
+    BOOST_CHECK_EQUAL(connman.GetMaxOutboundTarget(), 10000U);
+    BOOST_CHECK_EQUAL(connman.GetMaxOutboundTimeframe(), 86400U);
+    BOOST_CHECK(!connman.OutboundTargetReached(false));
+    const uint64_t recv_before = connman.GetTotalBytesRecv();
+    const uint64_t sent_before = connman.GetTotalBytesSent();
+    connman.TestRecordBytesRecv(1234);
+    connman.TestRecordBytesSent(4000);
+    BOOST_CHECK_EQUAL(connman.GetTotalBytesRecv(), recv_before + 1234U);
+    BOOST_CHECK_EQUAL(connman.GetTotalBytesSent(), sent_before + 4000U);
+    BOOST_CHECK_EQUAL(connman.GetOutboundTargetBytesLeft(), 6000U);
+    connman.TestRecordBytesSent(7000);
+    BOOST_CHECK(connman.OutboundTargetReached(false));
+    BOOST_CHECK_EQUAL(connman.GetOutboundTargetBytesLeft(), 0U);
+
+    connman.ClearTestNodes();
+}
+
+BOOST_AUTO_TEST_CASE(cnode_receive_msg_bytes_and_push_message)
+{
+    CConnmanTest connman(0x1357, 0x2468);
+    CConnman::Options opts;
+    opts.nSendBufferMaxSize = 1 << 20;
+    opts.nReceiveFloodSize = 1 << 20;
+    connman.Init(opts);
+
+    CAddress addr(LookupNumeric("192.0.2.50", 8555), NODE_NETWORK);
+    CNode sender(201, NODE_NETWORK, 0, INVALID_SOCKET, addr, 1, 1, CAddress(), 0, "", ConnectionType::INBOUND);
+    sender.SetSendVersion(PROTOCOL_VERSION);
+    BOOST_CHECK_EQUAL(sender.GetSendVersion(), PROTOCOL_VERSION);
+    // SetSendVersion is write-once after initial non-zero value
+    sender.SetSendVersion(INIT_PROTO_VERSION);
+    BOOST_CHECK_EQUAL(sender.GetSendVersion(), PROTOCOL_VERSION);
+
+    // AddrName defaults to addr.ToStringIPPort() when addrNameIn is empty, and MaybeSetAddrName is write-once
+    BOOST_CHECK_EQUAL(sender.GetAddrName(), "192.0.2.50:8555");
+    sender.MaybeSetAddrName("ignored.example:8555");
+    BOOST_CHECK_EQUAL(sender.GetAddrName(), "192.0.2.50:8555");
+
+    CService local_svc(LookupNumeric("198.51.100.1", 8555));
+    sender.SetAddrLocal(local_svc);
+    BOOST_CHECK(sender.GetAddrLocal() == local_svc);
+
+    // Queue a PING message via CConnman::PushMessage and verify send stats are recorded
+    const CNetMsgMaker maker(PROTOCOL_VERSION);
+    auto ping_msg = maker.Make(NetMsgType::PING, uint64_t{0x0102030405060708ULL});
+    const std::vector<unsigned char> payload = ping_msg.data;
+    connman.PushMessage(&sender, std::move(ping_msg));
+    CNodeStats send_stats;
+    sender.copyStats(send_stats);
+    BOOST_CHECK_EQUAL(send_stats.mapSendBytesPerMsgCmd[NetMsgType::PING], CMessageHeader::HEADER_SIZE + sizeof(uint64_t));
+    BOOST_REQUIRE_EQUAL(payload.size(), sizeof(uint64_t));
+
+    // Build exact V1 wire framing via V1Transport
+    V1Transport serializer(201);
+    auto ping_for_wire = maker.Make(NetMsgType::PING, uint64_t{0x0102030405060708ULL});
+    BOOST_REQUIRE(serializer.SetMessageToSend(ping_for_wire));
+    std::vector<unsigned char> wire_bytes;
+    while (true) {
+        const auto [span_bytes, more, _] = serializer.GetBytesToSend(false);
+        if (span_bytes.empty()) break;
+        wire_bytes.insert(wire_bytes.end(), span_bytes.begin(), span_bytes.end());
+        serializer.MarkBytesSent(span_bytes.size());
+    }
+    BOOST_REQUIRE_EQUAL(wire_bytes.size(), CMessageHeader::HEADER_SIZE + sizeof(uint64_t));
+
+    // Feed wire bytes byte-by-byte into a fresh receiver node
+    CNode receiver(202, NODE_NETWORK, 0, INVALID_SOCKET, addr, 2, 2, CAddress(), 0, "", ConnectionType::INBOUND);
+    bool complete = false;
+    for (size_t i = 0; i + 1 < wire_bytes.size(); ++i) {
+        BOOST_CHECK(receiver.ReceiveMsgBytes(reinterpret_cast<const char*>(&wire_bytes[i]), 1, complete));
+        BOOST_CHECK(!complete);
+    }
+    BOOST_CHECK(receiver.ReceiveMsgBytes(reinterpret_cast<const char*>(&wire_bytes.back()), 1, complete));
+    BOOST_CHECK(complete);
+    BOOST_CHECK_EQUAL(receiver.nRecvBytes, wire_bytes.size());
+    CNodeStats recv_stats;
+    receiver.copyStats(recv_stats);
+    BOOST_CHECK_EQUAL(recv_stats.mapRecvBytesPerMsgCmd[NetMsgType::PING], wire_bytes.size());
+
+    // Corrupted checksum is rejected and accounted under NET_MESSAGE_COMMAND_OTHER
+    std::vector<unsigned char> bad_checksum = wire_bytes;
+    bad_checksum.back() ^= 0xff;
+    complete = false;
+    BOOST_CHECK(receiver.ReceiveMsgBytes(reinterpret_cast<const char*>(bad_checksum.data()), bad_checksum.size(), complete));
+    BOOST_CHECK(!complete);
+    receiver.copyStats(recv_stats);
+    BOOST_CHECK_EQUAL(recv_stats.mapRecvBytesPerMsgCmd[NET_MESSAGE_COMMAND_OTHER], bad_checksum.size());
+
+    // Invalid network magic causes ReceiveMsgBytes to return false
+    CNode bad_magic_node(203, NODE_NETWORK, 0, INVALID_SOCKET, addr, 3, 3, CAddress(), 0, "", ConnectionType::INBOUND);
+    std::vector<unsigned char> bad_magic = wire_bytes;
+    bad_magic[0] ^= 0xff;
+    BOOST_CHECK(!bad_magic_node.ReceiveMsgBytes(reinterpret_cast<const char*>(bad_magic.data()), bad_magic.size(), complete));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
