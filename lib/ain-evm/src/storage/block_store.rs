@@ -309,7 +309,7 @@ impl Rollback for BlockStore {
 
             for item in block_deployed_codes_cf.iter(
                 Some((block.header.number, H160::zero())),
-                rocksdb::Direction::Reverse,
+                rocksdb::Direction::Forward,
             )? {
                 let ((block_number, address), hash) = item?;
 
@@ -528,6 +528,10 @@ mod tests {
         let rec2 = sample_receipt(&tx2, &block2, 0);
         let addr2 = H160::zero();
         let code2_hash = H256::from_low_u64_be(0xc0de2);
+        let addr2_mid = H160::from_low_u64_be(0xca02);
+        let code2_mid_hash = H256::from_low_u64_be(0xc0de3);
+        let addr2_max = H160::repeat_byte(0xff);
+        let code2_max_hash = H256::from_low_u64_be(0xc0de4);
 
         store.put_block(&block2).unwrap();
         store.put_latest_block(Some(&block2)).unwrap();
@@ -541,6 +545,12 @@ mod tests {
             .unwrap();
         store
             .put_code(U256::from(2), addr2, &code2_hash, &[0x60, 0x02])
+            .unwrap();
+        store
+            .put_code(U256::from(2), addr2_mid, &code2_mid_hash, &[0x60, 0x03])
+            .unwrap();
+        store
+            .put_code(U256::from(2), addr2_max, &code2_max_hash, &[0x60, 0x04])
             .unwrap();
         store.flush().unwrap();
 
@@ -567,11 +577,19 @@ mod tests {
         assert_eq!(store.get_receipt(&tx2.hash()).unwrap().unwrap().block_hash, b2_hash);
         assert_eq!(store.get_logs(&U256::from(2)).unwrap().unwrap().len(), 2);
         assert_eq!(store.get_code_by_hash(addr2, &code2_hash).unwrap().unwrap(), vec![0x60, 0x02]);
+        assert_eq!(
+            store.get_code_by_hash(addr2_mid, &code2_mid_hash).unwrap().unwrap(),
+            vec![0x60, 0x03]
+        );
+        assert_eq!(
+            store.get_code_by_hash(addr2_max, &code2_max_hash).unwrap().unwrap(),
+            vec![0x60, 0x04]
+        );
 
         let state_hash = store.hash_db_state().unwrap();
         assert!(!state_hash.is_empty());
 
-        // Disconnect block 2 -> block 2, tx2, rec2, logs@2, code2 removed; latest rolls back to block 1
+        // Disconnect block 2 -> block 2, tx2, rec2, logs@2, and all block-2 deployed code removed; latest rolls back to block 1
         store.disconnect_latest_block().unwrap();
         assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b1_hash);
         assert!(store.get_block_by_number(&U256::from(2)).unwrap().is_none());
@@ -580,12 +598,22 @@ mod tests {
         assert!(store.get_receipt(&tx2.hash()).unwrap().is_none());
         assert!(store.get_logs(&U256::from(2)).unwrap().is_none());
         assert!(store.get_code_by_hash(addr2, &code2_hash).unwrap().is_none());
+        assert!(store.get_code_by_hash(addr2_mid, &code2_mid_hash).unwrap().is_none());
+        assert!(store.get_code_by_hash(addr2_max, &code2_max_hash).unwrap().is_none());
+        let block_deployed_codes_cf = store.column::<columns::BlockDeployedCodeHashes>();
+        assert!(block_deployed_codes_cf.get(&(U256::from(2), addr2)).unwrap().is_none());
+        assert!(block_deployed_codes_cf.get(&(U256::from(2), addr2_mid)).unwrap().is_none());
+        assert!(block_deployed_codes_cf.get(&(U256::from(2), addr2_max)).unwrap().is_none());
 
         // Block 1 artifacts remain intact
         assert_eq!(store.get_block_by_number(&U256::from(1)).unwrap().unwrap().header.hash(), b1_hash);
         assert_eq!(store.get_transaction_by_hash(&tx1.hash()).unwrap().unwrap().hash(), tx1.hash());
         assert_eq!(store.get_receipt(&tx1.hash()).unwrap().unwrap().block_hash, b1_hash);
         assert_eq!(store.get_code_by_hash(addr1, &code1_hash).unwrap().unwrap(), vec![0x60, 0x01]);
+        assert_eq!(
+            block_deployed_codes_cf.get(&(U256::from(1), addr1)).unwrap(),
+            Some(code1_hash)
+        );
 
         // Unsupported version check
         store.set_version(BlockStore::CURRENT_VERSION + 1).unwrap();
