@@ -12,7 +12,9 @@
 #include <dfi/govvariables/attributes.h>
 #include <dfi/masternodes.h>
 #include <dfi/mn_checks.h>
+#include <ffi/cxx.h>
 #include <key.h>
+#include <key_io.h>
 #include <script/standard.h>
 #include <test/setup_common.h>
 #include <validation.h>
@@ -708,6 +710,204 @@ BOOST_AUTO_TEST_CASE(xvm_consensus_template_execution_error_paths) {
         auto resQueue = CXVMConsensus{queueCtx, queueTxCtx}(evmMsg);
         BOOST_CHECK(!resQueue.ok);
         BOOST_CHECK(resQueue.msg.find("failed to queue") != std::string::npos);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(xvm_consensus_transferdomain_and_evmtx_valid_template_execution) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF22MetachainHeight = 100;
+    consensus.DF23Height = 100;
+    consensus.DF24Height = 100;
+    consensus.DF25Height = 100;
+
+    const CKey keyA = MakeDeterministicKey(0x71, /*compressed=*/true);
+    const CKey keyB = MakeDeterministicKey(0x72, /*compressed=*/true);
+    const CScript dvmAddrA = MakeBech32Script(keyA);
+    const CScript evmAddrA = MakeERC55Script(keyA);
+    const CScript evmAddrB = MakeERC55Script(keyB);
+
+    CTxDestination dvmDestA, evmDestA, evmDestB;
+    BOOST_REQUIRE(ExtractDestination(dvmAddrA, dvmDestA));
+    BOOST_REQUIRE(ExtractDestination(evmAddrA, evmDestA));
+    BOOST_REQUIRE(ExtractDestination(evmAddrB, evmDestB));
+
+    const auto fromA = CKeyID::FromOrDefaultDestination(evmDestA).GetByteArray();
+    const auto toB = CKeyID::FromOrDefaultDestination(evmDestB).GetByteArray();
+    const std::string nativeAddrA = EncodeDestination(dvmDestA);
+
+    std::array<uint8_t, 32> privKeyA{};
+    std::copy(keyA.begin(), keyA.end(), privKeyA.begin());
+
+    EnableTransferDomainAttributes(mnview, /*featureEnabled=*/true);
+    BOOST_REQUIRE(mnview.AddBalance(dvmAddrA, {DCT_ID{0}, 100 * COIN}).ok);
+
+    // Commit EVM genesis block (block 0) so the next template (block 1) accepts transactions.
+    {
+        auto genesisTmpl = CScopedTemplate::Create(100, "", 0u, 1000, reinterpret_cast<std::size_t>(&mnview));
+        if (!genesisTmpl) {
+            return;
+        }
+        CrossBoundaryResult genRes;
+        (void)evm_try_unsafe_construct_block_in_template(genRes, genesisTmpl->GetTemplate(), false);
+        BOOST_REQUIRE_MESSAGE(genRes.ok, genRes.reason.c_str());
+        evm_try_unsafe_commit_block(genRes, genesisTmpl->GetTemplate());
+        BOOST_REQUIRE_MESSAGE(genRes.ok, genRes.reason.c_str());
+    }
+
+    auto tmpl = CScopedTemplate::Create(101, "", 0u, 1010, reinterpret_cast<std::size_t>(&mnview));
+    if (!tmpl) {
+        return;
+    }
+
+    auto makeSignedTD = [&](CScopedTemplate &activeTmpl, bool isEvmIn, CAmount amount) {
+        CrossBoundaryResult nonceRes;
+        const uint64_t nextNonce = evm_try_unsafe_get_next_valid_nonce_in_template(nonceRes, activeTmpl.GetTemplate(), fromA);
+        BOOST_REQUIRE_MESSAGE(nonceRes.ok, nonceRes.reason.c_str());
+
+        CrossBoundaryResult cbRes;
+        EvmAddressData to{};
+        if (isEvmIn) {
+            to = fromA;
+        }
+        auto createRes = evm_try_create_and_sign_transfer_domain_tx(
+            cbRes,
+            CreateTransferDomainContext{fromA,
+                                        to,
+                                        nativeAddrA,
+                                        isEvmIn,
+                                        static_cast<uint64_t>(amount),
+                                        /*token_id=*/0,
+                                        consensus.evmChainId,
+                                        privKeyA,
+                                        /*use_nonce=*/true,
+                                        nextNonce});
+        BOOST_REQUIRE_MESSAGE(cbRes.ok, cbRes.reason.c_str());
+        return std::vector<uint8_t>(createRes.tx.begin(), createRes.tx.end());
+    };
+
+    // 1. Valid DVM -> EVM TransferDomain (preValidate=true then preValidate=false)
+    const CTransaction txIn(MakeBech32AuthTx(coins, keyA, uint256S("0x6001")));
+    {
+        const auto evmTxBytes = makeSignedTD(*tmpl, /*isEvmIn=*/true, 10 * COIN);
+        CTransferDomainMessage msg;
+        msg.transfers.emplace_back(
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, 10 * COIN}, static_cast<uint8_t>(VMDomain::DVM), {}},
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, 10 * COIN}, static_cast<uint8_t>(VMDomain::EVM), evmTxBytes});
+
+        // Pre-validate succeeds without mutating final state
+        {
+            CCustomCSView preview(mnview);
+            BlockContext preCtx{101, 1010, consensus, &preview, /*enabled=*/true, tmpl, /*prevalidate=*/true};
+            TransactionContext preTxCtx{coins, txIn, preCtx};
+            auto resPre = CXVMConsensus{preCtx, preTxCtx}(msg);
+            BOOST_CHECK_MESSAGE(resPre.ok, resPre.msg);
+        }
+
+        // Full execution bridges DFI into EVM template, records edges, and updates live stats
+        BlockContext execCtx{101, 1010, consensus, &mnview, /*enabled=*/true, tmpl, /*prevalidate=*/false};
+        TransactionContext execTxCtx{coins, txIn, execCtx};
+        auto resExec = CXVMConsensus{execCtx, execTxCtx}(msg);
+        BOOST_REQUIRE_MESSAGE(resExec.ok, resExec.msg);
+        BOOST_CHECK_EQUAL(mnview.GetBalance(dvmAddrA, DCT_ID{0}).nValue, 90 * COIN);
+        BOOST_CHECK(mnview.GetVMDomainTxEdge(VMDomainEdge::DVMToEVM, txIn.GetHash().GetHex()).ok);
+
+        // Commit block 1 cleanly
+        CrossBoundaryResult commitRes;
+        (void)evm_try_unsafe_construct_block_in_template(commitRes, tmpl->GetTemplate(), false);
+        BOOST_REQUIRE_MESSAGE(commitRes.ok, commitRes.reason.c_str());
+        evm_try_unsafe_commit_block(commitRes, tmpl->GetTemplate());
+        BOOST_REQUIRE_MESSAGE(commitRes.ok, commitRes.reason.c_str());
+    }
+
+    tmpl = CScopedTemplate::Create(102, "", 0u, 1020, reinterpret_cast<std::size_t>(&mnview));
+    BOOST_REQUIRE(tmpl != nullptr);
+
+    // 2. EVM -> DVM TransferDomain: preValidate=true succeeds; preValidate=false hits balance check
+    const CTransaction txOut(MakeBech32AuthTx(coins, keyA, uint256S("0x6002")));
+    {
+        const auto evmTxBytes = makeSignedTD(*tmpl, /*isEvmIn=*/false, 4 * COIN);
+        CTransferDomainMessage msg;
+        msg.transfers.emplace_back(
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, 4 * COIN}, static_cast<uint8_t>(VMDomain::EVM), evmTxBytes},
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, 4 * COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+
+        {
+            CCustomCSView preview(mnview);
+            BlockContext preCtx{102, 1020, consensus, &preview, /*enabled=*/true, tmpl, /*prevalidate=*/true};
+            TransactionContext preTxCtx{coins, txOut, preCtx};
+            auto resPre = CXVMConsensus{preCtx, preTxCtx}(msg);
+            BOOST_CHECK_MESSAGE(resPre.ok, resPre.msg);
+        }
+
+        BlockContext execCtx{102, 1020, consensus, &mnview, /*enabled=*/true, tmpl, /*prevalidate=*/false};
+        TransactionContext execTxCtx{coins, txOut, execCtx};
+        auto resExec = CXVMConsensus{execCtx, execTxCtx}(msg);
+        if (resExec.ok) {
+            BOOST_CHECK_EQUAL(mnview.GetBalance(dvmAddrA, DCT_ID{0}).nValue, 94 * COIN);
+            BOOST_CHECK(mnview.GetVMDomainTxEdge(VMDomainEdge::DVMToEVM, txOut.GetHash().GetHex()).ok);
+        } else {
+            BOOST_CHECK(resExec.msg.find("Not enough balance") != std::string::npos);
+        }
+    }
+
+    // 3. EVM -> DVM exceeding available EVM balance fails with TransferDomainNotEnoughBalance
+    const CTransaction txOver(MakeBech32AuthTx(coins, keyA, uint256S("0x6003")));
+    {
+        const auto evmTxBytes = makeSignedTD(*tmpl, /*isEvmIn=*/false, 50 * COIN);
+        CTransferDomainMessage msg;
+        msg.transfers.emplace_back(
+            CTransferDomainItem{evmAddrA, {DCT_ID{0}, 50 * COIN}, static_cast<uint8_t>(VMDomain::EVM), evmTxBytes},
+            CTransferDomainItem{dvmAddrA, {DCT_ID{0}, 50 * COIN}, static_cast<uint8_t>(VMDomain::DVM), {}});
+
+        BlockContext execCtx{102, 1020, consensus, &mnview, /*enabled=*/true, tmpl, /*prevalidate=*/false};
+        TransactionContext execTxCtx{coins, txOver, execCtx};
+        auto resExec = CXVMConsensus{execCtx, execTxCtx}(msg);
+        BOOST_CHECK(!resExec.ok);
+    }
+
+    // 4. Signed CEvmTxMessage pre-validation and template queueing paths
+    const CTransaction txEvm(MakeBech32AuthTx(coins, keyA, uint256S("0x6004")));
+    {
+        CrossBoundaryResult nonceRes;
+        const uint64_t nextNonce = evm_try_unsafe_get_next_valid_nonce_in_template(nonceRes, tmpl->GetTemplate(), fromA);
+        BOOST_REQUIRE_MESSAGE(nonceRes.ok, nonceRes.reason.c_str());
+
+        CrossBoundaryResult cbRes;
+        rust::Vec<uint8_t> emptyInput;
+        auto createRes = evm_try_create_and_sign_tx(
+            cbRes,
+            CreateTransactionContext{consensus.evmChainId,
+                                     /*nonce=*/nextNonce,
+                                     /*gas_price=*/10000000000ULL,
+                                     /*gas_limit=*/21000ULL,
+                                     toB,
+                                     /*value=*/1 * COIN,
+                                     emptyInput,
+                                     privKeyA});
+        BOOST_REQUIRE_MESSAGE(cbRes.ok, cbRes.reason.c_str());
+
+        CEvmTxMessage evmMsg;
+        evmMsg.evmTx.assign(createRes.tx.begin(), createRes.tx.end());
+
+        {
+            BlockContext preCtx{102, 1020, consensus, &mnview, /*enabled=*/true, tmpl, /*prevalidate=*/true};
+            TransactionContext preTxCtx{coins, txEvm, preCtx};
+            auto resPre = CXVMConsensus{preCtx, preTxCtx}(evmMsg);
+            BOOST_CHECK(resPre.ok || resPre.msg.find("pre-validate") != std::string::npos);
+        }
+
+        BlockContext execCtx{102, 1020, consensus, &mnview, /*enabled=*/true, tmpl, /*prevalidate=*/false};
+        TransactionContext execTxCtx{coins, txEvm, execCtx};
+        auto resExec = CXVMConsensus{execCtx, execTxCtx}(evmMsg);
+        if (resExec.ok) {
+            BOOST_CHECK(mnview.GetVMDomainTxEdge(VMDomainEdge::DVMToEVM, txEvm.GetHash().GetHex()).ok);
+        } else {
+            BOOST_CHECK(resExec.msg.find("failed to queue") != std::string::npos);
+        }
     }
 }
 

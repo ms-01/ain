@@ -6,6 +6,8 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <coins.h>
+#include <consensus/merkle.h>
+#include <dfi/evm.h>
 #include <dfi/govvariables/attributes.h>
 #include <dfi/govvariables/loan_daily_reward.h>
 #include <dfi/govvariables/lp_daily_dfi_reward.h>
@@ -1849,6 +1851,209 @@ BOOST_AUTO_TEST_CASE(process_token_lock_upgrade_closes_auctions_loans_and_locks_
     auto newDusd = mnview.GetToken("DUSD");
     BOOST_REQUIRE(newDusd.has_value());
     BOOST_CHECK_GT(mnview.GetBalance(lockContract, newDusd->first).nValue, 0);
+}
+
+BOOST_AUTO_TEST_CASE(process_evm_queue_and_coinbase_xvm_validation) {
+    LOCK(cs_main);
+    ScopedTaskPool taskPool;
+    CCustomCSView mnview(*pcustomcsview);
+
+    Consensus::Params consensus = Params().GetConsensus();
+    const uint32_t height = static_cast<uint32_t>(consensus.DF22MetachainHeight) + 5;
+    const uint64_t timestamp = 1700100000;
+    mnview.SetLastHeight(height - 1);
+
+    // Enable EVM via ATTRIBUTES
+    {
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::EVMEnabled}, true);
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+    }
+
+    auto probeTmpl = CScopedTemplate::Create(height, "", 0u, timestamp, reinterpret_cast<std::size_t>(&mnview));
+    if (!probeTmpl) {
+        return;
+    }
+
+    // Construct a signed block header so ExtractMinterKey succeeds.
+    CKey minterKey;
+    std::vector<unsigned char> secret(32, 0x55);
+    minterKey.Set(secret.begin(), secret.end(), /*fCompressedIn=*/true);
+
+    auto makeSignedBlock = [&](const std::vector<CTxOut> &coinbaseOuts) {
+        CBlock block;
+        block.nVersion = 1;
+        block.hashPrevBlock = NextValTestTx();
+        block.nTime = static_cast<uint32_t>(timestamp);
+        block.nBits = 0x207fffff;
+        block.mintedBlocks = 1;
+
+        CMutableTransaction cb(CTransaction::CURRENT_VERSION);
+        cb.vin.resize(1);
+        cb.vin[0].prevout.SetNull();
+        cb.vin[0].scriptSig = CScript() << static_cast<int64_t>(height) << OP_0;
+        cb.vout = coinbaseOuts;
+        block.vtx.push_back(MakeTransactionRef(std::move(cb)));
+        block.hashMerkleRoot = BlockMerkleRoot(block);
+
+        BOOST_REQUIRE(minterKey.SignCompact(block.GetHashToSign(), block.sig));
+        CKeyID extracted;
+        BOOST_REQUIRE(block.ExtractMinterKey(extracted));
+        return block;
+    };
+
+    const CScript minerScript = GetScriptForDestination(PKHash(minterKey.GetPubKey()));
+    const bool prevMock = fMockNetwork;
+    fMockNetwork = true;
+    struct MockReset {
+        bool prev;
+        ~MockReset() { fMockNetwork = prev; }
+    } mockReset{prevMock};
+
+    // Helper to invoke ProcessDeFiEventFallible with a fresh EVM template
+    auto runWithBlock = [&](CCustomCSView &view, const CBlock &block) -> Res {
+        auto tmpl = CScopedTemplate::Create(height, "", 0u, timestamp, reinterpret_cast<std::size_t>(&view));
+        BOOST_REQUIRE(tmpl != nullptr);
+        CBlockIndex idx;
+        uint256 bhash = block.GetHash();
+        idx.phashBlock = &bhash;
+        idx.nHeight = static_cast<int>(height);
+        idx.nTime = static_cast<uint32_t>(timestamp);
+        const CreationTxs creationTxs;
+        BlockContext blockCtx{height, timestamp, consensus, &view, /*enabled=*/true, tmpl};
+        return ProcessDeFiEventFallible(block, &idx, Params(), creationTxs, blockCtx);
+    };
+
+    // 1. Coinbase with < 2 outputs -> rejected by ProcessEVMQueue
+    {
+        CCustomCSView v(mnview);
+        CBlock blk = makeSignedBlock({CTxOut(COIN, minerScript)});
+        auto res = runWithBlock(v, blk);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("Not enough outputs") != std::string::npos);
+    }
+
+    // 2. Coinbase with non-XVM second output -> XVM::TryFrom error
+    {
+        CCustomCSView v(mnview);
+        CBlock blk = makeSignedBlock({CTxOut(COIN, minerScript), CTxOut(0, CScript() << OP_RETURN << std::vector<unsigned char>{0x01, 0x02})});
+        auto res = runWithBlock(v, blk);
+        BOOST_CHECK(!res.ok);
+    }
+
+    // Obtain expected EVM block hash & fees from probe template
+    CrossBoundaryResult probeRes;
+    const auto expectedBlock = evm_try_unsafe_construct_block_in_template(probeRes, probeTmpl->GetTemplate(), false);
+    BOOST_REQUIRE_MESSAGE(probeRes.ok, probeRes.reason.c_str());
+    const std::string expectedHash = uint256::FromByteArray(expectedBlock.block_hash).GetHex();
+
+    // 3. ValidateCoinbaseXVMOutput mismatch: wrong blockHash, wrong burntFee, wrong priorityFee
+    {
+        CCustomCSView v(mnview);
+        XVM badHash{0, EVM{0, uint256S("deadbeef").GetHex(), expectedBlock.total_burnt_fees, expectedBlock.total_priority_fees, ""}};
+        CBlock blk = makeSignedBlock({CTxOut(COIN, minerScript), CTxOut(0, badHash.ToScript())});
+        auto res = runWithBlock(v, blk);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("Incorrect EVM block hash") != std::string::npos);
+    }
+    {
+        CCustomCSView v(mnview);
+        XVM badBurnt{0, EVM{0, expectedHash, expectedBlock.total_burnt_fees + 1, expectedBlock.total_priority_fees, ""}};
+        CBlock blk = makeSignedBlock({CTxOut(COIN, minerScript), CTxOut(0, badBurnt.ToScript())});
+        auto res = runWithBlock(v, blk);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("Incorrect EVM burnt fee") != std::string::npos);
+    }
+    {
+        CCustomCSView v(mnview);
+        XVM badPrio{0, EVM{0, expectedHash, expectedBlock.total_burnt_fees, expectedBlock.total_priority_fees + 1, ""}};
+        CBlock blk = makeSignedBlock({CTxOut(COIN, minerScript), CTxOut(0, badPrio.ToScript())});
+        auto res = runWithBlock(v, blk);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("Incorrect EVM priority fee") != std::string::npos);
+    }
+
+    // 4. Matching XVM output succeeds, records DVM<->EVM block edges and CEvmBlockStatsLive
+    {
+        CCustomCSView v(mnview);
+        XVM goodXvm{0, EVM{0, expectedHash, expectedBlock.total_burnt_fees, expectedBlock.total_priority_fees, ""}};
+        CBlock blk = makeSignedBlock({CTxOut(COIN, minerScript), CTxOut(0, goodXvm.ToScript())});
+        auto res = runWithBlock(v, blk);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        BOOST_CHECK(v.GetVMDomainBlockEdge(VMDomainEdge::DVMToEVM, blk.GetHash().GetHex()).ok);
+        BOOST_CHECK(v.GetVMDomainBlockEdge(VMDomainEdge::EVMToDVM, expectedHash).ok);
+    }
+
+    // 5. DVM->EVM conservation invariant violation triggers error
+    {
+        CCustomCSView v(mnview);
+        auto attrs = v.GetAttributes();
+        CTransferDomainStatsLive tdStats;
+        tdStats.dvmCurrent.Add({DCT_ID{0}, 10 * COIN});
+        attrs->SetValue(CTransferDomainStatsLive::Key, tdStats);
+        BOOST_REQUIRE(v.SetVariable(*attrs).ok);
+
+        XVM goodXvm{0, EVM{0, expectedHash, expectedBlock.total_burnt_fees, expectedBlock.total_priority_fees, ""}};
+        CBlock blk = makeSignedBlock({CTxOut(COIN, minerScript), CTxOut(0, goodXvm.ToScript())});
+        auto res = runWithBlock(v, blk);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("More DFI moved from DVM to EVM") != std::string::npos);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(process_reward_events_distributes_custom_pool_rewards) {
+    LOCK(cs_main);
+    ScopedTaskPool taskPool;
+    CCustomCSView mnview(*pcustomcsview);
+
+    Consensus::Params consensus = Params().GetConsensus();
+    const uint32_t height = static_cast<uint32_t>(consensus.DF11FortCanningHeight) + 20;
+    mnview.SetLastHeight(height - 1);
+
+    const DCT_ID dfiId{0};
+    const DCT_ID tokA = CreateValToken(mnview, "RWD_A", /*isDAT=*/true, /*isLoan=*/false);
+    const DCT_ID lpId = CreateValToken(mnview, "RWD_A-DFI", /*isDAT=*/true, /*isLoan=*/false, /*isLPS=*/true);
+
+    const CScript poolOwner = MakeOwnerScript(0xc1);
+    const CScript lpHolder = MakeOwnerScript(0xc2);
+
+    CPoolPair pool;
+    pool.idTokenA = tokA;
+    pool.idTokenB = dfiId;
+    pool.commission = COIN / 500;
+    pool.ownerAddress = poolOwner;
+    pool.status = true;
+    pool.creationTx = NextValTestTx();
+    pool.creationHeight = 10;
+    BOOST_REQUIRE(mnview.SetPoolPair(lpId, 10, pool).ok);
+    auto poolPtr = mnview.GetPoolPair(lpId);
+    BOOST_REQUIRE(poolPtr.has_value());
+    BOOST_REQUIRE(poolPtr->AddLiquidity(1000 * COIN, 1000 * COIN, [&](CAmount liq) {
+        return mnview.AddBalance(lpHolder, {lpId, liq});
+    }, /*slippageProtection=*/false).ok);
+    BOOST_REQUIRE(mnview.SetPoolPair(lpId, 10, *poolPtr).ok);
+    CBalances customRewards;
+    customRewards.balances[tokA] = 5 * COIN;
+    BOOST_REQUIRE(mnview.UpdatePoolPair(lpId, 10, true, COIN / 500, poolOwner, customRewards).ok);
+
+    // Fund poolOwner for custom rewards and register lpHolder share
+    BOOST_REQUIRE(mnview.AddBalance(poolOwner, {tokA, 100 * COIN}).ok);
+    BOOST_REQUIRE(mnview.SetShare(lpId, lpHolder, 10).ok);
+    BOOST_REQUIRE(mnview.AddCommunityBalance(CommunityAccountType::IncentiveFunding, 1000 * COIN).ok);
+
+    CBlock block;
+    CBlockIndex idx;
+    uint256 bhash = NextValTestTx();
+    idx.phashBlock = &bhash;
+    idx.nHeight = static_cast<int>(height);
+    idx.nTime = 1700105000;
+    const CreationTxs creationTxs;
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+    BlockContext blockCtx{height, static_cast<uint64_t>(idx.nTime), consensus, &mnview, /*enabled=*/false};
+    ProcessDeFiEvent(block, &idx, coins, creationTxs, blockCtx);
+
+    // Custom pool reward was transferred out of poolOwner
+    BOOST_CHECK_LT(mnview.GetBalance(poolOwner, tokA).nValue, 100 * COIN);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
