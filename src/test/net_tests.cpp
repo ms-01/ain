@@ -111,6 +111,18 @@ struct CConnmanTest : public CConnman {
     uint64_t TestCalculateKeyedNetGroup(const CAddress& ad) const { return CalculateKeyedNetGroup(ad); }
     void TestDisconnectNodes() { DisconnectNodes(); }
     void TestAddOneShot(const std::string& strDest) { AddOneShot(strDest); }
+    bool TestBindListenPort(const CService& addr, std::string& err, NetPermissionFlags perms, std::optional<uint16_t>& port)
+    {
+        return BindListenPort(addr, err, perms, port);
+    }
+    bool TestInitBinds(const std::vector<CService>& binds, const std::vector<NetWhitebindPermissions>& whiteBinds)
+    {
+        return InitBinds(binds, whiteBinds);
+    }
+    void TestSocketHandler() { SocketHandler(); }
+    void TestDumpAddresses() { DumpAddresses(); }
+    void TestInterrupt() { interruptNet(); }
+    size_t ListenSocketCount() const { return vhListenSocket.size(); }
     std::unique_ptr<Transport> TestCreateNodeTransport(NodeId id, bool inbound, bool use_v2) const
     {
         return CreateNodeTransport(id, inbound, use_v2);
@@ -1292,6 +1304,81 @@ BOOST_AUTO_TEST_CASE(connman_addrman_wrappers_permissions_and_local_helpers)
     const CAddress local_addr = GetLocalAddress(&src, NODE_NETWORK);
     BOOST_CHECK(local_addr.IsValid());
     RemoveLocal(local_svc);
+}
+
+BOOST_AUTO_TEST_CASE(connman_loopback_bind_accept_socket_handler_and_dump_addresses)
+{
+    struct NoopNetEvents final : public NetEventsInterface {
+        bool ProcessMessages(CNode*, std::atomic<bool>&) override { return false; }
+        bool SendMessages(CNode*) override { return false; }
+        void InitializeNode(CNode*) override {}
+        void FinalizeNode(NodeId, bool&) override {}
+    } noopEvents;
+
+    CConnmanTest connman(0x7171, 0x7272);
+    CConnman::Options opts;
+    opts.m_msgproc = &noopEvents;
+    opts.nMaxConnections = 16;
+    opts.nMaxOutboundFullRelay = 4;
+    opts.nMaxOutboundBlockRelay = 0;
+    opts.nMaxFeeler = 1;
+    opts.nSendBufferMaxSize = 1 << 20;
+    opts.nReceiveFloodSize = 1 << 20;
+    connman.Init(opts);
+
+    // 1. BindListenPort on loopback with ephemeral port 0 succeeds and reports the assigned port
+    std::string strError;
+    std::optional<uint16_t> boundPort{0};
+    const CService loopbackZero(LookupNumeric("127.0.0.1", 0));
+    BOOST_REQUIRE_MESSAGE(connman.TestBindListenPort(loopbackZero, strError, NetPermissionFlags::PF_NONE, boundPort),
+                          strError);
+    BOOST_REQUIRE(boundPort.has_value());
+    BOOST_CHECK_GT(*boundPort, 0U);
+    BOOST_CHECK_EQUAL(connman.ListenSocketCount(), 1U);
+
+    // 2. BindListenPort rejects unsupported address family (onion CService has no sockaddr)
+    std::optional<uint16_t> badPort{0};
+    CNetAddr onionAddr;
+    BOOST_REQUIRE(onionAddr.SetSpecial("pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion"));
+    CService invalidSvc(onionAddr, 8555);
+    BOOST_CHECK(!connman.TestBindListenPort(invalidSvc, strError, NetPermissionFlags::PF_NONE, badPort));
+    BOOST_CHECK(!strError.empty());
+
+    // 3. InitBinds with explicit loopback ephemeral bind succeeds
+    BOOST_CHECK(connman.TestInitBinds({loopbackZero}, {}));
+    BOOST_CHECK_EQUAL(connman.ListenSocketCount(), 2U);
+
+    // 4. Connect a real loopback TCP client socket to *boundPort and run SocketHandler()
+    //    to exercise SocketEvents, AcceptConnection, and socket receive/disconnect paths.
+    const CService connectTarget(LookupNumeric("127.0.0.1", *boundPort));
+    SOCKET clientSock = CreateSocket(connectTarget);
+    BOOST_REQUIRE(clientSock != INVALID_SOCKET);
+    struct sockaddr_storage ss;
+    socklen_t ssLen = sizeof(ss);
+    BOOST_REQUIRE(connectTarget.GetSockAddr(reinterpret_cast<struct sockaddr*>(&ss), &ssLen));
+    // Non-blocking connect on loopback either succeeds immediately or returns EINPROGRESS
+    const int connRc = ::connect(clientSock, reinterpret_cast<struct sockaddr*>(&ss), ssLen);
+    BOOST_CHECK(connRc == 0 || WSAGetLastError() == WSAEINPROGRESS || WSAGetLastError() == WSAEWOULDBLOCK);
+
+    // Run SocketHandler to accept the incoming loopback connection
+    connman.TestSocketHandler();
+    BOOST_CHECK_GE(connman.GetNodeCount(CConnman::CONNECTIONS_IN), 1U);
+
+    // Send a few bytes and close client socket, then run SocketHandler again to exercise recv & EOF disconnect
+    const char probe[] = "ping";
+    (void)::send(clientSock, probe, sizeof(probe), MSG_NOSIGNAL);
+    CloseSocket(clientSock);
+    connman.TestSocketHandler();
+    connman.TestDisconnectNodes();
+
+    // 5. DumpAddresses writes peers.dat cleanly inside the test datadir, and Discover() runs without crashing
+    connman.TestDumpAddresses();
+    Discover();
+
+    // 6. OpenNetworkConnection returns false immediately when interruptNet is set
+    connman.TestInterrupt();
+    const CAddress dummyAddr(LookupNumeric("198.51.100.1", 8555), NODE_NETWORK);
+    BOOST_CHECK(!connman.OpenNetworkConnection(dummyAddr, false, nullptr, nullptr, ConnectionType::OUTBOUND_FULL_RELAY));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -1065,4 +1065,41 @@ BOOST_AUTO_TEST_CASE(check_burn_spend_paths)
     }
 }
 
+BOOST_AUTO_TEST_CASE(prune_checkpoint_erases_only_below_height)
+{
+    CCustomCSView view(*pcustomcsview);
+
+    const UndoKey k5{5, uint256S("05")};
+    const UndoKey k9{9, uint256S("09")};
+    const UndoKey k10{10, uint256S("10")};
+    const UndoKey k15{15, uint256S("15")};
+
+    CUndo dummyUndo;
+    BOOST_REQUIRE(view.SetUndo(k5, dummyUndo).ok);
+    BOOST_REQUIRE(view.SetUndo(k9, dummyUndo).ok);
+    BOOST_REQUIRE(view.SetUndo(k10, dummyUndo).ok);
+    BOOST_REQUIRE(view.SetUndo(k15, dummyUndo).ok);
+
+    // Pruning below height 10 removes k5 and k9 while keeping k10 and k15.
+    std::vector<unsigned char> beginKey;
+    std::vector<unsigned char> endKey;
+    PruneCheckpoint(view, 10, beginKey, endKey);
+
+    BOOST_CHECK(!beginKey.empty());
+    BOOST_CHECK(!endKey.empty());
+    BOOST_CHECK(!view.GetUndo(k5).has_value());
+    BOOST_CHECK(!view.GetUndo(k9).has_value());
+    BOOST_CHECK(view.GetUndo(k10).has_value());
+    BOOST_CHECK(view.GetUndo(k15).has_value());
+
+    // Calling PruneCheckpoint when no undo entries exist below the cutoff is a no-op.
+    std::vector<unsigned char> emptyBegin;
+    std::vector<unsigned char> emptyEnd;
+    PruneCheckpoint(view, 10, emptyBegin, emptyEnd);
+    BOOST_CHECK(emptyBegin.empty());
+    BOOST_CHECK(emptyEnd.empty());
+    BOOST_CHECK(view.GetUndo(k10).has_value());
+    BOOST_CHECK(view.GetUndo(k15).has_value());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

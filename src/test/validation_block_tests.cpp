@@ -1151,4 +1151,106 @@ BOOST_FIXTURE_TEST_CASE(reorg_with_mempool_tx_and_input_checks, TestChain100Setu
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(reload_block_index_prune_manual_and_replay_blocks, TestChain100Setup)
+{
+    const uint256 origTipHash = []() {
+        LOCK(cs_main);
+        return ::ChainActive().Tip()->GetBlockHash();
+    }();
+    const int origHeight = []() {
+        LOCK(cs_main);
+        return ::ChainActive().Height();
+    }();
+    BOOST_REQUIRE_GE(origHeight, 100);
+
+    // 1. Exercise PruneBlockFilesManual (FindFilesToPruneManual + FlushStateToDisk).
+    {
+        const bool prevPruneMode = fPruneMode;
+        fPruneMode = true;
+        try {
+            // Prune up to height 10; active tip and recent blocks remain intact.
+            PruneBlockFilesManual(10);
+            PruneBlockFilesManual(origHeight);
+        } catch (...) {
+            fPruneMode = prevPruneMode;
+            throw;
+        }
+        fPruneMode = prevPruneMode;
+    }
+
+    // 2. Flush state, UnloadBlockIndex, reload via LoadBlockIndex + ReplayBlocks + LoadChainTip.
+    {
+        LOCK(cs_main);
+        CValidationState flushState;
+        BOOST_REQUIRE(::ChainstateActive().FlushStateToDisk(Params(), flushState, FlushStateMode::ALWAYS));
+        UnloadBlockIndex();
+        BOOST_REQUIRE(LoadBlockIndex(Params()));
+        BOOST_CHECK(LookupBlockIndex(origTipHash) != nullptr);
+        BOOST_REQUIRE(ReplayBlocks(Params(), &::ChainstateActive().CoinsDB(), pcustomcsview.get()));
+        BOOST_REQUIRE(LoadChainTip(Params()));
+    }
+
+    CValidationState activateState;
+    BOOST_REQUIRE(ActivateBestChain(activateState, Params()));
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(::ChainActive().Tip() != nullptr);
+        BOOST_CHECK_EQUAL(::ChainActive().Tip()->GetBlockHash(), origTipHash);
+        BOOST_CHECK_EQUAL(::ChainActive().Height(), origHeight);
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(fork_warning_conditions_on_large_fork, TestChain100Setup)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    const uint256 mnB = std::next(testMasternodeKeys.begin())->first;
+
+    // Ensure the chain tip is recent relative to mocktime so IsInitialBlockDownload() is false.
+    const int64_t tipTime = []() {
+        LOCK(cs_main);
+        return ::ChainActive().Tip()->GetBlockTime();
+    }();
+    SetMockTime(tipTime + 60);
+
+    // Mine 1 block on main chain to clear IBD latch.
+    CreateAndProcessBlock({}, CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG, mnA);
+    BOOST_REQUIRE(!::ChainstateActive().IsInitialBlockDownload());
+
+    const CBlockIndex* forkBase = nullptr;
+    {
+        LOCK(cs_main);
+        forkBase = ::ChainActive().Tip();
+    }
+
+    // Build a 10-block fork on mnA (main chain) and an 8-block competing fork on mnB
+    // (exceeds the 6-block CheckForkWarningConditionsOnNewFork threshold).
+    uint32_t mintedA = 0;
+    uint32_t mintedB = 0;
+    const CBlockIndex* tipA = forkBase;
+    for (int i = 0; i < 10; ++i) {
+        auto blk = BuildSignedBlock(tipA, mnA, ++mintedA, {}, 0, 500 + i);
+        BOOST_REQUIRE(ProcessNewBlock(Params(), blk, /*fForceProcessing=*/true, nullptr));
+        LOCK(cs_main);
+        tipA = LookupBlockIndex(blk->GetHash());
+        BOOST_REQUIRE(tipA != nullptr);
+    }
+
+    const CBlockIndex* tipB = forkBase;
+    for (int i = 0; i < 8; ++i) {
+        auto blk = BuildSignedBlock(tipB, mnB, ++mintedB, {}, 0, 700 + i);
+        BOOST_REQUIRE(ProcessNewBlock(Params(), blk, /*fForceProcessing=*/true, nullptr));
+        LOCK(cs_main);
+        tipB = LookupBlockIndex(blk->GetHash());
+        BOOST_REQUIRE(tipB != nullptr);
+    }
+
+    {
+        LOCK(cs_main);
+        // Active tip stays on the longer 10-block branch A.
+        BOOST_CHECK_EQUAL(::ChainActive().Tip()->GetBlockHash(), tipA->GetBlockHash());
+    }
+
+    SetMockTime(0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
