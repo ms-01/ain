@@ -2,27 +2,114 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
-#include <rpc/server.h>
+#include <rpc/blockchain.h>
 #include <rpc/client.h>
+#include <rpc/rawtransaction_util.h>
+#include <rpc/request.h>
+#include <rpc/resultcache.h>
+#include <rpc/server.h>
 #include <rpc/util.h>
 
 #include <consensus/params.h>
 #include <core_io.h>
 #include <init.h>
 #include <interfaces/chain.h>
+#include <key.h>
+#include <key_io.h>
+#include <primitives/transaction.h>
+#include <util/rbf.h>
 #include <script/interpreter.h>
+#include <script/signingprovider.h>
 #include <test/setup_common.h>
 #include <tinyformat.h>
 #include <util/time.h>
+#ifdef ENABLE_WALLET
+#include <wallet/wallet.h>
+#endif
 
 #include <limits>
+#include <vector>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/test/unit_test.hpp>
 
 #include <univalue.h>
 
-#include <rpc/blockchain.h>
+namespace {
+
+struct ScopedRpcInterfaces {
+    InitInterfaces interfaces;
+    InitInterfaces* prev;
+    ScopedRpcInterfaces() : prev(g_rpc_interfaces) {
+        interfaces.chain = interfaces::MakeChain();
+        g_rpc_interfaces = &interfaces;
+    }
+    ~ScopedRpcInterfaces() {
+        g_rpc_interfaces = prev;
+    }
+};
+
+#ifdef ENABLE_WALLET
+struct ScopedMockWallet {
+    std::shared_ptr<CWallet> wallet;
+    explicit ScopedMockWallet(interfaces::Chain* chain)
+        : wallet(std::make_shared<CWallet>(chain, WalletLocation(), WalletDatabase::CreateMock()))
+    {
+        bool fFirstRun = true;
+        wallet->LoadWallet(fFirstRun);
+        AddWallet(wallet);
+    }
+    ~ScopedMockWallet() {
+        RemoveWallet(wallet);
+        wallet->NotifyUnload();
+    }
+};
+#endif
+
+UniValue CallRPCRaw(const std::string& method, const UniValue& params = UniValue(UniValue::VARR), bool fHelp = false)
+{
+    JSONRPCRequest request;
+    request.strMethod = method;
+    request.params = params;
+    request.fHelp = fHelp;
+    if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+    return tableRPC.execute(request);
+}
+
+void CheckRPCThrowsCode(const std::string& method, const UniValue& params, int expectedCode)
+{
+    try {
+        CallRPCRaw(method, params);
+        BOOST_ERROR("Expected JSONRPCError for method " + method);
+    } catch (const UniValue& err) {
+        BOOST_CHECK(err.isObject());
+        BOOST_CHECK_EQUAL(err["code"].getInt<int>(), expectedCode);
+    }
+}
+
+void CheckRPCThrowsAny(const std::string& method, const UniValue& params = UniValue(UniValue::VARR))
+{
+    bool threw = false;
+    try {
+        CallRPCRaw(method, params);
+    } catch (const UniValue&) {
+        threw = true;
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    BOOST_CHECK_MESSAGE(threw, "Expected RPC exception for method " + method);
+}
+
+UniValue MakeParams(std::initializer_list<UniValue> items)
+{
+    UniValue arr(UniValue::VARR);
+    for (const auto& item : items) {
+        arr.push_back(item);
+    }
+    return arr;
+}
+
+} // namespace
 
 UniValue CallRPC(std::string args)
 {
@@ -550,6 +637,924 @@ BOOST_AUTO_TEST_CASE(rpc_getsigninginfo)
     const std::string helpText = helpRes.get_str();
     BOOST_CHECK(helpText.find("getsigninginfo") != std::string::npos);
     BOOST_CHECK(helpText.find("dvm_sighash") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(rpc_util_helpers)
+{
+    // RPCTypeCheck & RPCTypeCheckArgument
+    {
+        UniValue params = MakeParams({UniValue("abc"), UniValue(42), UniValue(true), NullUniValue});
+        BOOST_CHECK_NO_THROW(RPCTypeCheck(params, {UniValue::VSTR, UniValue::VNUM, UniValue::VBOOL}));
+        BOOST_CHECK_NO_THROW(RPCTypeCheck(params, {UniValue::VSTR, UniValue::VNUM, UniValue::VBOOL, UniValue::VSTR}, true));
+        BOOST_CHECK_THROW(RPCTypeCheck(params, {UniValue::VSTR, UniValue::VNUM, UniValue::VBOOL, UniValue::VSTR}, false), UniValue);
+        BOOST_CHECK_THROW(RPCTypeCheck(params, {UniValue::VNUM}), UniValue);
+        BOOST_CHECK_NO_THROW(RPCTypeCheck(params, {UniValueType(), UniValue::VNUM}));
+
+        BOOST_CHECK_NO_THROW(RPCTypeCheckArgument(UniValue("ok"), UniValue::VSTR));
+        BOOST_CHECK_NO_THROW(RPCTypeCheckArgument(UniValue(123), UniValueType()));
+        BOOST_CHECK_THROW(RPCTypeCheckArgument(UniValue(123), UniValue::VSTR), UniValue);
+    }
+
+    // RPCTypeCheckObj
+    {
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("str", "hello");
+        obj.pushKV("num", 10);
+        obj.pushKV("nil", NullUniValue);
+
+        const std::map<std::string, UniValueType> expected{
+            {"str", UniValue::VSTR},
+            {"num", UniValue::VNUM},
+            {"nil", UniValue::VBOOL},
+        };
+        BOOST_CHECK_NO_THROW(RPCTypeCheckObj(obj, expected, /*fAllowNull=*/true, /*fStrict=*/true));
+        BOOST_CHECK_THROW(RPCTypeCheckObj(obj, expected, /*fAllowNull=*/false, /*fStrict=*/true), UniValue);
+
+        UniValue objExtra = obj;
+        objExtra.pushKV("extra", "val");
+        BOOST_CHECK_NO_THROW(RPCTypeCheckObj(objExtra, expected, /*fAllowNull=*/true, /*fStrict=*/false));
+        BOOST_CHECK_THROW(RPCTypeCheckObj(objExtra, expected, /*fAllowNull=*/true, /*fStrict=*/true), UniValue);
+
+        UniValue objWrongType(UniValue::VOBJ);
+        objWrongType.pushKV("str", 99);
+        BOOST_CHECK_THROW(RPCTypeCheckObj(objWrongType, {{"str", UniValue::VSTR}}, false, false), UniValue);
+    }
+
+    // ParseHashV / ParseHashO / ParseHexV / ParseHexO
+    {
+        const std::string validHash = "a3b807410df0b60fcb9736768df5823938b2f838694939ba45f3c0a1bff150ed";
+        BOOST_CHECK_EQUAL(ParseHashV(UniValue(validHash), "hash").GetHex(), validHash);
+        BOOST_CHECK_THROW(ParseHashV(UniValue("deadbeef"), "hash"), UniValue);
+        BOOST_CHECK_THROW(ParseHashV(UniValue(std::string(64, 'g')), "hash"), UniValue);
+        BOOST_CHECK_THROW(ParseHashV(UniValue(123), "hash"), std::runtime_error);
+
+        UniValue obj(UniValue::VOBJ);
+        obj.pushKV("txid", validHash);
+        obj.pushKV("bad", "xyz");
+        obj.pushKV("hex", "01020a0f");
+        obj.pushKV("oddhex", "123");
+        BOOST_CHECK_EQUAL(ParseHashO(obj, "txid").GetHex(), validHash);
+        BOOST_CHECK_THROW(ParseHashO(obj, "bad"), UniValue);
+        BOOST_CHECK_THROW(ParseHashO(obj, "missing"), std::runtime_error);
+
+        auto bytes = ParseHexV(UniValue("01020a0f"), "hex");
+        BOOST_CHECK_EQUAL(bytes.size(), 4U);
+        BOOST_CHECK_EQUAL(bytes[0], 0x01);
+        BOOST_CHECK_EQUAL(bytes[3], 0x0f);
+        BOOST_CHECK_THROW(ParseHexV(UniValue("123"), "hex"), UniValue);
+        BOOST_CHECK_THROW(ParseHexV(UniValue("zzzz"), "hex"), UniValue);
+        BOOST_CHECK_THROW(ParseHexV(UniValue(42), "hex"), UniValue);
+
+        BOOST_CHECK_EQUAL(ParseHexO(obj, "hex").size(), 4U);
+        BOOST_CHECK_THROW(ParseHexO(obj, "oddhex"), UniValue);
+        BOOST_CHECK_THROW(ParseHexO(obj, "missing"), UniValue);
+    }
+
+    // AmountFromValue overloads and edge cases
+    {
+        CAmount out = -1;
+        BOOST_CHECK(AmountFromValue(UniValue("1.5"), out));
+        BOOST_CHECK_EQUAL(out, 150000000LL);
+        BOOST_CHECK(!AmountFromValue(UniValue(true), out));
+        BOOST_CHECK(!AmountFromValue(UniValue("notanumber"), out));
+        BOOST_CHECK(!AmountFromValue(UniValue("-1"), out));
+
+        BOOST_CHECK_THROW(AmountFromValue(UniValue(true)), UniValue);
+        BOOST_CHECK_THROW(AmountFromValue(UniValue(UniValue::VARR)), UniValue);
+        BOOST_CHECK_EQUAL(AmountFromValue(UniValue("2500000000"), /*skipMoneyRange=*/true), 2500000000LL * COIN);
+    }
+
+    // HelpExampleCli / HelpExampleRpc
+    {
+        BOOST_CHECK(HelpExampleCli("getblockcount", "").find("defi-cli getblockcount") != std::string::npos);
+        BOOST_CHECK(HelpExampleRpc("getblockhash", "0").find("curl") != std::string::npos);
+    }
+
+    // HexToPubKey & DescribeAddress
+    {
+        CKey key;
+        key.MakeNewKey(true);
+        CPubKey pubkey = key.GetPubKey();
+        BOOST_CHECK(HexToPubKey(HexStr(pubkey)) == pubkey);
+        BOOST_CHECK_THROW(HexToPubKey("not_hex"), UniValue);
+        BOOST_CHECK_THROW(HexToPubKey("0200"), UniValue);
+
+        UniValue descPkh = DescribeAddress(PKHash(pubkey));
+        BOOST_CHECK_EQUAL(descPkh["isscript"].get_bool(), false);
+        BOOST_CHECK_EQUAL(descPkh["iswitness"].get_bool(), false);
+
+        UniValue descWpkh = DescribeAddress(WitnessV0KeyHash(pubkey));
+        BOOST_CHECK_EQUAL(descWpkh["isscript"].get_bool(), false);
+        BOOST_CHECK_EQUAL(descWpkh["iswitness"].get_bool(), true);
+        BOOST_CHECK_EQUAL(descWpkh["witness_version"].getInt<int>(), 0);
+
+        CScript redeem = GetScriptForRawPubKey(pubkey);
+        UniValue descSh = DescribeAddress(ScriptHash(redeem));
+        BOOST_CHECK_EQUAL(descSh["isscript"].get_bool(), true);
+        BOOST_CHECK_EQUAL(descSh["iswitness"].get_bool(), false);
+
+        UniValue descWsh = DescribeAddress(WitnessV0ScriptHash(redeem));
+        BOOST_CHECK_EQUAL(descWsh["isscript"].get_bool(), true);
+        BOOST_CHECK_EQUAL(descWsh["iswitness"].get_bool(), true);
+
+        UniValue descNone = DescribeAddress(CNoDestination());
+        BOOST_CHECK(descNone.empty());
+    }
+
+    // ParseConfirmTarget & ParsePSBTVersion
+    {
+        BOOST_CHECK_EQUAL(ParseConfirmTarget(UniValue(6), 1008), 6U);
+        BOOST_CHECK_THROW(ParseConfirmTarget(UniValue(0), 1008), UniValue);
+        BOOST_CHECK_THROW(ParseConfirmTarget(UniValue(-1), 1008), UniValue);
+        BOOST_CHECK_THROW(ParseConfirmTarget(UniValue(1009), 1008), UniValue);
+
+        BOOST_CHECK_EQUAL(ParsePSBTVersion(UniValue(0)), 0U);
+        BOOST_CHECK_EQUAL(ParsePSBTVersion(UniValue(2)), 2U);
+        BOOST_CHECK_THROW(ParsePSBTVersion(UniValue(1)), UniValue);
+        BOOST_CHECK_THROW(ParsePSBTVersion(UniValue(-1)), UniValue);
+        BOOST_CHECK_THROW(ParsePSBTVersion(UniValue(3)), UniValue);
+    }
+
+    // RPCErrorFromTransactionError & JSONRPCTransactionError
+    {
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::MISSING_INPUTS), RPC_TRANSACTION_ERROR);
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::ALREADY_IN_CHAIN), RPC_TRANSACTION_ALREADY_IN_CHAIN);
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::P2P_DISABLED), RPC_CLIENT_P2P_DISABLED);
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::MEMPOOL_REJECTED), RPC_TRANSACTION_REJECTED);
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::MEMPOOL_ERROR), RPC_TRANSACTION_ERROR);
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::INVALID_PSBT), RPC_INVALID_PARAMETER);
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::PSBT_MISMATCH), RPC_INVALID_PARAMETER);
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::SIGHASH_MISMATCH), RPC_DESERIALIZATION_ERROR);
+        BOOST_CHECK_EQUAL(RPCErrorFromTransactionError(TransactionError::OK), RPC_TRANSACTION_ERROR);
+
+        UniValue txErr = JSONRPCTransactionError(TransactionError::MEMPOOL_REJECTED, "bad tx");
+        BOOST_CHECK_EQUAL(txErr["code"].getInt<int>(), RPC_TRANSACTION_REJECTED);
+        BOOST_CHECK_EQUAL(txErr["message"].get_str(), "bad tx");
+    }
+
+    // ParseDescriptorRange & EvalDescriptorStringOrObject
+    {
+        auto r1 = ParseDescriptorRange(UniValue(100));
+        BOOST_CHECK_EQUAL(r1.first, 0);
+        BOOST_CHECK_EQUAL(r1.second, 100);
+
+        auto r2 = ParseDescriptorRange(MakeParams({UniValue(10), UniValue(50)}));
+        BOOST_CHECK_EQUAL(r2.first, 10);
+        BOOST_CHECK_EQUAL(r2.second, 50);
+
+        BOOST_CHECK_THROW(ParseDescriptorRange(UniValue(-1)), UniValue);
+        BOOST_CHECK_THROW(ParseDescriptorRange(UniValue("bad")), UniValue);
+        BOOST_CHECK_THROW(ParseDescriptorRange(MakeParams({UniValue(10)})), UniValue);
+        BOOST_CHECK_THROW(ParseDescriptorRange(MakeParams({UniValue(10), UniValue(20), UniValue(30)})), UniValue);
+        BOOST_CHECK_THROW(ParseDescriptorRange(MakeParams({UniValue(-5), UniValue(10)})), UniValue);
+        BOOST_CHECK_THROW(ParseDescriptorRange(MakeParams({UniValue(20), UniValue(10)})), UniValue);
+        BOOST_CHECK_THROW(ParseDescriptorRange(MakeParams({UniValue("a"), UniValue(10)})), UniValue);
+
+        CKey key;
+        key.MakeNewKey(true);
+        const std::string desc = "pk(" + HexStr(key.GetPubKey()) + ")";
+        FlatSigningProvider provider;
+        auto scripts = EvalDescriptorStringOrObject(UniValue(desc), provider);
+        BOOST_CHECK_EQUAL(scripts.size(), 1U);
+
+        UniValue descObj(UniValue::VOBJ);
+        descObj.pushKV("desc", desc);
+        auto scriptsObj = EvalDescriptorStringOrObject(descObj, provider);
+        BOOST_CHECK_EQUAL(scriptsObj.size(), 1U);
+
+        BOOST_CHECK_THROW(EvalDescriptorStringOrObject(UniValue("invalid_desc()"), provider), UniValue);
+        BOOST_CHECK_THROW(EvalDescriptorStringOrObject(UniValue(123), provider), UniValue);
+
+        UniValue badObj(UniValue::VOBJ);
+        badObj.pushKV("range", 10);
+        BOOST_CHECK_THROW(EvalDescriptorStringOrObject(badObj, provider), UniValue);
+    }
+
+    // RPCHelpMan & RPCArg formatting and arity checks
+    {
+        RPCHelpMan help{
+            "testmethod",
+            "\nTest RPC help formatting.\n",
+            {
+                {"req_str", RPCArg::Type::STR, RPCArg::Optional::NO, "Required string"},
+                {"opt_num", RPCArg::Type::NUM, /* default */ "10", "Optional number"},
+                {"opt_arr", RPCArg::Type::ARR, RPCArg::Optional::OMITTED, "Optional array",
+                    {
+                        {"item", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "Hex item"},
+                    }},
+                {"opt_obj", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED_NAMED_ARG, "Optional object",
+                    {
+                        {"amt", RPCArg::Type::AMOUNT, RPCArg::Optional::OMITTED, "Amount field"},
+                        {"rng", RPCArg::Type::RANGE, RPCArg::Optional::OMITTED, "Range field"},
+                        {"flag", RPCArg::Type::BOOL, /* default */ "false", "Bool field"},
+                    }},
+                {"user_map", RPCArg::Type::OBJ_USER_KEYS, RPCArg::Optional::OMITTED, "User keys"},
+            },
+            RPCResults{
+                RPCResult{"for mode 1", "\"ok\" (string)\n"},
+                RPCResult{"for mode 2", "true (boolean)\n"},
+            },
+            RPCExamples{
+                HelpExampleCli("testmethod", "\"abc\"")
+            },
+        };
+
+        BOOST_CHECK(!help.IsValidNumArgs(0));
+        BOOST_CHECK(help.IsValidNumArgs(1));
+        BOOST_CHECK(help.IsValidNumArgs(5));
+        BOOST_CHECK(!help.IsValidNumArgs(6));
+
+        const std::string helpStr = help.ToString();
+        BOOST_CHECK(helpStr.find("testmethod") != std::string::npos);
+        BOOST_CHECK(helpStr.find("req_str") != std::string::npos);
+        BOOST_CHECK(helpStr.find("opt_num") != std::string::npos);
+        BOOST_CHECK(helpStr.find("for mode 1") != std::string::npos);
+
+        JSONRPCRequest req;
+        req.params = UniValue(UniValue::VARR);
+        req.fHelp = false;
+        BOOST_CHECK_THROW(help.Check(req), std::runtime_error);
+        req.params.push_back("abc");
+        BOOST_CHECK_NO_THROW(help.Check(req));
+        req.fHelp = true;
+        BOOST_CHECK_THROW(help.Check(req), std::runtime_error);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_request_server_client_and_cache)
+{
+    // JSONRPCRequestObj / JSONRPCReplyObj / JSONRPCReply / JSONRPCError
+    {
+        UniValue reqObj = JSONRPCRequestObj("getblockcount", UniValue(UniValue::VARR), UniValue(1));
+        BOOST_CHECK_EQUAL(reqObj["method"].get_str(), "getblockcount");
+        BOOST_CHECK_EQUAL(reqObj["jsonrpc"].get_str(), "2.0");
+        BOOST_CHECK_EQUAL(reqObj["id"].getInt<int>(), 1);
+
+        UniValue okReply = JSONRPCReplyObj(UniValue(42), NullUniValue, UniValue(1));
+        BOOST_CHECK_EQUAL(okReply["result"].getInt<int>(), 42);
+        BOOST_CHECK(okReply["error"].isNull());
+
+        UniValue errObj = JSONRPCError(RPC_INVALID_PARAMS, "bad param");
+        UniValue errReply = JSONRPCReplyObj(UniValue(42), errObj, UniValue(1));
+        BOOST_CHECK(errReply["result"].isNull());
+        BOOST_CHECK_EQUAL(errReply["error"]["code"].getInt<int>(), RPC_INVALID_PARAMS);
+
+        const std::string replyStr = JSONRPCReply(UniValue("ok"), NullUniValue, UniValue("id1"));
+        BOOST_CHECK(!replyStr.empty() && replyStr.back() == '\n');
+    }
+
+    // JSONRPCProcessBatchReply
+    {
+        UniValue batch(UniValue::VARR);
+        batch.push_back(JSONRPCReplyObj(UniValue("second"), NullUniValue, UniValue(1)));
+        batch.push_back(JSONRPCReplyObj(UniValue("first"), NullUniValue, UniValue(0)));
+        auto processed = JSONRPCProcessBatchReply(batch, 2);
+        BOOST_CHECK_EQUAL(processed.size(), 2U);
+        BOOST_CHECK_EQUAL(processed[0]["result"].get_str(), "first");
+        BOOST_CHECK_EQUAL(processed[1]["result"].get_str(), "second");
+
+        BOOST_CHECK_THROW(JSONRPCProcessBatchReply(UniValue(UniValue::VOBJ), 1), std::runtime_error);
+
+        UniValue badIdBatch(UniValue::VARR);
+        badIdBatch.push_back(JSONRPCReplyObj(UniValue("x"), NullUniValue, UniValue("not_int")));
+        BOOST_CHECK_THROW(JSONRPCProcessBatchReply(badIdBatch, 1), std::runtime_error);
+
+        UniValue outOfRangeBatch(UniValue::VARR);
+        outOfRangeBatch.push_back(JSONRPCReplyObj(UniValue("x"), NullUniValue, UniValue(5)));
+        BOOST_CHECK_THROW(JSONRPCProcessBatchReply(outOfRangeBatch, 1), std::runtime_error);
+    }
+
+    // JSONRPCRequest::parse
+    {
+        JSONRPCRequest req;
+        UniValue raw(UniValue::VOBJ);
+        raw.pushKV("id", 7);
+        raw.pushKV("method", "getblockcount");
+        raw.pushKV("params", UniValue(UniValue::VARR));
+        BOOST_CHECK_NO_THROW(req.parse(raw));
+        BOOST_CHECK_EQUAL(req.strMethod, "getblockcount");
+        BOOST_CHECK(req.params.isArray());
+
+        // Named params object
+        UniValue rawNamed(UniValue::VOBJ);
+        rawNamed.pushKV("method", "getblockhash");
+        UniValue namedObj(UniValue::VOBJ);
+        namedObj.pushKV("height", 0);
+        rawNamed.pushKV("params", namedObj);
+        BOOST_CHECK_NO_THROW(req.parse(rawNamed));
+        BOOST_CHECK(req.params.isObject());
+
+        // Omitted params defaults to empty array
+        UniValue rawNoParams(UniValue::VOBJ);
+        rawNoParams.pushKV("method", "getblockcount");
+        BOOST_CHECK_NO_THROW(req.parse(rawNoParams));
+        BOOST_CHECK(req.params.isArray());
+
+        // Invalid request shapes
+        BOOST_CHECK_THROW(req.parse(UniValue(UniValue::VARR)), UniValue);
+
+        UniValue missingMethod(UniValue::VOBJ);
+        BOOST_CHECK_THROW(req.parse(missingMethod), UniValue);
+
+        UniValue nonStrMethod(UniValue::VOBJ);
+        nonStrMethod.pushKV("method", 123);
+        BOOST_CHECK_THROW(req.parse(nonStrMethod), UniValue);
+
+        UniValue badParams(UniValue::VOBJ);
+        badParams.pushKV("method", "getblockcount");
+        badParams.pushKV("params", "not_array_or_object");
+        BOOST_CHECK_THROW(req.parse(badParams), UniValue);
+    }
+
+    // RPCConvertValues & RPCConvertNamedValues
+    {
+        UniValue named = RPCConvertNamedValues("getblockhash", {"height=0"});
+        BOOST_CHECK(named.isObject());
+        BOOST_CHECK_EQUAL(named["height"].getInt<int>(), 0);
+
+        BOOST_CHECK_THROW(RPCConvertNamedValues("getblockhash", {"no_equals_sign"}), std::runtime_error);
+
+        UniValue conv = RPCConvertValues("getblock", {"0000000000000000000000000000000000000000000000000000000000000000", "2"});
+        BOOST_CHECK_EQUAL(conv.size(), 2U);
+        BOOST_CHECK_EQUAL(conv[1].getInt<int>(), 2);
+    }
+
+    // CRPCTable dispatch, named args transform, warmup handling, unknown method, JSONRPCExecBatch
+    {
+        CheckRPCThrowsCode("nonexistent_rpc_method_xyz", UniValue(UniValue::VARR), RPC_METHOD_NOT_FOUND);
+
+        // Named parameters dispatch via tableRPC.execute
+        UniValue namedParams(UniValue::VOBJ);
+        namedParams.pushKV("height", 0);
+        UniValue genesisHash = CallRPCRaw("getblockhash", namedParams);
+        BOOST_CHECK(genesisHash.isStr());
+        BOOST_CHECK_EQUAL(genesisHash.get_str().size(), 64U);
+
+        // Unknown named parameter should throw RPC_INVALID_PARAMETER
+        UniValue badNamed(UniValue::VOBJ);
+        badNamed.pushKV("unknown_arg", 123);
+        CheckRPCThrowsCode("getblockhash", badNamed, RPC_INVALID_PARAMETER);
+
+        // Warmup state check (warmup was already completed in earlier test setup)
+        if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+        BOOST_CHECK(!RPCIsInWarmup(nullptr));
+        SetRPCWarmupStatus("Post-warmup status");
+        BOOST_CHECK(!RPCIsInWarmup(nullptr));
+
+        // JSONRPCExecBatch with mixed valid/error/malformed requests
+        UniValue batchReq(UniValue::VARR);
+        batchReq.push_back(JSONRPCRequestObj("getblockcount", UniValue(UniValue::VARR), UniValue(1)));
+        batchReq.push_back(JSONRPCRequestObj("no_such_method", UniValue(UniValue::VARR), UniValue(2)));
+        batchReq.push_back(UniValue("not_an_object"));
+        JSONRPCRequest baseReq;
+        std::string batchReplyStr = JSONRPCExecBatch(baseReq, batchReq);
+        UniValue batchReply;
+        BOOST_CHECK(batchReply.read(batchReplyStr));
+        BOOST_CHECK(batchReply.isArray());
+        BOOST_CHECK_EQUAL(batchReply.size(), 3U);
+        BOOST_CHECK(batchReply[0]["error"].isNull());
+        BOOST_CHECK_EQUAL(batchReply[1]["error"]["code"].getInt<int>(), RPC_METHOD_NOT_FOUND);
+        BOOST_CHECK_EQUAL(batchReply[2]["error"]["code"].getInt<int>(), RPC_INVALID_REQUEST);
+
+        // tableRPC.help for unknown command
+        JSONRPCRequest hreq;
+        BOOST_CHECK(tableRPC.help("unknown_cmd_xyz", hreq).find("unknown command") != std::string::npos);
+        BOOST_CHECK(!tableRPC.help("", hreq).empty());
+    }
+
+    // RPCResultCache & LastValidatedHeight
+    {
+        const int prevHeight = GetLastValidatedHeight();
+        RPCResultCache cache;
+        JSONRPCRequest req;
+        req.strMethod = "getblockcount";
+        req.params = UniValue(UniValue::VARR);
+
+        // Mode None -> never hits
+        cache.Init(RPCResultCache::RPCCacheMode::None);
+        cache.Set(req, UniValue(10));
+        BOOST_CHECK(!cache.TryGet(req).has_value());
+
+        // Mode Smart -> unlisted method misses
+        cache.Init(RPCResultCache::RPCCacheMode::Smart);
+        BOOST_CHECK(!cache.TryGet(req).has_value());
+
+        // Mode All -> hits until invalidated
+        cache.Init(RPCResultCache::RPCCacheMode::All);
+        auto hit = cache.TryGet(req);
+        BOOST_REQUIRE(hit.has_value());
+        BOOST_CHECK_EQUAL(hit->getInt<int>(), 10);
+
+        BOOST_CHECK(cache.InvalidateCaches(/*force=*/true));
+        BOOST_CHECK(!cache.TryGet(req).has_value());
+
+        SetLastValidatedHeight(prevHeight + 1);
+        BOOST_CHECK_EQUAL(GetLastValidatedHeight(), prevHeight + 1);
+        SetLastValidatedHeight(prevHeight);
+    }
+
+    // Serialization flags & deprecated RPC check
+    {
+        BOOST_CHECK(!IsDeprecatedRPCEnabled("definitely_not_enabled"));
+        BOOST_CHECK_EQUAL(RPCSerializationFlags(), 0);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_rawtransaction_util_helpers)
+{
+    ScopedRpcInterfaces scopedInterfaces;
+
+    // SplitAmount
+    {
+        auto [amt, token] = SplitAmount("10.5@DFI");
+        BOOST_CHECK_EQUAL(amt, "10.5");
+        BOOST_CHECK_EQUAL(token, "DFI");
+
+        auto [amt2, token2] = SplitAmount("100");
+        BOOST_CHECK_EQUAL(amt2, "100");
+        BOOST_CHECK_EQUAL(token2, "");
+    }
+
+    // ParseTokenAmount
+    {
+        auto resOk = ParseTokenAmount("1.25@DFI");
+        BOOST_REQUIRE(resOk.ok);
+        BOOST_CHECK_EQUAL(resOk.val->first, 125000000LL);
+        BOOST_CHECK_EQUAL(resOk.val->second, "DFI");
+
+        auto resNoToken = ParseTokenAmount("1.25");
+        BOOST_REQUIRE(resNoToken.ok);
+        BOOST_CHECK_EQUAL(resNoToken.val->first, 125000000LL);
+        BOOST_CHECK_EQUAL(resNoToken.val->second, "");
+
+        auto resZero = ParseTokenAmount("0@DFI");
+        BOOST_CHECK(!resZero.ok);
+
+        auto resNeg = ParseTokenAmount("-1@DFI");
+        BOOST_CHECK(!resNeg.ok);
+
+        auto resBadNum = ParseTokenAmount("abc@DFI");
+        BOOST_CHECK(!resBadNum.ok);
+    }
+
+    // DecodeScript
+    {
+        BOOST_CHECK_THROW(DecodeScript(""), UniValue);
+        BOOST_CHECK_THROW(DecodeScript("not_a_valid_address_or_hex"), UniValue);
+
+        CKey key;
+        key.MakeNewKey(true);
+        const std::string addr = EncodeDestination(PKHash(key.GetPubKey()));
+        CScript scriptFromAddr = DecodeScript(addr);
+        BOOST_CHECK(!scriptFromAddr.empty());
+
+        CScript scriptFromHex = DecodeScript(HexStr(scriptFromAddr));
+        BOOST_CHECK(scriptFromHex == scriptFromAddr);
+    }
+
+    // DecodeAmount / DecodeAmounts / DecodeRecipients error handling
+    {
+        BOOST_CHECK_THROW(DecodeAmount(*g_rpc_interfaces->chain, UniValue(true), "amount"), std::runtime_error);
+        BOOST_CHECK_THROW(DecodeAmount(*g_rpc_interfaces->chain, UniValue("badformat"), "amount"), UniValue);
+        BOOST_CHECK_THROW(DecodeAmount(*g_rpc_interfaces->chain, UniValue("1@NONEXISTENT_TOKEN_XYZ"), "amount"), UniValue);
+
+        BOOST_CHECK_THROW(DecodeAmounts(*g_rpc_interfaces->chain, UniValue(true), "amounts"), std::runtime_error);
+        BOOST_CHECK_THROW(DecodeAmounts(*g_rpc_interfaces->chain, MakeParams({UniValue("badformat")}), "amounts"), UniValue);
+
+        BOOST_CHECK_THROW(DecodeRecipients(*g_rpc_interfaces->chain, UniValue(UniValue::VARR)), std::runtime_error);
+        UniValue badRecip(UniValue::VOBJ);
+        badRecip.pushKV("invalid_addr", "1@DFI");
+        BOOST_CHECK_THROW(DecodeRecipients(*g_rpc_interfaces->chain, badRecip), UniValue);
+    }
+
+    // ConstructTransaction validation & error paths
+    {
+        const std::string txid = "a3b807410df0b60fcb9736768df5823938b2f838694939ba45f3c0a1bff150ed";
+        UniValue inputs(UniValue::VARR);
+        UniValue in0(UniValue::VOBJ);
+        in0.pushKV("txid", txid);
+        in0.pushKV("vout", 0);
+        inputs.push_back(in0);
+
+        UniValue outputs(UniValue::VOBJ);
+        outputs.pushKV("data", "68656c6c6f");
+
+        // Valid with locktime and RBF
+        CMutableTransaction mtx = ConstructTransaction(inputs, outputs, UniValue(100), /*rbf=*/true, *g_rpc_interfaces->chain);
+        BOOST_CHECK_EQUAL(mtx.nLockTime, 100U);
+        BOOST_CHECK_EQUAL(mtx.vin.size(), 1U);
+        BOOST_CHECK_EQUAL(mtx.vin[0].nSequence, MAX_BIP125_RBF_SEQUENCE);
+
+        // Negative locktime
+        BOOST_CHECK_THROW(ConstructTransaction(inputs, outputs, UniValue(-1), false, *g_rpc_interfaces->chain), UniValue);
+        // Locktime overflow (> UINT32_MAX)
+        BOOST_CHECK_THROW(ConstructTransaction(inputs, outputs, UniValue(int64_t{5000000000LL}), false, *g_rpc_interfaces->chain), UniValue);
+
+        // Negative vout
+        UniValue badVoutInputs(UniValue::VARR);
+        UniValue badIn(UniValue::VOBJ);
+        badIn.pushKV("txid", txid);
+        badIn.pushKV("vout", -1);
+        badVoutInputs.push_back(badIn);
+        BOOST_CHECK_THROW(ConstructTransaction(badVoutInputs, outputs, NullUniValue, false, *g_rpc_interfaces->chain), UniValue);
+
+        // Invalid sequence
+        UniValue badSeqInputs(UniValue::VARR);
+        UniValue badSeqIn(UniValue::VOBJ);
+        badSeqIn.pushKV("txid", txid);
+        badSeqIn.pushKV("vout", 0);
+        badSeqIn.pushKV("sequence", -5);
+        badSeqInputs.push_back(badSeqIn);
+        BOOST_CHECK_THROW(ConstructTransaction(badSeqInputs, outputs, NullUniValue, false, *g_rpc_interfaces->chain), UniValue);
+
+        // Duplicate output address in array form
+        CKey key;
+        key.MakeNewKey(true);
+        const std::string addr = EncodeDestination(PKHash(key.GetPubKey()));
+        UniValue dupOutputs(UniValue::VARR);
+        UniValue out1(UniValue::VOBJ);
+        out1.pushKV(addr, 1);
+        dupOutputs.push_back(out1);
+        dupOutputs.push_back(out1);
+        BOOST_CHECK_THROW(ConstructTransaction(inputs, dupOutputs, NullUniValue, false, *g_rpc_interfaces->chain), UniValue);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_all_commands_help_dispatch)
+{
+    ScopedRpcInterfaces scopedInterfaces;
+    const std::vector<std::string> cmds = tableRPC.listCommands();
+    BOOST_CHECK_GT(cmds.size(), 100U);
+
+    JSONRPCRequest helpreq;
+    helpreq.fHelp = true;
+    helpreq.params = UniValue(UniValue::VARR);
+
+    for (const std::string& cmd : cmds) {
+        std::string helpText;
+        BOOST_CHECK_NO_THROW(helpText = tableRPC.help(cmd, helpreq));
+        BOOST_CHECK_MESSAGE(!helpText.empty(), "Empty help text for command: " + cmd);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_core_validation_and_errors)
+{
+    ScopedRpcInterfaces scopedInterfaces;
+
+    // Blockchain RPCs (src/rpc/blockchain.cpp)
+    {
+        UniValue info = CallRPCRaw("getblockchaininfo");
+        BOOST_CHECK(info.isObject());
+        BOOST_CHECK(info.exists("chain"));
+        BOOST_CHECK(info.exists("blocks"));
+
+        BOOST_CHECK_EQUAL(CallRPCRaw("getblockcount").getInt<int>(), 0);
+        UniValue bestHash = CallRPCRaw("getbestblockhash");
+        BOOST_CHECK(bestHash.isStr());
+        BOOST_CHECK_EQUAL(CallRPCRaw("getblockhash", MakeParams({UniValue(0)})).get_str(), bestHash.get_str());
+        BOOST_CHECK(CallRPCRaw("getdifficulty").isNum());
+        BOOST_CHECK(CallRPCRaw("getchaintips").isArray());
+        BOOST_CHECK(CallRPCRaw("getblockheader", MakeParams({bestHash, UniValue(true)})).isObject());
+        BOOST_CHECK(CallRPCRaw("getblockheader", MakeParams({bestHash, UniValue(false)})).isStr());
+        BOOST_CHECK(CallRPCRaw("getblock", MakeParams({bestHash, UniValue(0)})).isStr());
+        BOOST_CHECK(CallRPCRaw("getblock", MakeParams({bestHash, UniValue(1)})).isObject());
+        BOOST_CHECK(CallRPCRaw("getblock", MakeParams({bestHash, UniValue(2)})).isObject());
+        BOOST_CHECK(CallRPCRaw("getchaintxstats").isObject());
+        BOOST_CHECK(CallRPCRaw("verifychain", MakeParams({UniValue(1), UniValue(1)})).isBool());
+
+        // Error paths
+        CheckRPCThrowsAny("getblockhash");
+        CheckRPCThrowsCode("getblockhash", MakeParams({UniValue(-1)}), RPC_INVALID_PARAMETER);
+        CheckRPCThrowsCode("getblockhash", MakeParams({UniValue(999999)}), RPC_INVALID_PARAMETER);
+        CheckRPCThrowsAny("getblockheader");
+        CheckRPCThrowsAny("getblockheader", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsCode("getblockheader", MakeParams({UniValue(std::string(64, '0'))}), RPC_INVALID_ADDRESS_OR_KEY);
+        CheckRPCThrowsAny("getblock");
+        CheckRPCThrowsAny("getblock", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsCode("getblock", MakeParams({UniValue(std::string(64, '0'))}), RPC_INVALID_ADDRESS_OR_KEY);
+        CheckRPCThrowsAny("getblockstats");
+        CheckRPCThrowsAny("getblockstats", MakeParams({UniValue(999999)}));
+        CheckRPCThrowsAny("getblockstats", MakeParams({UniValue(0), MakeParams({UniValue("not_a_stat")})}));
+        CheckRPCThrowsAny("gettxout");
+        CheckRPCThrowsAny("gettxout", MakeParams({UniValue("bad_hash"), UniValue(0)}));
+        CheckRPCThrowsAny("gettxoutproof");
+        CheckRPCThrowsAny("verifytxoutproof");
+        CheckRPCThrowsAny("verifytxoutproof", MakeParams({UniValue("deadbeef")}));
+        CheckRPCThrowsAny("preciousblock");
+        CheckRPCThrowsAny("preciousblock", MakeParams({UniValue("bad_hash")}));
+        CheckRPCThrowsAny("invalidateblock");
+        CheckRPCThrowsCode("invalidateblock", MakeParams({UniValue(std::string(64, '0'))}), RPC_INVALID_ADDRESS_OR_KEY);
+        CheckRPCThrowsAny("reconsiderblock");
+        CheckRPCThrowsCode("reconsiderblock", MakeParams({UniValue(std::string(64, '0'))}), RPC_INVALID_ADDRESS_OR_KEY);
+        CheckRPCThrowsAny("pruneblockchain");
+        CheckRPCThrowsAny("pruneblockchain", MakeParams({UniValue(1)}));
+        CheckRPCThrowsAny("scantxoutset");
+        CheckRPCThrowsAny("scantxoutset", MakeParams({UniValue("invalid_action")}));
+        CheckRPCThrowsAny("getchaintxstats", MakeParams({UniValue(-1)}));
+        CheckRPCThrowsAny("getblockfilter");
+        CheckRPCThrowsAny("getblockfilter", MakeParams({UniValue("bad_hash")}));
+    }
+
+    // Rawtransaction & PSBT RPCs (src/rpc/rawtransaction.cpp)
+    {
+        CKey key;
+        key.MakeNewKey(true);
+        CScript p2pkh = GetScriptForDestination(PKHash(key.GetPubKey()));
+        UniValue decoded = CallRPCRaw("decodescript", MakeParams({UniValue(HexStr(p2pkh))}));
+        BOOST_CHECK(decoded.isObject());
+        BOOST_CHECK_EQUAL(decoded["type"].get_str(), "pubkeyhash");
+
+        // Create & decode/analyze empty PSBT
+        UniValue psbt = CallRPCRaw("createpsbt", MakeParams({UniValue(UniValue::VARR), UniValue(UniValue::VARR)}));
+        BOOST_CHECK(psbt.isStr());
+        UniValue decPsbt = CallRPCRaw("decodepsbt", MakeParams({psbt}));
+        BOOST_CHECK(decPsbt.isObject());
+        BOOST_CHECK(decPsbt.exists("tx"));
+        UniValue anaPsbt = CallRPCRaw("analyzepsbt", MakeParams({psbt}));
+        BOOST_CHECK(anaPsbt.isObject());
+
+        // Error paths
+        CheckRPCThrowsAny("decodescript");
+        CheckRPCThrowsAny("decodescript", MakeParams({UniValue("zz")}));
+        CheckRPCThrowsAny("createpsbt");
+        CheckRPCThrowsAny("decodepsbt");
+        CheckRPCThrowsAny("decodepsbt", MakeParams({UniValue("not_base64_psbt!!!")}));
+        CheckRPCThrowsAny("analyzepsbt");
+        CheckRPCThrowsAny("analyzepsbt", MakeParams({UniValue("not_base64_psbt!!!")}));
+        CheckRPCThrowsAny("combinepsbt");
+        CheckRPCThrowsAny("combinepsbt", MakeParams({UniValue(UniValue::VARR)}));
+        CheckRPCThrowsAny("finalizepsbt");
+        CheckRPCThrowsAny("finalizepsbt", MakeParams({UniValue("bad_psbt")}));
+        CheckRPCThrowsAny("joinpsbts");
+        CheckRPCThrowsAny("joinpsbts", MakeParams({UniValue(UniValue::VARR)}));
+        CheckRPCThrowsAny("utxoupdatepsbt");
+        CheckRPCThrowsAny("utxoupdatepsbt", MakeParams({UniValue("bad_psbt")}));
+        CheckRPCThrowsAny("converttopsbt");
+        CheckRPCThrowsAny("converttopsbt", MakeParams({UniValue("deadbeef")}));
+        CheckRPCThrowsAny("combinerawtransaction");
+        CheckRPCThrowsAny("combinerawtransaction", MakeParams({UniValue(UniValue::VARR)}));
+        CheckRPCThrowsAny("signrawtransactionwithkey");
+        CheckRPCThrowsAny("signrawtransactionwithkey", MakeParams({UniValue("deadbeef"), UniValue(UniValue::VARR)}));
+        CheckRPCThrowsAny("testmempoolaccept");
+        CheckRPCThrowsAny("testmempoolaccept", MakeParams({UniValue(UniValue::VARR)}));
+        CheckRPCThrowsAny("testmempoolaccept", MakeParams({MakeParams({UniValue("deadbeef")})}));
+    }
+
+    // Mining RPCs (src/rpc/mining.cpp)
+    {
+        BOOST_CHECK(CallRPCRaw("getmininginfo").isObject());
+        BOOST_CHECK(CallRPCRaw("getnetworkhashps").isNum());
+        CheckRPCThrowsAny("prioritisetransaction");
+        CheckRPCThrowsAny("prioritisetransaction", MakeParams({UniValue("bad_hash"), UniValue(0), UniValue(100)}));
+        CheckRPCThrowsAny("prioritisetransaction", MakeParams({UniValue(std::string(64, '1')), UniValue(1.0), UniValue(100)}));
+        CheckRPCThrowsAny("submitblock");
+        CheckRPCThrowsAny("submitblock", MakeParams({UniValue("deadbeef")}));
+        CheckRPCThrowsAny("submitheader");
+        CheckRPCThrowsAny("submitheader", MakeParams({UniValue("deadbeef")}));
+        CheckRPCThrowsAny("getblocktemplate", MakeParams({UniValue("not_an_object")}));
+        CheckRPCThrowsAny("estimatesmartfee");
+        CheckRPCThrowsAny("estimatesmartfee", MakeParams({UniValue(0)}));
+        CheckRPCThrowsAny("estimatesmartfee", MakeParams({UniValue(6), UniValue("INVALID_MODE")}));
+    }
+
+    // Net & Mempool & Misc RPCs (src/rpc/net.cpp, mempool.cpp, misc.cpp)
+    {
+        BOOST_CHECK(CallRPCRaw("getnetworkinfo").isObject());
+        BOOST_CHECK(CallRPCRaw("getpeerinfo").isArray());
+        BOOST_CHECK(CallRPCRaw("getconnectioncount").isNum());
+        BOOST_CHECK(CallRPCRaw("getnettotals").isObject());
+        BOOST_CHECK(CallRPCRaw("getaddednodeinfo").isArray());
+        BOOST_CHECK(CallRPCRaw("getnodeaddresses").isArray());
+        CheckRPCThrowsAny("getnodeaddresses", MakeParams({UniValue(-1)}));
+        CheckRPCThrowsAny("addnode");
+        CheckRPCThrowsAny("addnode", MakeParams({UniValue("127.0.0.1"), UniValue("invalid_cmd")}));
+        CheckRPCThrowsAny("disconnectnode");
+        CheckRPCThrowsAny("disconnectnode", MakeParams({UniValue("127.0.0.1:9999")}));
+        CheckRPCThrowsAny("setban");
+        CheckRPCThrowsAny("setban", MakeParams({UniValue("127.0.0.1"), UniValue("bad_action")}));
+
+        BOOST_CHECK(CallRPCRaw("getmempoolinfo").isObject());
+        BOOST_CHECK(CallRPCRaw("getrawmempool", MakeParams({UniValue(false)})).isArray());
+        BOOST_CHECK(CallRPCRaw("getrawmempool", MakeParams({UniValue(true)})).isObject());
+        CheckRPCThrowsAny("getmempoolentry");
+        CheckRPCThrowsCode("getmempoolentry", MakeParams({UniValue(std::string(64, '1'))}), RPC_INVALID_ADDRESS_OR_KEY);
+        CheckRPCThrowsAny("getmempoolancestors");
+        CheckRPCThrowsCode("getmempoolancestors", MakeParams({UniValue(std::string(64, '1'))}), RPC_INVALID_ADDRESS_OR_KEY);
+        CheckRPCThrowsAny("getmempooldescendants");
+        CheckRPCThrowsCode("getmempooldescendants", MakeParams({UniValue(std::string(64, '1'))}), RPC_INVALID_ADDRESS_OR_KEY);
+
+        CKey key;
+        key.MakeNewKey(true);
+        const std::string addr = EncodeDestination(PKHash(key.GetPubKey()));
+        UniValue valAddr = CallRPCRaw("validateaddress", MakeParams({UniValue(addr)}));
+        BOOST_CHECK_EQUAL(valAddr["isvalid"].get_bool(), true);
+        UniValue invAddr = CallRPCRaw("validateaddress", MakeParams({UniValue("not_an_address")}));
+        BOOST_CHECK_EQUAL(invAddr["isvalid"].get_bool(), false);
+        CheckRPCThrowsAny("validateaddress");
+
+        UniValue msig = CallRPCRaw("createmultisig", MakeParams({UniValue(1), MakeParams({UniValue(HexStr(key.GetPubKey()))})}));
+        BOOST_CHECK(msig.isObject());
+        BOOST_CHECK(msig.exists("address"));
+        CheckRPCThrowsAny("createmultisig");
+        CheckRPCThrowsAny("createmultisig", MakeParams({UniValue(0), MakeParams({UniValue(HexStr(key.GetPubKey()))})}));
+        CheckRPCThrowsAny("createmultisig", MakeParams({UniValue(2), MakeParams({UniValue(HexStr(key.GetPubKey()))})}));
+        CheckRPCThrowsAny("createmultisig", MakeParams({UniValue(1), MakeParams({UniValue("not_a_pubkey")})}));
+
+        const std::string desc = "pk(" + HexStr(key.GetPubKey()) + ")";
+        UniValue descInfo = CallRPCRaw("getdescriptorinfo", MakeParams({UniValue(desc)}));
+        BOOST_CHECK(descInfo.isObject());
+        BOOST_CHECK(descInfo.exists("checksum"));
+        CheckRPCThrowsAny("getdescriptorinfo");
+        CheckRPCThrowsAny("getdescriptorinfo", MakeParams({UniValue("bad_desc()")}));
+        CheckRPCThrowsAny("deriveaddresses");
+        CheckRPCThrowsAny("deriveaddresses", MakeParams({UniValue("bad_desc()")}));
+
+        BOOST_CHECK(CallRPCRaw("getmemoryinfo").isObject());
+        CheckRPCThrowsAny("getmemoryinfo", MakeParams({UniValue("invalid_mode")}));
+        BOOST_CHECK(CallRPCRaw("logging").isObject());
+        BOOST_CHECK(CallRPCRaw("uptime").isNum());
+        BOOST_CHECK(CallRPCRaw("getrpcinfo").isObject());
+        BOOST_CHECK(CallRPCRaw("echo", MakeParams({UniValue("a"), UniValue("b")})).isArray());
+        CheckRPCThrowsAny("verifymessage");
+        CheckRPCThrowsAny("verifymessage", MakeParams({UniValue("bad_addr"), UniValue("sig"), UniValue("msg")}));
+        CheckRPCThrowsAny("signmessagewithprivkey");
+        CheckRPCThrowsAny("signmessagewithprivkey", MakeParams({UniValue("bad_privkey"), UniValue("msg")}));
+        CheckRPCThrowsAny("setmocktime");
+        CheckRPCThrowsAny("setmocktime", MakeParams({UniValue(-1)}));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_dfi_validation_and_errors)
+{
+    ScopedRpcInterfaces scopedInterfaces;
+#ifdef ENABLE_WALLET
+    ScopedMockWallet scopedWallet(scopedInterfaces.interfaces.chain.get());
+#endif
+
+    CKey key;
+    key.MakeNewKey(true);
+    const std::string validAddr = EncodeDestination(PKHash(key.GetPubKey()));
+    const std::string zeroHash(64, '0');
+
+    // Accounts RPCs (src/dfi/rpc_accounts.cpp)
+    {
+        BOOST_CHECK(CallRPCRaw("listaccounts").isArray());
+        UniValue accPagination(UniValue::VOBJ);
+        accPagination.pushKV("limit", 10);
+        BOOST_CHECK(CallRPCRaw("listaccounts", MakeParams({accPagination, UniValue(true), UniValue(false), UniValue(false)})).isArray());
+        BOOST_CHECK(CallRPCRaw("getaccount", MakeParams({UniValue(validAddr)})).isArray());
+        BOOST_CHECK(CallRPCRaw("gettokenbalances").isArray());
+        BOOST_CHECK(CallRPCRaw("gettokenbalances", MakeParams({UniValue(UniValue::VOBJ), UniValue(true), UniValue(true)})).isObject());
+        BOOST_CHECK(CallRPCRaw("listcommunitybalances").isObject());
+        BOOST_CHECK(CallRPCRaw("listpendingfutureswaps").isArray());
+        BOOST_CHECK(CallRPCRaw("listpendingdusdswaps").isArray());
+        BOOST_CHECK(CallRPCRaw("listlockedtokens").isArray());
+        BOOST_CHECK(CallRPCRaw("getpendingfutureswaps", MakeParams({UniValue(validAddr)})).isObject());
+        BOOST_CHECK(CallRPCRaw("getpendingdusdswaps", MakeParams({UniValue(validAddr)})).isObject());
+
+        // Error & validation paths
+        CheckRPCThrowsAny("getaccount");
+        CheckRPCThrowsAny("getaccount", MakeParams({UniValue("invalid_address")}));
+        CheckRPCThrowsAny("getpendingfutureswaps");
+        CheckRPCThrowsAny("getpendingfutureswaps", MakeParams({UniValue("invalid_address")}));
+        CheckRPCThrowsAny("getpendingdusdswaps");
+        CheckRPCThrowsAny("getpendingdusdswaps", MakeParams({UniValue("invalid_address")}));
+        CheckRPCThrowsAny("getlockedtokens");
+        CheckRPCThrowsAny("getlockedtokens", MakeParams({UniValue("invalid_address")}));
+        CheckRPCThrowsAny("listaccounthistory", MakeParams({UniValue("invalid_owner")}));
+        CheckRPCThrowsAny("getaccounthistory");
+        CheckRPCThrowsAny("getaccounthistory", MakeParams({UniValue("invalid_owner"), UniValue(0), UniValue(0)}));
+        CheckRPCThrowsAny("accounthistorycount", MakeParams({UniValue("invalid_owner")}));
+        CheckRPCThrowsAny("utxostoaccount");
+        CheckRPCThrowsAny("utxostoaccount", MakeParams({UniValue("not_an_object")}));
+        CheckRPCThrowsAny("accounttoaccount");
+        CheckRPCThrowsAny("accounttoaccount", MakeParams({UniValue("bad_addr"), UniValue(UniValue::VOBJ)}));
+        CheckRPCThrowsAny("accounttoutxos");
+        CheckRPCThrowsAny("accounttoutxos", MakeParams({UniValue("bad_addr"), UniValue(UniValue::VOBJ)}));
+        CheckRPCThrowsAny("sendutxosfrom");
+        CheckRPCThrowsAny("sendutxosfrom", MakeParams({UniValue("bad_from"), UniValue("bad_to"), UniValue(1)}));
+        CheckRPCThrowsAny("sendtokenstoaddress");
+        CheckRPCThrowsAny("sendtokenstoaddress", MakeParams({UniValue(UniValue::VOBJ), UniValue(UniValue::VOBJ)}));
+        CheckRPCThrowsAny("transferdomain");
+        CheckRPCThrowsAny("transferdomain", MakeParams({UniValue("not_an_array")}));
+        CheckRPCThrowsAny("futureswap");
+        CheckRPCThrowsAny("futureswap", MakeParams({UniValue("bad_addr"), UniValue("bad_amt")}));
+        CheckRPCThrowsAny("withdrawfutureswap");
+        CheckRPCThrowsAny("withdrawfutureswap", MakeParams({UniValue("bad_addr"), UniValue("bad_amt")}));
+        CheckRPCThrowsAny("executesmartcontract");
+        CheckRPCThrowsAny("executesmartcontract", MakeParams({UniValue("unknown_sc"), UniValue("1@DFI")}));
+    }
+
+    // Vault RPCs (src/dfi/rpc_vault.cpp)
+    {
+        BOOST_CHECK(CallRPCRaw("listvaults").isArray());
+        BOOST_CHECK(CallRPCRaw("listauctions").isArray());
+        BOOST_CHECK(CallRPCRaw("getloantokens", MakeParams({UniValue(zeroHash)})).isArray());
+
+        CheckRPCThrowsAny("getvault");
+        CheckRPCThrowsAny("getvault", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsAny("getvault", MakeParams({UniValue(zeroHash)}));
+        CheckRPCThrowsAny("listvaulthistory");
+        CheckRPCThrowsAny("listvaulthistory", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsAny("createvault");
+        CheckRPCThrowsAny("createvault", MakeParams({UniValue("invalid_addr")}));
+        CheckRPCThrowsAny("closevault");
+        CheckRPCThrowsAny("closevault", MakeParams({UniValue("not_a_hash"), UniValue(validAddr)}));
+        CheckRPCThrowsAny("updatevault");
+        CheckRPCThrowsAny("updatevault", MakeParams({UniValue("not_a_hash"), UniValue(UniValue::VOBJ)}));
+        CheckRPCThrowsAny("deposittovault");
+        CheckRPCThrowsAny("deposittovault", MakeParams({UniValue("not_a_hash"), UniValue(validAddr), UniValue("1@DFI")}));
+        CheckRPCThrowsAny("withdrawfromvault");
+        CheckRPCThrowsAny("withdrawfromvault", MakeParams({UniValue("not_a_hash"), UniValue(validAddr), UniValue("1@DFI")}));
+        CheckRPCThrowsAny("placeauctionbid");
+        CheckRPCThrowsAny("placeauctionbid", MakeParams({UniValue("not_a_hash"), UniValue(0), UniValue(validAddr), UniValue("1@DFI")}));
+        CheckRPCThrowsAny("estimateloan");
+        CheckRPCThrowsAny("estimateloan", MakeParams({UniValue("not_a_hash"), UniValue(UniValue::VOBJ)}));
+        CheckRPCThrowsAny("estimatecollateral");
+        CheckRPCThrowsAny("estimatecollateral", MakeParams({UniValue("bad"), UniValue(150)}));
+        CheckRPCThrowsAny("estimatevault");
+        CheckRPCThrowsAny("estimatevault", MakeParams({MakeParams({UniValue("bad")}), MakeParams({UniValue("bad")})}));
+        CheckRPCThrowsAny("getstoredinterest");
+        CheckRPCThrowsAny("getstoredinterest", MakeParams({UniValue("not_a_hash"), UniValue("DUSD")}));
+        CheckRPCThrowsAny("getloantokens");
+        CheckRPCThrowsAny("getloantokens", MakeParams({UniValue("not_a_hash")}));
+    }
+
+    // Loan RPCs (src/dfi/rpc_loan.cpp)
+    {
+        BOOST_CHECK(CallRPCRaw("listloanschemes").isArray());
+        BOOST_CHECK(CallRPCRaw("listloantokens").isArray());
+        BOOST_CHECK(CallRPCRaw("listcollateraltokens").isArray());
+        CheckRPCThrowsAny("getloaninfo", MakeParams({UniValue("extra")}));
+
+        CheckRPCThrowsAny("getloanscheme");
+        CheckRPCThrowsAny("getloanscheme", MakeParams({UniValue("NONEXISTENT")}));
+        CheckRPCThrowsAny("getloantoken");
+        CheckRPCThrowsAny("getloantoken", MakeParams({UniValue("NONEXISTENT")}));
+        CheckRPCThrowsAny("getcollateraltoken");
+        CheckRPCThrowsAny("getcollateraltoken", MakeParams({UniValue("NONEXISTENT")}));
+        CheckRPCThrowsAny("getinterest");
+        CheckRPCThrowsAny("getinterest", MakeParams({UniValue("NONEXISTENT")}));
+        CheckRPCThrowsAny("createloanscheme");
+        CheckRPCThrowsAny("createloanscheme", MakeParams({UniValue(100), UniValue(1), UniValue("LOAN1")}));
+        CheckRPCThrowsAny("updateloanscheme");
+        CheckRPCThrowsAny("setdefaultloanscheme");
+        CheckRPCThrowsAny("destroyloanscheme");
+        CheckRPCThrowsAny("setcollateraltoken");
+        CheckRPCThrowsAny("setloantoken");
+        CheckRPCThrowsAny("updateloantoken");
+        CheckRPCThrowsAny("takeloan");
+        CheckRPCThrowsAny("paybackloan");
+        CheckRPCThrowsAny("paybackwithcollateral");
+    }
+
+    // ICX Orderbook RPCs (src/dfi/rpc_icxorderbook.cpp)
+    {
+        BOOST_CHECK(CallRPCRaw("icx_listorders").isObject());
+        CheckRPCThrowsAny("icx_getorder");
+        CheckRPCThrowsAny("icx_getorder", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsAny("icx_getorder", MakeParams({UniValue(zeroHash)}));
+        CheckRPCThrowsAny("icx_listhtlcs");
+        CheckRPCThrowsAny("icx_listhtlcs", MakeParams({UniValue("not_an_object")}));
+        CheckRPCThrowsAny("icx_createorder");
+        CheckRPCThrowsAny("icx_makeoffer");
+        CheckRPCThrowsAny("icx_closeoffer");
+        CheckRPCThrowsAny("icx_submitdfchtlc");
+        CheckRPCThrowsAny("icx_submitexthtlc");
+        CheckRPCThrowsAny("icx_claimdfchtlc");
+        CheckRPCThrowsAny("icx_closeorder");
+    }
+
+    // Additional DFI RPCs (tokens, poolpair, oracles, proposals, masternodes, customtx, evm)
+    {
+        BOOST_CHECK(CallRPCRaw("listtokens").isObject());
+        BOOST_CHECK(CallRPCRaw("listpoolpairs").isObject());
+        BOOST_CHECK(CallRPCRaw("listpoolshares").isObject());
+        BOOST_CHECK(CallRPCRaw("listoracles").isArray());
+        CheckRPCThrowsAny("listprices", MakeParams({UniValue("invalid_pagination")}));
+        CheckRPCThrowsAny("listproposals", MakeParams({UniValue("invalid_type")}));
+        BOOST_CHECK(CallRPCRaw("listmasternodes").isObject());
+        BOOST_CHECK(CallRPCRaw("listgovs").isArray());
+
+        CheckRPCThrowsAny("gettoken");
+        CheckRPCThrowsAny("gettoken", MakeParams({UniValue("NONEXISTENT_TOKEN")}));
+        CheckRPCThrowsAny("getpoolpair");
+        CheckRPCThrowsAny("getpoolpair", MakeParams({UniValue("NONEXISTENT_POOL")}));
+        CheckRPCThrowsAny("testpoolswap");
+        CheckRPCThrowsAny("getoracledata");
+        CheckRPCThrowsAny("getoracledata", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsAny("getprice");
+        CheckRPCThrowsAny("getproposal");
+        CheckRPCThrowsAny("getproposal", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsAny("getmasternode");
+        CheckRPCThrowsAny("getmasternode", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsAny("getgov");
+        CheckRPCThrowsAny("getgov", MakeParams({UniValue("UNKNOWN_GOV")}));
+        CheckRPCThrowsAny("getcustomtx");
+        CheckRPCThrowsAny("getcustomtx", MakeParams({UniValue("not_a_hash")}));
+        CheckRPCThrowsAny("evmtx");
+        CheckRPCThrowsAny("evmtx", MakeParams({UniValue("bad_addr"), UniValue(0), UniValue(1), UniValue(21000), UniValue("bad_to"), UniValue(1)}));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
