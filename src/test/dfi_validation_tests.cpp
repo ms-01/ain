@@ -7,6 +7,8 @@
 #include <chainparams.h>
 #include <coins.h>
 #include <consensus/merkle.h>
+#include <dfi/consensus/txvisitor.h>
+#include <dfi/errors.h>
 #include <dfi/evm.h>
 #include <dfi/govvariables/attributes.h>
 #include <dfi/govvariables/loan_daily_reward.h>
@@ -2054,6 +2056,170 @@ BOOST_AUTO_TEST_CASE(process_reward_events_distributes_custom_pool_rewards) {
 
     // Custom pool reward was transferred out of poolOwner
     BOOST_CHECK_LT(mnview.GetBalance(poolOwner, tokA).nValue, 100 * COIN);
+}
+
+BOOST_AUTO_TEST_CASE(transferdomain_mapped_auth_parsing_bounds_checks) {
+    // Generate a deterministic keypair.
+    CKey key;
+    std::vector<unsigned char> secret(32, 0x42);
+    key.Set(secret.begin(), secret.end(), /*fCompressedIn=*/true);
+    const CPubKey compressedPubKey = key.GetPubKey();
+    BOOST_REQUIRE(compressedPubKey.IsValid());
+
+    CPubKey uncompressedPubKey = compressedPubKey;
+    BOOST_REQUIRE(uncompressedPubKey.Decompress());
+
+    const CScript expectedEthScript = GetScriptForDestination(WitnessV16EthHash(uncompressedPubKey));
+    // Note: HasAuth computes PKHash(pubkey) after Decompress() for P2PKH,
+    // and WitnessV0KeyHash(pubkey) before Decompress() for P2WPKH.
+    const CScript p2pkhScriptPubKey = GetScriptForDestination(PKHash(uncompressedPubKey));
+    const CScript p2wpkhScriptPubKey = GetScriptForDestination(WitnessV0KeyHash(compressedPubKey));
+
+    CCoinsView coinsDummy;
+    CCoinsViewCache coins(&coinsDummy);
+
+    auto addCoin = [&](const CScript &scriptPubKey) -> COutPoint {
+        COutPoint outpoint(NextValTestTx(), 0);
+        coins.AddCoin(outpoint, Coin(CTxOut(COIN, scriptPubKey), /*nHeightIn=*/100, /*fCoinBaseIn=*/false), false);
+        return outpoint;
+    };
+
+    const COutPoint p2pkhOut = addCoin(p2pkhScriptPubKey);
+    const COutPoint p2wpkhOut = addCoin(p2wpkhScriptPubKey);
+
+    const std::vector<unsigned char> dummySig(71, 0x30);
+    const std::vector<unsigned char> pubKeyBytes(compressedPubKey.begin(), compressedPubKey.end());
+    const CScript validP2pkhScriptSig = CScript() << dummySig << pubKeyBytes;
+
+    const auto allMappedFlags =
+        static_cast<AuthFlags::Type>(AuthFlags::PKHashInSource | AuthFlags::Bech32InSource);
+
+    const std::string expectedErr = DeFiErrors::InvalidAuth().msg;
+
+    auto checkRejected = [&](const CMutableTransaction &mtx, const std::string &label) {
+        const CTransaction tx(mtx);
+        auto resAuth = HasAuth(tx, coins, expectedEthScript, AuthStrategy::Mapped, allMappedFlags);
+        BOOST_CHECK_MESSAGE(!resAuth.ok, label + ": HasAuth should fail");
+        BOOST_CHECK_EQUAL(resAuth.msg, expectedErr);
+
+        CScript outScript;
+        auto resErc = GetERC55AddressFromAuth(tx, coins, outScript);
+        BOOST_CHECK_MESSAGE(!resErc.ok, label + ": GetERC55AddressFromAuth should fail");
+        BOOST_CHECK_EQUAL(resErc.msg, expectedErr);
+    };
+
+    // 1. P2PKH with empty scriptSig
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2pkhOut);
+        checkRejected(mtx, "empty P2PKH scriptSig");
+    }
+
+    // 2. P2PKH with malformed / truncated / oversized / trailing scriptSig
+    auto makeRawScript = [](std::initializer_list<unsigned char> bytes) {
+        return CScript(bytes.begin(), bytes.end());
+    };
+    const std::vector<std::pair<std::string, CScript>> malformedP2pkhScripts = {
+        {"single oversized byte 0xff", makeRawScript({0xff})},
+        {"truncated push length", makeRawScript({0x47, 0x01, 0x02})},
+        {"single push only", CScript() << dummySig},
+        {"trailing bytes after pubkey", CScript() << dummySig << pubKeyBytes << OP_NOP},
+        {"non-push opcode first", CScript() << OP_1 << pubKeyBytes},
+        {"invalid pubkey bytes", CScript() << dummySig << std::vector<unsigned char>(33, 0x00)},
+    };
+    for (const auto &[label, badScriptSig] : malformedP2pkhScripts) {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2pkhOut, badScriptSig);
+        checkRejected(mtx, label);
+    }
+
+    // 3. P2WPKH with empty witness stack
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2wpkhOut);
+        checkRejected(mtx, "empty P2WPKH witness stack");
+    }
+
+    // 4. P2WPKH with single-element witness stack
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2wpkhOut);
+        mtx.vin[0].scriptWitness.stack.push_back(dummySig);
+        checkRejected(mtx, "single-element P2WPKH witness stack");
+    }
+
+    // 5. P2WPKH with invalid pubkey in stack[1]
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2wpkhOut);
+        mtx.vin[0].scriptWitness.stack.push_back(dummySig);
+        mtx.vin[0].scriptWitness.stack.emplace_back(33, 0x00);
+        checkRejected(mtx, "invalid pubkey in P2WPKH witness");
+    }
+
+    // 6. Valid P2PKH input (regression check)
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2pkhOut, validP2pkhScriptSig);
+        const CTransaction tx(mtx);
+
+        auto resAuth = HasAuth(tx, coins, expectedEthScript, AuthStrategy::Mapped, AuthFlags::PKHashInSource);
+        BOOST_CHECK_MESSAGE(resAuth.ok, resAuth.msg);
+
+        CScript outScript;
+        auto resErc = GetERC55AddressFromAuth(tx, coins, outScript);
+        BOOST_CHECK_MESSAGE(resErc.ok, resErc.msg);
+        BOOST_CHECK(outScript == expectedEthScript);
+    }
+
+    // 7. Valid P2WPKH input (regression check)
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2wpkhOut);
+        mtx.vin[0].scriptWitness.stack.push_back(dummySig);
+        mtx.vin[0].scriptWitness.stack.push_back(pubKeyBytes);
+        const CTransaction tx(mtx);
+
+        auto resAuth = HasAuth(tx, coins, expectedEthScript, AuthStrategy::Mapped, AuthFlags::Bech32InSource);
+        BOOST_CHECK_MESSAGE(resAuth.ok, resAuth.msg);
+
+        CScript outScript;
+        auto resErc = GetERC55AddressFromAuth(tx, coins, outScript);
+        BOOST_CHECK_MESSAGE(resErc.ok, resErc.msg);
+        BOOST_CHECK(outScript == expectedEthScript);
+    }
+
+    // 8. Multi-input fallback: malformed input 0 + valid input 1 (P2PKH -> P2WPKH and P2WPKH -> P2PKH)
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2pkhOut);  // empty scriptSig
+        mtx.vin.emplace_back(p2wpkhOut);
+        mtx.vin[1].scriptWitness.stack.push_back(dummySig);
+        mtx.vin[1].scriptWitness.stack.push_back(pubKeyBytes);
+        const CTransaction tx(mtx);
+
+        auto resAuth = HasAuth(tx, coins, expectedEthScript, AuthStrategy::Mapped, allMappedFlags);
+        BOOST_CHECK_MESSAGE(resAuth.ok, resAuth.msg);
+
+        CScript outScript;
+        auto resErc = GetERC55AddressFromAuth(tx, coins, outScript);
+        BOOST_CHECK_MESSAGE(resErc.ok, resErc.msg);
+        BOOST_CHECK(outScript == expectedEthScript);
+    }
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(p2wpkhOut);  // empty witness stack
+        mtx.vin.emplace_back(p2pkhOut, validP2pkhScriptSig);
+        const CTransaction tx(mtx);
+
+        auto resAuth = HasAuth(tx, coins, expectedEthScript, AuthStrategy::Mapped, allMappedFlags);
+        BOOST_CHECK_MESSAGE(resAuth.ok, resAuth.msg);
+
+        CScript outScript;
+        auto resErc = GetERC55AddressFromAuth(tx, coins, outScript);
+        BOOST_CHECK_MESSAGE(resErc.ok, resErc.msg);
+        BOOST_CHECK(outScript == expectedEthScript);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

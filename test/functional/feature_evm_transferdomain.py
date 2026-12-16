@@ -1729,6 +1729,108 @@ class EVMTest(DefiTestFramework):
             # Confirm defid is still alive and responsive
             assert self.nodes[0].getblockcount() >= self.start_height
 
+    def test_malformed_auth_parsing_no_crash(self):
+        # Regression test: submitting raw TransferDomain transactions (both DVM->EVM
+        # and EVM->DVM) with stripped/short P2WPKH witness stacks or empty/malformed
+        # P2PKH scriptSigs must be rejected cleanly with InvalidAuth without crashing defid.
+        p2pkh_addr = self.nodes[0].getnewaddress("", "legacy")
+        p2wpkh_addr = self.eth_address_bech32
+        self.nodes[0].sendtoaddress(p2pkh_addr, 1)
+        self.nodes[0].sendtoaddress(p2wpkh_addr, 1)
+        self.nodes[0].generate(1)
+
+        p2pkh_utxo = self.nodes[0].listunspent(1, 9999999, [p2pkh_addr])[0]
+        p2wpkh_utxo = self.nodes[0].listunspent(1, 9999999, [p2wpkh_addr])[0]
+
+        dvm_script = bytes.fromhex(
+            self.nodes[0].getaddressinfo(p2wpkh_addr)["scriptPubKey"]
+        )
+        evm_script = bytes.fromhex(
+            self.nodes[0].validateaddress(self.eth_address)["scriptPubKey"]
+        )
+
+        def ser_td_item(script_bytes, token_id, satoshis, domain, data_bytes):
+            return (
+                ser_string(script_bytes)
+                + ser_compact_size(token_id)
+                + struct.pack("<q", satoshis)
+                + struct.pack("<B", domain)
+                + ser_string(data_bytes)
+            )
+
+        def make_unsigned_td_bytes(utxo, change_addr, dvm_to_evm):
+            if dvm_to_evm:
+                src = ser_td_item(dvm_script, 0, 0, 2, b"")
+                dst = ser_td_item(evm_script, 0, 0, 3, b"")
+            else:
+                src = ser_td_item(evm_script, 0, 0, 3, b"")
+                dst = ser_td_item(dvm_script, 0, 0, 2, b"")
+            payload = b"DfTx" + b"8" + ser_compact_size(1) + src + dst
+            change = utxo["amount"] - Decimal("0.001")
+            raw_hex = self.nodes[0].createrawtransaction(
+                [{"txid": utxo["txid"], "vout": utxo["vout"]}],
+                [{"data": payload.hex()}, {change_addr: change}],
+            )
+            raw_bytes = bytes.fromhex(raw_hex)
+            # Single unsigned input: [4B version][0x01][32B txid][4B vout][0x00 scriptSig]...
+            assert_equal(raw_bytes[4], 1)
+            assert_equal(raw_bytes[41], 0)
+            return raw_bytes
+
+        def with_single_witness_element(raw_bytes, elem):
+            # Insert SegWit marker+flag after 4B version and 1-element witness before 4B locktime
+            wit_bytes = ser_compact_size(1) + ser_string(elem)
+            return raw_bytes[:4] + b"\x00\x01" + raw_bytes[4:-4] + wit_bytes + raw_bytes[-4:]
+
+        def with_scriptsig(raw_bytes, script_sig):
+            # Replace empty scriptSig (0x00 at offset 41) with ser_string(script_sig)
+            return raw_bytes[:41] + ser_string(script_sig) + raw_bytes[42:]
+
+        for dvm_to_evm in (True, False):
+            # 1. P2WPKH input with stripped/empty witness stack
+            raw_p2wpkh = make_unsigned_td_bytes(p2wpkh_utxo, p2wpkh_addr, dvm_to_evm)
+            assert_raises_rpc_error(
+                -26,
+                "tx must have at least one input from account owner",
+                self.nodes[0].sendrawtransaction,
+                raw_p2wpkh.hex(),
+            )
+            assert self.nodes[0].getblockcount() >= self.start_height
+
+            # 2. P2WPKH input with single-element witness stack
+            raw_one_wit = with_single_witness_element(raw_p2wpkh, b"\x30" * 71)
+            assert_raises_rpc_error(
+                -26,
+                "tx must have at least one input from account owner",
+                self.nodes[0].sendrawtransaction,
+                raw_one_wit.hex(),
+            )
+            assert self.nodes[0].getblockcount() >= self.start_height
+
+            # 3. P2PKH input with empty scriptSig
+            raw_p2pkh = make_unsigned_td_bytes(p2pkh_utxo, p2pkh_addr, dvm_to_evm)
+            assert_raises_rpc_error(
+                -26,
+                "tx must have at least one input from account owner",
+                self.nodes[0].sendrawtransaction,
+                raw_p2pkh.hex(),
+            )
+            assert self.nodes[0].getblockcount() >= self.start_height
+
+            # 4. P2PKH input with push-only malformed scriptSigs that pass IsPushOnly()
+            #    but would advance (begin() + *it + 2) past end() in the old parser:
+            #    - b"\x01\xaa": single 1-byte push (len=2, *it+2=3 > 2)
+            #    - b"\x4c\x01\xaa": OP_PUSHDATA1 1-byte push (len=3, *it+2=78 > 3)
+            for bad_sig in (b"\x01\xaa", b"\x4c\x01\xaa"):
+                raw_bad_sig = with_scriptsig(raw_p2pkh, bad_sig)
+                assert_raises_rpc_error(
+                    -26,
+                    "tx must have at least one input from account owner",
+                    self.nodes[0].sendrawtransaction,
+                    raw_bad_sig.hex(),
+                )
+                assert self.nodes[0].getblockcount() >= self.start_height
+
     def run_test(self):
         self.setup()
         self.invalid_before_fork_and_disabled()
@@ -1770,6 +1872,8 @@ class EVMTest(DefiTestFramework):
         self.test_contract_methods()
 
         self.test_stateless_cache_isolation_and_short_calldata()
+
+        self.test_malformed_auth_parsing_no_crash()
 
 
 if __name__ == "__main__":
