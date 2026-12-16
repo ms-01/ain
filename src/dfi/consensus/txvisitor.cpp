@@ -21,6 +21,32 @@ constexpr std::string_view ERR_STRING_MIN_COLLATERAL_DFI_PCT =
 constexpr std::string_view ERR_STRING_MIN_COLLATERAL_DFI_DUSD_PCT =
     "At least 50%% of the minimum required collateral must be in DFI or DUSD";
 
+static bool ExtractPubKeyFromP2PKHScriptSig(const CScript &scriptSig, CPubKey &pubkey) {
+    CScript::const_iterator pc = scriptSig.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> vchSig;
+    std::vector<unsigned char> vchPubKey;
+    if (!scriptSig.GetOp(pc, opcode, vchSig) || opcode > OP_PUSHDATA4) {
+        return false;
+    }
+    if (!scriptSig.GetOp(pc, opcode, vchPubKey) || opcode > OP_PUSHDATA4) {
+        return false;
+    }
+    if (pc != scriptSig.end()) {
+        return false;
+    }
+    pubkey.Set(vchPubKey.begin(), vchPubKey.end());
+    return pubkey.IsValid();
+}
+
+static bool ExtractPubKeyFromP2WPKHWitness(const CScriptWitness &witness, CPubKey &pubkey) {
+    if (witness.stack.size() < 2) {
+        return false;
+    }
+    pubkey.Set(witness.stack[1].begin(), witness.stack[1].end());
+    return pubkey.IsValid();
+}
+
 Res HasAuth(const CTransaction &tx,
             const CCoinsViewCache &coins,
             const CScript &auth,
@@ -39,9 +65,8 @@ Res HasAuth(const CTransaction &tx,
             std::vector<TBytes> vRet;
             const auto solution = Solver(coin.out.scriptPubKey, vRet);
             if (flags & AuthFlags::PKHashInSource && solution == txnouttype::TX_PUBKEYHASH) {
-                auto it = input.scriptSig.begin();
-                CPubKey pubkey(input.scriptSig.begin() + *it + 2, input.scriptSig.end());
-                if (pubkey.Decompress()) {
+                CPubKey pubkey;
+                if (ExtractPubKeyFromP2PKHScriptSig(input.scriptSig, pubkey) && pubkey.Decompress()) {
                     const auto script = GetScriptForDestination(WitnessV16EthHash(pubkey));
                     const auto scriptOut = GetScriptForDestination(PKHash(pubkey));
                     if (script == auth && coin.out.scriptPubKey == scriptOut) {
@@ -49,12 +74,14 @@ Res HasAuth(const CTransaction &tx,
                     }
                 }
             } else if (flags & AuthFlags::Bech32InSource && solution == txnouttype::TX_WITNESS_V0_KEYHASH) {
-                CPubKey pubkey(input.scriptWitness.stack[1]);
-                const auto scriptOut = GetScriptForDestination(WitnessV0KeyHash(pubkey));
-                if (pubkey.Decompress()) {
-                    auto script = GetScriptForDestination(WitnessV16EthHash(pubkey));
-                    if (script == auth && coin.out.scriptPubKey == scriptOut) {
-                        return Res::Ok();
+                CPubKey pubkey;
+                if (ExtractPubKeyFromP2WPKHWitness(input.scriptWitness, pubkey)) {
+                    const auto scriptOut = GetScriptForDestination(WitnessV0KeyHash(pubkey));
+                    if (pubkey.Decompress()) {
+                        const auto script = GetScriptForDestination(WitnessV16EthHash(pubkey));
+                        if (script == auth && coin.out.scriptPubKey == scriptOut) {
+                            return Res::Ok();
+                        }
                     }
                 }
             }
@@ -73,16 +100,14 @@ Res GetERC55AddressFromAuth(const CTransaction &tx, const CCoinsViewCache &coins
         std::vector<TBytes> vRet;
         const auto solution = Solver(coin.out.scriptPubKey, vRet);
         if (solution == txnouttype::TX_PUBKEYHASH) {
-            auto it = input.scriptSig.begin();
-            CPubKey pubkey(input.scriptSig.begin() + *it + 2, input.scriptSig.end());
-            if (pubkey.Decompress()) {
+            CPubKey pubkey;
+            if (ExtractPubKeyFromP2PKHScriptSig(input.scriptSig, pubkey) && pubkey.Decompress()) {
                 script = GetScriptForDestination(WitnessV16EthHash(pubkey));
                 return Res::Ok();
             }
         } else if (solution == txnouttype::TX_WITNESS_V0_KEYHASH) {
-            CPubKey pubkey(input.scriptWitness.stack[1]);
-            const auto scriptOut = GetScriptForDestination(WitnessV0KeyHash(pubkey));
-            if (pubkey.Decompress()) {
+            CPubKey pubkey;
+            if (ExtractPubKeyFromP2WPKHWitness(input.scriptWitness, pubkey) && pubkey.Decompress()) {
                 script = GetScriptForDestination(WitnessV16EthHash(pubkey));
                 return Res::Ok();
             }
