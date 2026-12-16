@@ -22,6 +22,16 @@ Verifies:
      across a miner (is_miner=true) and a validating peer (is_miner=false,
      exercising trie_remove) completes without panic and produces identical
      block hashes, state roots, and absent account state.
+   - Double intra-block SELFDESTRUCT of a funded contract transfers its balance
+     to the beneficiary exactly once (no duplicate balance transfer) and leaves the
+     contract with zero balance, empty bytecode, zeroed storage, and offset
+     nonce across both miner and validating peer.
+   - Same-block SELFDESTRUCT followed by a value transfer to the destroyed
+     contract address preserves only the new transfer value with empty bytecode
+     and zeroed storage across both nodes.
+   - Same-block SELFDESTRUCT followed by CREATE2 redeployment at the identical
+     address preserves the new balance, bytecode, and fresh constructor storage
+     without resurrecting the destroyed contract's old balance or storage.
 """
 
 from test_framework.evm_key_pair import EvmKeyPair
@@ -64,6 +74,98 @@ CREATE2_FACTORY_RUNTIME = (
     "00"                            # STOP
 )
 CREATE2_FACTORY_INITCODE = "0x6029600c60003960296000f3" + CREATE2_FACTORY_RUNTIME
+
+# Generic calldata CREATE2 factory runtime (17 bytes):
+# Copies calldata as initcode, forwards msg.value, executes CREATE2 with salt=0,
+# and stores the deployed address in slot 0.
+CALLDATA_CREATE2_FACTORY_RUNTIME = (
+    "36"                            # CALLDATASIZE
+    "6000"                          # PUSH1 0x00 (calldata offset)
+    "6000"                          # PUSH1 0x00 (memory dest offset)
+    "37"                            # CALLDATACOPY
+    "6000"                          # PUSH1 0x00 (salt = 0)
+    "36"                            # CALLDATASIZE (initcode size)
+    "6000"                          # PUSH1 0x00 (memory offset)
+    "34"                            # CALLVALUE (forward msg.value)
+    "f5"                            # CREATE2
+    "6000"                          # PUSH1 0x00
+    "55"                            # SSTORE (slot 0 = deployed address)
+    "00"                            # STOP
+)
+CALLDATA_CREATE2_FACTORY_INITCODE = (
+    "0x6011600c60003960116000f3" + CALLDATA_CREATE2_FACTORY_RUNTIME
+)
+
+
+def build_selfdestruct_initcode(beneficiary: str):
+    """Build (initcode_hex, runtime_hex) for a contract that sets slot[0]=0xde
+    in its constructor and executes SELFDESTRUCT(beneficiary) on any call.
+    """
+    beneficiary_hex = beneficiary.lower().removeprefix("0x")
+    assert len(beneficiary_hex) == 40
+    # Runtime (22 bytes = 0x16): PUSH20 <beneficiary>; SELFDESTRUCT
+    runtime = "73" + beneficiary_hex + "ff"
+    assert len(runtime) == 44
+    # Constructor prefix (17 bytes = 0x11): SSTORE(0, 0xde), CODECOPY + RETURN runtime
+    prefix = (
+        "60de"                      # PUSH1 0xde
+        "6000"                      # PUSH1 0x00
+        "55"                        # SSTORE (slot 0 = 0xde)
+        "6016"                      # PUSH1 0x16 (runtime size = 22)
+        "6011"                      # PUSH1 0x11 (runtime offset = 17)
+        "6000"                      # PUSH1 0x00 (memory dest = 0)
+        "39"                        # CODECOPY
+        "6016"                      # PUSH1 0x16 (size = 22)
+        "6000"                      # PUSH1 0x00 (offset = 0)
+        "f3"                        # RETURN
+    )
+    assert len(prefix) == 34
+    return prefix + runtime, runtime
+
+
+def build_conditional_selfdestruct_initcode(beneficiary: str):
+    """Build (initcode_hex, runtime_hex) for a contract that sets slot[0]=0xde
+    in its constructor and whose runtime executes SELFDESTRUCT(beneficiary) on
+    empty calldata, or writes slot[1]=0xaa on non-empty calldata.
+    """
+    beneficiary_hex = beneficiary.lower().removeprefix("0x")
+    assert len(beneficiary_hex) == 40
+    # Runtime (33 bytes = 0x21):
+    #   pc 0x00: CALLDATASIZE
+    #   pc 0x01: PUSH1 0x1a
+    #   pc 0x03: JUMPI
+    #   pc 0x04: PUSH20 <beneficiary>
+    #   pc 0x19: SELFDESTRUCT
+    #   pc 0x1a: JUMPDEST
+    #   pc 0x1b: PUSH1 0xaa; PUSH1 0x01; SSTORE; STOP
+    runtime = (
+        "36"                        # CALLDATASIZE
+        "601a"                      # PUSH1 0x1a (JUMPDEST offset = 26)
+        "57"                        # JUMPI
+        "73" + beneficiary_hex      # PUSH20 <beneficiary>
+        + "ff"                      # SELFDESTRUCT
+        "5b"                        # JUMPDEST
+        "60aa"                      # PUSH1 0xaa
+        "6001"                      # PUSH1 0x01
+        "55"                        # SSTORE (slot 1 = 0xaa)
+        "00"                        # STOP
+    )
+    assert len(runtime) == 66
+    # Constructor prefix (17 bytes = 0x11): SSTORE(0, 0xde), CODECOPY + RETURN runtime
+    prefix = (
+        "60de"                      # PUSH1 0xde
+        "6000"                      # PUSH1 0x00
+        "55"                        # SSTORE (slot 0 = 0xde)
+        "6021"                      # PUSH1 0x21 (runtime size = 33)
+        "6011"                      # PUSH1 0x11 (runtime offset = 17)
+        "6000"                      # PUSH1 0x00 (memory dest = 0)
+        "39"                        # CODECOPY
+        "6021"                      # PUSH1 0x21 (size = 33)
+        "6000"                      # PUSH1 0x00 (offset = 0)
+        "f3"                        # RETURN
+    )
+    assert len(prefix) == 34
+    return prefix + runtime, runtime
 
 
 class EvmOverlayDeletesDF25Test(DefiTestFramework):
@@ -182,6 +284,13 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
         initcode_hash = self.w3.keccak(bytes.fromhex(initcode_hex))
         raw = b"\xff" + bytes.fromhex(factory_addr[2:]) + salt_bytes + initcode_hash
         return self.w3.to_checksum_address(self.w3.keccak(raw)[12:].hex())
+
+    def assert_nodes_in_sync(self):
+        assert_equal(self.node.getbestblockhash(), self.peer.getbestblockhash())
+        miner_evm_block = self.node.eth_getBlockByNumber("latest", False)
+        peer_evm_block = self.peer.eth_getBlockByNumber("latest", False)
+        assert_equal(miner_evm_block["hash"], peer_evm_block["hash"])
+        assert_equal(miner_evm_block["stateRoot"], peer_evm_block["stateRoot"])
 
     def run_test(self):
         self.setup()
@@ -353,11 +462,7 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
         # Verify both miner (is_miner=true) and validating peer (is_miner=false,
         # calling trie_remove on the absent address) agree on block hash, EVM
         # stateRoot, and absent account state.
-        assert_equal(self.node.getbestblockhash(), self.peer.getbestblockhash())
-        miner_evm_block = self.node.eth_getBlockByNumber("latest", False)
-        peer_evm_block = self.peer.eth_getBlockByNumber("latest", False)
-        assert_equal(miner_evm_block["hash"], peer_evm_block["hash"])
-        assert_equal(miner_evm_block["stateRoot"], peer_evm_block["stateRoot"])
+        self.assert_nodes_in_sync()
 
         for check_node in self.nodes:
             assert_equal(int(check_node.eth_getBalance(d_lone, "latest"), 16), 0)
@@ -365,6 +470,244 @@ class EvmOverlayDeletesDF25Test(DefiTestFramework):
             assert_equal(
                 int(check_node.eth_getTransactionCount(d_lone, "latest"), 16),
                 DF25_NONCE_OFFSET,
+            )
+
+        # ------------------------------------------------------------------
+        # 7. Post-DF25: double intra-block SELFDESTRUCT transfers balance once
+        # ------------------------------------------------------------------
+        self.log.info(
+            "7. Post-DF25: double intra-block SELFDESTRUCT transfers balance exactly once"
+        )
+        beneficiary1 = self.w3.to_checksum_address(
+            EvmKeyPair.from_node(self.node).address
+        )
+        sd1_initcode, sd1_runtime = build_selfdestruct_initcode(beneficiary1)
+        sd1_value = 3 * 10**18
+
+        n = self.get_tx_count(self.sender)
+        deploy_sd1_tx = self.send_raw(
+            self.sender_pair,
+            nonce=n,
+            to=None,
+            data="0x" + sd1_initcode,
+            value=sd1_value,
+            gas=500_000,
+        )
+        self.node.generate(1)
+        self.sync_blocks()
+
+        deploy_sd1_receipt = self.w3.eth.wait_for_transaction_receipt(deploy_sd1_tx)
+        assert_equal(deploy_sd1_receipt["status"], 1)
+        sd1_addr = self.w3.to_checksum_address(deploy_sd1_receipt["contractAddress"])
+
+        assert_equal(self.get_balance(sd1_addr), sd1_value)
+        assert_equal(self.node.eth_getCode(sd1_addr, "latest"), "0x" + sd1_runtime)
+        assert_equal(int(self.node.eth_getStorageAt(sd1_addr, "0x0", "latest"), 16), 0xDE)
+        assert_equal(self.get_balance(beneficiary1), 0)
+
+        # Submit two nonce-ordered calls to sd1_addr in the same block
+        n = self.get_tx_count(self.sender)
+        sd1_call1 = self.send_raw(self.sender_pair, nonce=n, to=sd1_addr, value=0)
+        sd1_call2 = self.send_raw(self.sender_pair, nonce=n + 1, to=sd1_addr, value=0)
+        self.node.generate(1)
+        self.sync_blocks()
+
+        r1 = self.w3.eth.wait_for_transaction_receipt(sd1_call1)
+        r2 = self.w3.eth.wait_for_transaction_receipt(sd1_call2)
+        assert_equal(r1["status"], 1)
+        assert_equal(r2["status"], 1)
+        assert_equal(r1["blockNumber"], r2["blockNumber"])
+
+        self.assert_nodes_in_sync()
+        for check_node in self.nodes:
+            assert_equal(
+                int(check_node.eth_getBalance(beneficiary1, "latest"), 16),
+                sd1_value,
+            )
+            assert_equal(int(check_node.eth_getBalance(sd1_addr, "latest"), 16), 0)
+            assert_equal(check_node.eth_getCode(sd1_addr, "latest"), "0x")
+            assert_equal(
+                int(check_node.eth_getStorageAt(sd1_addr, "0x0", "latest"), 16), 0
+            )
+            assert_equal(
+                int(check_node.eth_getTransactionCount(sd1_addr, "latest"), 16),
+                DF25_NONCE_OFFSET,
+            )
+
+        # ------------------------------------------------------------------
+        # 8. Post-DF25: same-block SELFDESTRUCT followed by value transfer
+        # ------------------------------------------------------------------
+        self.log.info(
+            "8. Post-DF25: same-block SELFDESTRUCT + value transfer preserves only new value"
+        )
+        beneficiary2 = self.w3.to_checksum_address(
+            EvmKeyPair.from_node(self.node).address
+        )
+        sd2_initcode, sd2_runtime = build_selfdestruct_initcode(beneficiary2)
+        sd2_value = 2 * 10**18
+        sd2_refund_value = 1 * 10**18
+
+        n = self.get_tx_count(self.sender)
+        deploy_sd2_tx = self.send_raw(
+            self.sender_pair,
+            nonce=n,
+            to=None,
+            data="0x" + sd2_initcode,
+            value=sd2_value,
+            gas=500_000,
+        )
+        self.node.generate(1)
+        self.sync_blocks()
+
+        deploy_sd2_receipt = self.w3.eth.wait_for_transaction_receipt(deploy_sd2_tx)
+        assert_equal(deploy_sd2_receipt["status"], 1)
+        sd2_addr = self.w3.to_checksum_address(deploy_sd2_receipt["contractAddress"])
+        assert_equal(self.get_balance(sd2_addr), sd2_value)
+        assert_equal(self.node.eth_getCode(sd2_addr, "latest"), "0x" + sd2_runtime)
+        assert_equal(int(self.node.eth_getStorageAt(sd2_addr, "0x0", "latest"), 16), 0xDE)
+
+        n = self.get_tx_count(self.sender)
+        sd2_destroy_tx = self.send_raw(self.sender_pair, nonce=n, to=sd2_addr, value=0)
+        sd2_transfer_tx = self.send_raw(
+            self.sender_pair, nonce=n + 1, to=sd2_addr, value=sd2_refund_value
+        )
+        self.node.generate(1)
+        self.sync_blocks()
+
+        r1 = self.w3.eth.wait_for_transaction_receipt(sd2_destroy_tx)
+        r2 = self.w3.eth.wait_for_transaction_receipt(sd2_transfer_tx)
+        assert_equal(r1["status"], 1)
+        assert_equal(r2["status"], 1)
+        assert_equal(r1["blockNumber"], r2["blockNumber"])
+
+        self.assert_nodes_in_sync()
+        for check_node in self.nodes:
+            assert_equal(
+                int(check_node.eth_getBalance(beneficiary2, "latest"), 16),
+                sd2_value,
+            )
+            assert_equal(
+                int(check_node.eth_getBalance(sd2_addr, "latest"), 16),
+                sd2_refund_value,
+            )
+            assert_equal(check_node.eth_getCode(sd2_addr, "latest"), "0x")
+            assert_equal(
+                int(check_node.eth_getStorageAt(sd2_addr, "0x0", "latest"), 16), 0
+            )
+
+        # ------------------------------------------------------------------
+        # 9. Post-DF25: same-block SELFDESTRUCT followed by CREATE2 redeployment
+        # ------------------------------------------------------------------
+        self.log.info(
+            "9. Post-DF25: same-block SELFDESTRUCT + CREATE2 redeployment clears old storage"
+        )
+        n = self.get_tx_count(self.sender)
+        deploy_c2_factory_tx = self.send_raw(
+            self.sender_pair,
+            nonce=n,
+            to=None,
+            data=CALLDATA_CREATE2_FACTORY_INITCODE,
+            gas=500_000,
+        )
+        self.node.generate(1)
+        self.sync_blocks()
+
+        c2_factory_receipt = self.w3.eth.wait_for_transaction_receipt(
+            deploy_c2_factory_tx
+        )
+        assert_equal(c2_factory_receipt["status"], 1)
+        c2_factory_addr = self.w3.to_checksum_address(
+            c2_factory_receipt["contractAddress"]
+        )
+
+        beneficiary3 = self.w3.to_checksum_address(
+            EvmKeyPair.from_node(self.node).address
+        )
+        sd3_initcode, sd3_runtime = build_conditional_selfdestruct_initcode(
+            beneficiary3
+        )
+        sd3_addr = self.compute_create2_address(
+            c2_factory_addr, b"\x00" * 32, sd3_initcode
+        )
+        sd3_initial_value = 2 * 10**18
+        sd3_redeploy_value = 1 * 10**18
+
+        # Initial CREATE2 deployment of C3 with value = 2 DFI
+        n = self.get_tx_count(self.sender)
+        sd3_deploy_tx = self.send_raw(
+            self.sender_pair,
+            nonce=n,
+            to=c2_factory_addr,
+            data="0x" + sd3_initcode,
+            value=sd3_initial_value,
+            gas=500_000,
+        )
+        self.node.generate(1)
+        self.sync_blocks()
+
+        sd3_deploy_receipt = self.w3.eth.wait_for_transaction_receipt(sd3_deploy_tx)
+        assert_equal(sd3_deploy_receipt["status"], 1)
+        stored_c3 = "0x" + self.node.eth_getStorageAt(c2_factory_addr, "0x0", "latest")[-40:]
+        assert_equal(self.w3.to_checksum_address(stored_c3), sd3_addr)
+        assert_equal(self.get_balance(sd3_addr), sd3_initial_value)
+        assert_equal(self.node.eth_getCode(sd3_addr, "latest"), "0x" + sd3_runtime)
+        assert_equal(int(self.node.eth_getStorageAt(sd3_addr, "0x0", "latest"), 16), 0xDE)
+        assert_equal(int(self.node.eth_getStorageAt(sd3_addr, "0x1", "latest"), 16), 0)
+
+        # Write slot[1] = 0xaa in a prior block so it is committed in trie storage
+        n = self.get_tx_count(self.sender)
+        sd3_write_tx = self.send_raw(
+            self.sender_pair, nonce=n, to=sd3_addr, data="0x01", value=0
+        )
+        self.node.generate(1)
+        self.sync_blocks()
+
+        sd3_write_receipt = self.w3.eth.wait_for_transaction_receipt(sd3_write_tx)
+        assert_equal(sd3_write_receipt["status"], 1)
+        assert_equal(int(self.node.eth_getStorageAt(sd3_addr, "0x1", "latest"), 16), 0xAA)
+
+        # In a single post-DF25 block: SELFDESTRUCT C3, then redeploy C3 via CREATE2
+        n = self.get_tx_count(self.sender)
+        sd3_destroy_tx = self.send_raw(
+            self.sender_pair, nonce=n, to=sd3_addr, data="0x", value=0
+        )
+        sd3_redeploy_tx = self.send_raw(
+            self.sender_pair,
+            nonce=n + 1,
+            to=c2_factory_addr,
+            data="0x" + sd3_initcode,
+            value=sd3_redeploy_value,
+            gas=500_000,
+        )
+        self.node.generate(1)
+        self.sync_blocks()
+
+        r1 = self.w3.eth.wait_for_transaction_receipt(sd3_destroy_tx)
+        r2 = self.w3.eth.wait_for_transaction_receipt(sd3_redeploy_tx)
+        assert_equal(r1["status"], 1)
+        assert_equal(r2["status"], 1)
+        assert_equal(r1["blockNumber"], r2["blockNumber"])
+
+        self.assert_nodes_in_sync()
+        for check_node in self.nodes:
+            stored_c3 = "0x" + check_node.eth_getStorageAt(
+                c2_factory_addr, "0x0", "latest"
+            )[-40:]
+            assert_equal(self.w3.to_checksum_address(stored_c3), sd3_addr)
+            assert_equal(
+                int(check_node.eth_getBalance(beneficiary3, "latest"), 16),
+                sd3_initial_value,
+            )
+            assert_equal(
+                int(check_node.eth_getBalance(sd3_addr, "latest"), 16),
+                sd3_redeploy_value,
+            )
+            assert_equal(check_node.eth_getCode(sd3_addr, "latest"), "0x" + sd3_runtime)
+            assert_equal(
+                int(check_node.eth_getStorageAt(sd3_addr, "0x0", "latest"), 16), 0xDE
+            )
+            assert_equal(
+                int(check_node.eth_getStorageAt(sd3_addr, "0x1", "latest"), 16), 0
             )
 
 
