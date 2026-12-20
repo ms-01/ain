@@ -651,7 +651,11 @@ ResVal<uint256> ApplyAnchorRewardTx(CCustomCSView &mnview,
 
     CDataStream ss(metadata, SER_NETWORK, PROTOCOL_VERSION);
     CAnchorFinalizationMessage finMsg;
-    ss >> finMsg;
+    try {
+        ss >> finMsg;
+    } catch (const std::exception &e) {
+        return Res::ErrDbg("bad-ar-decode", "Failed to deserialize anchor reward message: %s", e.what());
+    }
 
     auto rewardTx = mnview.GetRewardForAnchor(finMsg.btcTxHash);
     if (rewardTx) {
@@ -733,7 +737,11 @@ ResVal<uint256> ApplyAnchorRewardTxPlus(CCustomCSView &mnview,
 
     CDataStream ss(metadata, SER_NETWORK, PROTOCOL_VERSION);
     CAnchorFinalizationMessagePlus finMsg;
-    ss >> finMsg;
+    try {
+        ss >> finMsg;
+    } catch (const std::exception &e) {
+        return Res::ErrDbg("bad-ar-decode", "Failed to deserialize anchor reward message: %s", e.what());
+    }
 
     auto rewardTx = mnview.GetRewardForAnchor(finMsg.btcTxHash);
     if (rewardTx) {
