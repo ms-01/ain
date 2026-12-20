@@ -34,7 +34,7 @@ use ain_ocean::SERVICES as OCEAN_SERVICES;
 use anyhow::{format_err, Result};
 use hyper::{header::HeaderValue, Method};
 use jsonrpsee::Methods;
-use jsonrpsee_server::ServerBuilder;
+use jsonrpsee_server::{BatchRequestConfig, ServerBuilder};
 use log::info;
 use logging::CppLogTarget;
 use tower_http::cors::CorsLayer;
@@ -74,6 +74,37 @@ pub fn init_services() {
     let _ = &*SERVICES;
 }
 
+pub(crate) const MAX_BATCH_REQUESTS: u32 = 100;
+pub(crate) const MAX_REQUEST_BODY_SIZE: u32 = 5 * 1024 * 1024;
+
+pub(crate) fn http_server_builder(
+    max_connections: u32,
+    max_response_size: u32,
+    runtime: tokio::runtime::Handle,
+) -> ServerBuilder<tower::layer::util::Identity, tower::layer::util::Identity> {
+    ServerBuilder::default()
+        .max_connections(max_connections)
+        .max_request_body_size(MAX_REQUEST_BODY_SIZE)
+        .max_response_body_size(max_response_size)
+        .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH_REQUESTS))
+        .custom_tokio_runtime(runtime)
+}
+
+pub(crate) fn ws_server_builder(
+    max_connections: u32,
+    max_response_size: u32,
+    runtime: tokio::runtime::Handle,
+) -> ServerBuilder<tower::layer::util::Identity, tower::layer::util::Identity> {
+    ServerBuilder::default()
+        .max_connections(max_connections)
+        .max_subscriptions_per_connection(max_connections)
+        .max_request_body_size(MAX_REQUEST_BODY_SIZE)
+        .max_response_body_size(max_response_size)
+        .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH_REQUESTS))
+        .custom_tokio_runtime(runtime)
+        .set_id_provider(MetachainSubIdProvider)
+}
+
 pub fn init_network_json_rpc_service(addr: String) -> Result<()> {
     info!("Init rs rpc services");
 
@@ -97,12 +128,13 @@ pub fn init_network_json_rpc_service(addr: String) -> Result<()> {
     };
 
     let server = services.runtime().block_on(
-        ServerBuilder::default()
-            .set_http_middleware(middleware)
-            .max_connections(max_connections)
-            .max_response_body_size(max_response_size)
-            .custom_tokio_runtime(services.runtime().handle().clone())
-            .build(addr),
+        http_server_builder(
+            max_connections,
+            max_response_size,
+            services.runtime().handle().clone(),
+        )
+        .set_http_middleware(middleware)
+        .build(addr),
     )?;
 
     let local_addr = server.local_addr()?;
@@ -175,12 +207,12 @@ pub fn init_network_subscriptions_service(addr: String) -> Result<()> {
     let services = &SERVICES;
 
     let server = services.runtime().block_on(
-        ServerBuilder::default()
-            .max_subscriptions_per_connection(max_connections)
-            .max_response_body_size(max_response_size)
-            .custom_tokio_runtime(services.runtime().handle().clone())
-            .set_id_provider(MetachainSubIdProvider)
-            .build(addr),
+        ws_server_builder(
+            max_connections,
+            max_response_size,
+            services.runtime().handle().clone(),
+        )
+        .build(addr),
     )?;
 
     let local_addr = server.local_addr()?;

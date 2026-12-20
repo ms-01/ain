@@ -448,3 +448,123 @@ pub(crate) mod harness {
         }
     }
 }
+
+#[tokio::test]
+async fn http_server_builder_enforces_batch_limit() {
+    use jsonrpsee::Methods;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use crate::{http_server_builder, MAX_BATCH_REQUESTS};
+
+    let server = http_server_builder(10, 1024 * 1024, tokio::runtime::Handle::current())
+        .build("127.0.0.1:0")
+        .await
+        .expect("bind http server");
+    let addr = server.local_addr().expect("local addr");
+
+    let mut module = jsonrpsee::RpcModule::new(());
+    module.register_method("test_ping", |_, _, _| "pong").unwrap();
+    let handle = server.start(Methods::from(module));
+
+    let send_batch = |count: usize| async move {
+        let items: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "test_ping",
+                    "params": []
+                })
+            })
+            .collect();
+        let body = serde_json::to_string(&items).unwrap();
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.expect("read");
+        resp
+    };
+
+    let ok_resp = send_batch(MAX_BATCH_REQUESTS as usize).await;
+    assert!(
+        ok_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 for batch at limit, got: {ok_resp}"
+    );
+    assert!(ok_resp.contains("pong"), "expected pong in body: {ok_resp}");
+
+    let err_resp = send_batch(MAX_BATCH_REQUESTS as usize + 1).await;
+    assert!(
+        err_resp.contains("batch") || err_resp.contains("-32010") || err_resp.contains("413"),
+        "expected batch limit rejection for >MAX_BATCH_REQUESTS, got: {err_resp}"
+    );
+
+    handle.stop().unwrap();
+    handle.stopped().await;
+}
+
+#[tokio::test]
+async fn ws_server_builder_enforces_max_connections() {
+    use std::time::Duration;
+
+    use jsonrpsee::Methods;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use crate::ws_server_builder;
+
+    let server = ws_server_builder(1, 1024 * 1024, tokio::runtime::Handle::current())
+        .build("127.0.0.1:0")
+        .await
+        .expect("bind ws server");
+    let addr = server.local_addr().expect("local addr");
+    let handle = server.start(Methods::new());
+
+    let ws_handshake = || async move {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("read timeout")
+            .expect("read");
+        let resp = String::from_utf8_lossy(&buf[..n]).into_owned();
+        (stream, resp)
+    };
+
+    let (first_stream, first_resp) = ws_handshake().await;
+    assert!(
+        first_resp.starts_with("HTTP/1.1 101"),
+        "expected first WS connection to succeed, got: {first_resp}"
+    );
+
+    let (_second_stream, second_resp) = ws_handshake().await;
+    assert!(
+        !second_resp.starts_with("HTTP/1.1 101"),
+        "expected second WS connection to be rejected at max_connections=1, got: {second_resp}"
+    );
+
+    drop(first_stream);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (_third_stream, third_resp) = ws_handshake().await;
+    assert!(
+        third_resp.starts_with("HTTP/1.1 101"),
+        "expected WS connection to succeed after first closed, got: {third_resp}"
+    );
+
+    handle.stop().unwrap();
+    handle.stopped().await;
+}
