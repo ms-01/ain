@@ -30,7 +30,7 @@ impl<'a> Deserialize<'a> for OracleIntervalSeconds {
     where
         D: serde::Deserializer<'a>,
     {
-        let s = String::deserialize(deserializer).unwrap();
+        let s = String::deserialize(deserializer)?;
         if s == *"900" {
             Ok(Self::FifteenMinutes)
         } else if s == *"3600" {

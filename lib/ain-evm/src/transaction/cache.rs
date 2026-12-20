@@ -85,7 +85,9 @@ impl Default for SignedTxCache {
 impl SignedTxCache {
     pub fn new(capacity: usize) -> Self {
         Self {
-            inner: spin::Mutex::new(LruCache::new(NonZeroUsize::new(capacity).unwrap())),
+            inner: spin::Mutex::new(LruCache::new(
+                NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN),
+            )),
         }
     }
 }
@@ -110,7 +112,23 @@ impl Default for TxValidationCache {
 impl TxValidationCache {
     pub fn new(capacity: usize) -> Self {
         Self {
-            stateless: spin::Mutex::new(LruCache::new(NonZeroUsize::new(capacity).unwrap())),
+            stateless: spin::Mutex::new(LruCache::new(
+                NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN),
+            )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_capacity_clamps_to_one() {
+        let signed_cache = SignedTxCache::new(0);
+        assert_eq!(signed_cache.inner.lock().cap().get(), 1);
+
+        let validation_cache = TxValidationCache::new(0);
+        assert_eq!(validation_cache.stateless.lock().cap().get(), 1);
     }
 }
