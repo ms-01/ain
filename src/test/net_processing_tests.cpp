@@ -12,6 +12,7 @@
 #include <chainparams.h>
 #include <consensus/merkle.h>
 #include <consensus/validation.h>
+#include <dfi/anchors.h>
 #include <dfi/masternodes.h>
 #include <miner.h>
 #include <net.h>
@@ -1857,6 +1858,100 @@ BOOST_FIXTURE_TEST_CASE(compact_block_hb_peer_rotation_and_inflight_timeout, Tes
     }
 
     SetMockTime(0);
+}
+
+BOOST_FIXTURE_TEST_CASE(verack_and_already_have_anchor_locks, TestChain100Setup) {
+    auto connman = std::make_unique<CConnmanTest>(0x4f4f, 0x4f4f);
+    CConnman::Options connOpts;
+    connOpts.nMaxConnections = 125;
+    connOpts.nMaxOutboundFullRelay = 8;
+    connOpts.nMaxOutboundBlockRelay = 2;
+    connOpts.nMaxFeeler = 1;
+    connOpts.nSendBufferMaxSize = 1 << 20;
+    connOpts.nReceiveFloodSize = 1 << 20;
+    connman->Init(connOpts);
+    auto peerLogic = std::make_unique<PeerLogicValidation>(connman.get(), nullptr, scheduler);
+    std::atomic<bool> interrupt{false};
+    const CNetMsgMaker protoMaker(PROTOCOL_VERSION);
+    bool updateConnTime = false;
+
+    // Seed one anchor auth and one anchor confirm under cs_main.
+    CAnchorAuthMessage authMsg;
+    authMsg.previousAnchor = uint256S("0x01");
+    authMsg.height = 10;
+    authMsg.blockHash = uint256S("0x02");
+    authMsg.nextTeam.insert(CKeyID(uint160(std::vector<unsigned char>(20, 0x03))));
+
+    CAnchorConfirmMessage confirmMsg;
+    confirmMsg.btcTxHash = uint256S("0x11");
+    confirmMsg.anchorHeight = 10;
+    confirmMsg.prevAnchorHeight = 0;
+    confirmMsg.rewardKeyID = CKeyID(uint160(std::vector<unsigned char>(20, 0x12)));
+
+    const uint256 authHash = authMsg.GetHash();
+    const uint256 confirmHash = confirmMsg.GetHash();
+    const uint256 missingAuthHash = uint256S("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const uint256 missingConfirmHash = uint256S("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(panchorauths->AddAuth(authMsg));
+        BOOST_REQUIRE(panchorAwaitingConfirms->Add(confirmMsg));
+    }
+
+    auto countSentInvs = [](CNode &node, const std::string &expectedCmd, uint32_t expectedType, const uint256 &expectedHash) {
+        size_t matches = 0;
+        LOCK(node.cs_vSend);
+        for (const auto &msg : node.vSendMsg) {
+            if (msg.command != expectedCmd) continue;
+            CDataStream stream(msg.data, SER_NETWORK, PROTOCOL_VERSION);
+            std::vector<CInv> invs;
+            stream >> invs;
+            for (const auto &inv : invs) {
+                if (inv.type == expectedType && inv.hash == expectedHash) {
+                    ++matches;
+                }
+            }
+        }
+        return matches;
+    };
+
+    const NodeId pid = 42230;
+    CAddress addr(MakePeerService(0x0a000401), NODE_NETWORK);
+    CNode peer(pid, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr, 0, 0, CAddress(), 0, "",
+               ConnectionType::OUTBOUND_FULL_RELAY);
+    peer.SetSendVersion(PROTOCOL_VERSION);
+    peer.nVersion = PROTOCOL_VERSION;
+    peer.nServices = ServiceFlags(NODE_NETWORK | NODE_WITNESS);
+    peerLogic->InitializeNode(&peer);
+
+    // 1. VERACK must announce existing anchor confirmations without tripping AssertLockHeld(cs_main).
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::VERACK));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    BOOST_CHECK(peer.fSuccessfullyConnected.load());
+    BOOST_CHECK_EQUAL(countSentInvs(peer, NetMsgType::INV, MSG_ANCHOR_CONFIRM, confirmHash), 1U);
+
+    // 2. INV handling calls AlreadyHave() for both MSG_ANCHOR_AUTH and MSG_ANCHOR_CONFIRM.
+    //    Known hashes must not emit GETDATA; unknown hashes must emit GETDATA.
+    const std::vector<CInv> invs = {
+        CInv(MSG_ANCHOR_AUTH, authHash),
+        CInv(MSG_ANCHOR_AUTH, missingAuthHash),
+        CInv(MSG_ANCHOR_CONFIRM, confirmHash),
+        CInv(MSG_ANCHOR_CONFIRM, missingConfirmHash),
+    };
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::INV, invs));
+    peerLogic->ProcessMessages(&peer, interrupt);
+
+    BOOST_CHECK_EQUAL(countSentInvs(peer, NetMsgType::GETDATA, MSG_ANCHOR_AUTH, authHash), 0U);
+    BOOST_CHECK_EQUAL(countSentInvs(peer, NetMsgType::GETDATA, MSG_ANCHOR_AUTH, missingAuthHash), 1U);
+    BOOST_CHECK_EQUAL(countSentInvs(peer, NetMsgType::GETDATA, MSG_ANCHOR_CONFIRM, confirmHash), 0U);
+    BOOST_CHECK_EQUAL(countSentInvs(peer, NetMsgType::GETDATA, MSG_ANCHOR_CONFIRM, missingConfirmHash), 1U);
+
+    peerLogic->FinalizeNode(pid, updateConnTime);
+    {
+        LOCK(cs_main);
+        panchorAwaitingConfirms->Clear();
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
