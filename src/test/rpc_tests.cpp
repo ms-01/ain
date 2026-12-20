@@ -1030,23 +1030,64 @@ BOOST_AUTO_TEST_CASE(rpc_request_server_client_and_cache)
         req.strMethod = "getblockcount";
         req.params = UniValue(UniValue::VARR);
 
-        // Mode None -> never hits
+        // Mode None -> Set() must not store entries
         cache.Init(RPCResultCache::RPCCacheMode::None);
         cache.Set(req, UniValue(10));
+        BOOST_CHECK_EQUAL(cache.Size(), 0U);
         BOOST_CHECK(!cache.TryGet(req).has_value());
 
-        // Mode Smart -> unlisted method misses
+        // Mode Smart -> unlisted method is neither stored nor returned
         cache.Init(RPCResultCache::RPCCacheMode::Smart);
+        cache.Set(req, UniValue(10));
+        BOOST_CHECK_EQUAL(cache.Size(), 0U);
         BOOST_CHECK(!cache.TryGet(req).has_value());
 
-        // Mode All -> hits until invalidated
+        // Mode All -> previous None/Smart writes must still miss; Set() stores and hits until invalidated
         cache.Init(RPCResultCache::RPCCacheMode::All);
+        BOOST_CHECK(!cache.TryGet(req).has_value());
+        cache.Set(req, UniValue(10));
+        BOOST_CHECK_EQUAL(cache.Size(), 1U);
         auto hit = cache.TryGet(req);
         BOOST_REQUIRE(hit.has_value());
         BOOST_CHECK_EQUAL(hit->getInt<int>(), 10);
 
         BOOST_CHECK(cache.InvalidateCaches(/*force=*/true));
+        BOOST_CHECK_EQUAL(cache.Size(), 0U);
         BOOST_CHECK(!cache.TryGet(req).has_value());
+
+        // Bounded LRU eviction
+        RPCResultCache bounded(2);
+        bounded.Init(RPCResultCache::RPCCacheMode::All);
+        JSONRPCRequest reqA, reqB, reqC;
+        reqA.strMethod = "a"; reqA.params = UniValue(UniValue::VARR);
+        reqB.strMethod = "b"; reqB.params = UniValue(UniValue::VARR);
+        reqC.strMethod = "c"; reqC.params = UniValue(UniValue::VARR);
+        bounded.Set(reqA, UniValue(1));
+        bounded.Set(reqB, UniValue(2));
+        BOOST_CHECK_EQUAL(bounded.Size(), 2U);
+        // Touch A so B becomes least-recently-used
+        BOOST_REQUIRE(bounded.TryGet(reqA).has_value());
+        bounded.Set(reqC, UniValue(3));
+        BOOST_CHECK_EQUAL(bounded.Size(), 2U);
+        BOOST_CHECK(bounded.TryGet(reqA).has_value());
+        BOOST_CHECK(!bounded.TryGet(reqB).has_value());
+        BOOST_CHECK(bounded.TryGet(reqC).has_value());
+
+        // MemoizedResultCache: mode None leak fix, LRU cap, and null/lock-order-safe active chain check
+        MemoizedResultCache memo(2);
+        memo.Init(RPCResultCache::RPCCacheMode::None);
+        memo.Set(reqA, CMemoizedResultValue{1, uint256{}, CGetBurnInfoResult{}});
+        BOOST_CHECK_EQUAL(memo.Size(), 0U);
+
+        memo.Init(RPCResultCache::RPCCacheMode::All);
+        BOOST_CHECK_EQUAL(memo.GetOrDefault(reqA).height, 0);
+
+        memo.Set(reqA, CMemoizedResultValue{10, uint256{}, CGetBurnInfoResult{}});
+        memo.Set(reqB, CMemoizedResultValue{20, uint256{}, CGetBurnInfoResult{}});
+        memo.Set(reqC, CMemoizedResultValue{30, uint256{}, CGetBurnInfoResult{}});
+        BOOST_CHECK_EQUAL(memo.Size(), 2U);
+        // Unknown block hash (LookupBlockIndex returns nullptr) must not crash and returns default
+        BOOST_CHECK_EQUAL(memo.GetOrDefault(reqC).height, 0);
 
         SetLastValidatedHeight(prevHeight + 1);
         BOOST_CHECK_EQUAL(GetLastValidatedHeight(), prevHeight + 1);
