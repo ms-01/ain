@@ -2079,6 +2079,68 @@ static inline bool SetHasKeys(const std::set<T>& set, const Tk& key, const Args&
 // outpoint (needed for the utxo index) + nHeight + fCoinBase
 static constexpr size_t PER_UTXO_OVERHEAD = sizeof(COutPoint) + sizeof(uint32_t) + sizeof(bool);
 
+static bool SafeAddMoney(CAmount& total, CAmount value)
+{
+    if (!MoneyRange(total) || !MoneyRange(value) || value > MAX_MONEY - total) {
+        return false;
+    }
+    total += value;
+    return true;
+}
+
+bool CalculateBlockStatsTxDfi(const CTransaction& tx, const CTxUndo* txundo, bool loop_outputs, bool loop_inputs, CAmount& tx_total_out, CAmount& txfee, int64_t& utxo_size_inc, std::string& err)
+{
+    tx_total_out = 0;
+    txfee = 0;
+
+    if (loop_outputs) {
+        auto mintingOutputsStart = ~0u;
+        if (auto accountToUtxos = GetIf<CAccountToUtxosMessage>(tx, CustomTxType::AccountToUtxos)) {
+            mintingOutputsStart = accountToUtxos->mintingOutputsStart;
+        }
+        for (size_t out_idx = 0; out_idx < tx.vout.size(); ++out_idx) {
+            const auto& out = tx.vout[out_idx];
+            if (out_idx < mintingOutputsStart && out.nTokenId == DCT_ID{0}) {
+                if (!SafeAddMoney(tx_total_out, out.nValue)) {
+                    err = strprintf("Transaction output amount out of range for tx %s", tx.GetHash().GetHex());
+                    return false;
+                }
+            }
+            utxo_size_inc += GetSerializeSize(out, PROTOCOL_VERSION) + PER_UTXO_OVERHEAD;
+        }
+    }
+
+    if (loop_inputs && !tx.IsCoinBase()) {
+        if (!txundo) {
+            err = strprintf("Missing undo data for tx %s", tx.GetHash().GetHex());
+            return false;
+        }
+        CAmount tx_total_in = 0;
+        for (const Coin& coin : txundo->vprevout) {
+            const CTxOut& prevoutput = coin.out;
+            if (prevoutput.nTokenId == DCT_ID{0}) {
+                if (!SafeAddMoney(tx_total_in, prevoutput.nValue)) {
+                    err = strprintf("Transaction input amount out of range for tx %s", tx.GetHash().GetHex());
+                    return false;
+                }
+            }
+            utxo_size_inc -= GetSerializeSize(prevoutput, PROTOCOL_VERSION) + PER_UTXO_OVERHEAD;
+        }
+
+        if (tx_total_in < tx_total_out) {
+            err = strprintf("Transaction fee out of range for tx %s", tx.GetHash().GetHex());
+            return false;
+        }
+        txfee = tx_total_in - tx_total_out;
+        if (!MoneyRange(txfee)) {
+            err = strprintf("Transaction fee out of range for tx %s", tx.GetHash().GetHex());
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static UniValue getblockstats(const JSONRPCRequest& request)
 {
     RPCHelpMan{"getblockstats",
@@ -2214,17 +2276,12 @@ static UniValue getblockstats(const JSONRPCRequest& request)
         outputs += tx->vout.size();
 
         CAmount tx_total_out = 0;
-        if (loop_outputs) {
-            auto mintingOutputsStart = ~0u;
-            if (auto accountToUtxos = GetIf<CAccountToUtxosMessage>(*tx, CustomTxType::AccountToUtxos)) {
-                mintingOutputsStart = accountToUtxos->mintingOutputsStart;
-            }
-            for (size_t i = 0; i < tx->vout.size(); ++i) {
-                const auto& out = tx->vout[i];
-                if (i < mintingOutputsStart) {
-                    tx_total_out += out.nValue;
-                }
-                utxo_size_inc += GetSerializeSize(out, PROTOCOL_VERSION) + PER_UTXO_OVERHEAD;
+        CAmount txfee = 0;
+        if (loop_outputs || (loop_inputs && !tx->IsCoinBase())) {
+            std::string err;
+            const CTxUndo* txundo = (loop_inputs && !tx->IsCoinBase()) ? &blockUndo.vtxundo.at(i - 1) : nullptr;
+            if (!CalculateBlockStatsTxDfi(*tx, txundo, loop_outputs, loop_inputs && !tx->IsCoinBase(), tx_total_out, txfee, utxo_size_inc, err)) {
+                throw JSONRPCError(RPC_MISC_ERROR, err);
             }
         }
 
@@ -2260,17 +2317,6 @@ static UniValue getblockstats(const JSONRPCRequest& request)
         }
 
         if (loop_inputs) {
-            CAmount tx_total_in = 0;
-            const auto& txundo = blockUndo.vtxundo.at(i - 1);
-            for (const Coin& coin: txundo.vprevout) {
-                const CTxOut& prevoutput = coin.out;
-
-                tx_total_in += prevoutput.nValue;
-                utxo_size_inc -= GetSerializeSize(prevoutput, PROTOCOL_VERSION) + PER_UTXO_OVERHEAD;
-            }
-
-            CAmount txfee = tx_total_in - tx_total_out;
-            assert(MoneyRange(txfee));
             if (do_medianfee) {
                 fee_array.push_back(txfee);
             }
