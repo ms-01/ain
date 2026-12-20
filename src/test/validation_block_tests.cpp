@@ -393,8 +393,27 @@ BOOST_AUTO_TEST_CASE(mainnet_df25_height_alignment)
     BOOST_CHECK_EQUAL(consensus.DF25Height, 6564035);
     BOOST_CHECK_EQUAL(consensus.DF25Height, consensus.nBalanceOverflowHeight);
     BOOST_CHECK_EQUAL(consensus.DF25Height, consensus.nMNVersionGateHeight);
+    BOOST_CHECK_EQUAL(consensus.nMNVersionGateMinTime, 1799755200);
     BOOST_CHECK(!Consensus::IsDF25Active(6564034, consensus));
     BOOST_CHECK(Consensus::IsDF25Active(6564035, consensus));
+
+    const int32_t validVersion = 0x20000000 | Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW;
+    std::string rejectReason;
+    std::string debugMessage;
+
+    // Below gate height: timestamp before restart window is still accepted.
+    BOOST_CHECK(CheckMNVersionGate(0x20000000, 1799755199, 6564034, consensus, &rejectReason, &debugMessage));
+
+    // At gate height: timestamp strictly before 2027-01-12 12:00:00 UTC is rejected.
+    rejectReason.clear();
+    debugMessage.clear();
+    BOOST_CHECK(!CheckMNVersionGate(validVersion, 1799755199, 6564035, consensus, &rejectReason, &debugMessage));
+    BOOST_CHECK_EQUAL(rejectReason, "time-before-restart");
+
+    // At gate height: timestamp at 2027-01-12 12:00:00 UTC is accepted.
+    rejectReason.clear();
+    debugMessage.clear();
+    BOOST_CHECK(CheckMNVersionGate(validVersion, 1799755200, 6564035, consensus, &rejectReason, &debugMessage));
 }
 
 namespace {

@@ -156,11 +156,9 @@ public:
         // This is a consensus constant: it must be identical on every node.
         consensus.nBalanceOverflowHeight = 6564035;
         consensus.nMNVersionGateHeight = 6564035;
-        // RELEASE BLOCKER: update this to the final agreed Mainnet restart time
-        // (Unix seconds, UTC) before tagging final v4.2.7.
-        // Set to 2026-12-04 14:15:00 UTC for v4.2.7-beta3 rehearsal testing so
-        // the pre-restart time gap since 3 Nov is closed immediately.
-        consensus.nMNVersionGateMinTime = 1796393700;
+        // Coordinated Mainnet restart time: 2027-01-12 12:00:00 UTC (13:00 CET).
+        // Blocks at or above nMNVersionGateHeight with an earlier timestamp are rejected.
+        consensus.nMNVersionGateMinTime = 1799755200;
 
         consensus.pos.diffLimit = uint256S("00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
 //        consensus.pos.nTargetTimespan = 14 * 24 * 60 * 60; // two weeks
