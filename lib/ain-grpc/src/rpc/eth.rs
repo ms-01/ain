@@ -31,7 +31,9 @@ use crate::{
     utils::{format_h256, format_u256, try_get_reverted_error_or_default},
 };
 
-use super::common::{committed_block_number, pending_transactions, resolve_block};
+use super::common::{
+    cap_rpc_gas_limit, committed_block_number, pending_transactions, resolve_block,
+};
 
 #[rpc(server, client, namespace = "eth")]
 pub trait MetachainRPC {
@@ -312,8 +314,7 @@ impl MetachainRPCServer for MetachainRPCModule {
 
         // Get gas
         let block_gas_limit = ain_cpp_imports::get_attribute_values(None).block_gas_limit;
-        let gas_limit = u64::try_from(call.gas.unwrap_or(U256::from(block_gas_limit)))
-            .map_err(to_custom_err)?;
+        let gas_limit = cap_rpc_gas_limit(call.gas, block_gas_limit)?;
 
         // The `pending` selector resolves explicitly to the latest committed
         // block: the node cannot compute a faithful pending state, the mempool
@@ -840,8 +841,7 @@ impl MetachainRPCServer for MetachainRPCModule {
         let overlay = state_overrides.map(override_to_overlay);
 
         let block_gas_limit = ain_cpp_imports::get_attribute_values(None).block_gas_limit;
-        let call_gas = u64::try_from(call.gas.unwrap_or(U256::from(block_gas_limit)))
-            .map_err(to_custom_err)?;
+        let call_gas = cap_rpc_gas_limit(call.gas, block_gas_limit)?;
 
         // Determine the highest gas limit can be used during the estimation.
         let mut hi = block_gas_limit;
@@ -1043,8 +1043,7 @@ impl MetachainRPCServer for MetachainRPCModule {
 
         // Get gas
         let block_gas_limit = ain_cpp_imports::get_attribute_values(None).block_gas_limit;
-        let gas_limit = u64::try_from(call.gas.unwrap_or(U256::from(block_gas_limit)))
-            .map_err(to_custom_err)?;
+        let gas_limit = cap_rpc_gas_limit(call.gas, block_gas_limit)?;
 
         // The `pending` selector resolves explicitly to the latest committed
         // block: the node cannot compute a faithful pending state, the mempool
