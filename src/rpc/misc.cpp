@@ -585,11 +585,11 @@ static UniValue setinterruptblock(const JSONRPCRequest& request)
     RPCTypeCheck(request.params, {UniValue::VNUM});
 
     int height = request.params[0].getInt<int>();
-    auto previousInterruptHeight = fInterruptBlockHeight;
-
-    uint64_t currentHeight;
+    int previousInterruptHeight;
+    int currentHeight;
     {
         LOCK(cs_main);
+        previousInterruptHeight = fInterruptBlockHeight;
         currentHeight = ::ChainActive().Height();
         fInterruptBlockHeight = height;
         fInterrupt = true;
@@ -599,11 +599,15 @@ static UniValue setinterruptblock(const JSONRPCRequest& request)
     // Checks if node has already hit the previous interrupt height.
     // If true, resets the invalid blocks to prevent node from being stuck as
     // the blocks above would be considered invalid by the previous interrupt height
-    if (currentHeight + 1 == previousInterruptHeight) {
+    if (currentHeight >= 0 && previousInterruptHeight > 0 && currentHeight == previousInterruptHeight - 1) {
         {
             LOCK(cs_main);
 
-            const auto hash = ::ChainActive().Tip()->GetBlockHash();
+            const CBlockIndex* tip = ::ChainActive().Tip();
+            if (!tip) {
+                return NullUniValue;
+            }
+            const auto hash = tip->GetBlockHash();
             CBlockIndex* pblockindex = LookupBlockIndex(hash);
             if (!pblockindex) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");

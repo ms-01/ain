@@ -26,6 +26,7 @@
 #include <test/setup_common.h>
 #include <tinyformat.h>
 #include <util/time.h>
+#include <validation.h>
 #ifdef ENABLE_WALLET
 #include <wallet/wallet.h>
 #endif
@@ -1773,5 +1774,74 @@ BOOST_AUTO_TEST_CASE(rpc_getblockstats_dfi_fee_accounting)
         BOOST_CHECK(!err.empty());
     }
 }
+
+BOOST_AUTO_TEST_CASE(rpc_setinterruptblock_empty_chain)
+{
+    struct InterruptAndChainGuard {
+        bool prevInterrupt;
+        int prevHeight;
+        CBlockIndex* prevTip;
+        InterruptAndChainGuard()
+        {
+            LOCK(cs_main);
+            prevInterrupt = fInterrupt;
+            prevHeight = fInterruptBlockHeight;
+            prevTip = ::ChainActive().Tip();
+        }
+        ~InterruptAndChainGuard()
+        {
+            LOCK(cs_main);
+            ::ChainActive().SetTip(prevTip);
+            fInterrupt = prevInterrupt;
+            fInterruptBlockHeight = prevHeight;
+        }
+    };
+
+    InterruptAndChainGuard guard;
+    {
+        LOCK(cs_main);
+        ::ChainActive().SetTip(nullptr);
+        BOOST_REQUIRE_EQUAL(::ChainActive().Height(), -1);
+        BOOST_REQUIRE(::ChainActive().Tip() == nullptr);
+        fInterrupt = false;
+        fInterruptBlockHeight = 0;
+    }
+
+    const UniValue res = CallRPCRaw("setinterruptblock", MakeParams({UniValue(10)}));
+    BOOST_CHECK(res.isNull());
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(fInterrupt);
+        BOOST_CHECK_EQUAL(fInterruptBlockHeight, 10);
+    }
+
+    // Negative height remains valid in setinterruptblock to disable interruption.
+    const UniValue resDisable = CallRPCRaw("setinterruptblock", MakeParams({UniValue(-1)}));
+    BOOST_CHECK(resDisable.isNull());
+    {
+        LOCK(cs_main);
+        BOOST_CHECK(fInterrupt);
+        BOOST_CHECK_EQUAL(fInterruptBlockHeight, -1);
+    }
+}
+
+#ifdef ENABLE_WALLET
+BOOST_FIXTURE_TEST_CASE(rpc_govheight_rejects_negative_height, TestChain100Setup)
+{
+    ScopedRpcInterfaces scopedInterfaces;
+    ScopedMockWallet scopedWallet(scopedInterfaces.interfaces.chain.get());
+
+    // Ensure chain is not considered to be in Initial Block Download.
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(!::ChainstateActive().IsInitialBlockDownload());
+    }
+
+    CheckRPCThrowsCode("setgovheight", MakeParams({UniValue(UniValue::VOBJ), UniValue(-1)}), RPC_INVALID_PARAMETER);
+    CheckRPCThrowsCode("setgovheight", MakeParams({UniValue(UniValue::VOBJ), UniValue(-100)}), RPC_INVALID_PARAMETER);
+    CheckRPCThrowsCode("unsetgovheight", MakeParams({UniValue(UniValue::VOBJ), UniValue(-1)}), RPC_INVALID_PARAMETER);
+    CheckRPCThrowsCode("unsetgovheight", MakeParams({UniValue(UniValue::VOBJ), UniValue(-100)}), RPC_INVALID_PARAMETER);
+}
+#endif
 
 BOOST_AUTO_TEST_SUITE_END()

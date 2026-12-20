@@ -819,6 +819,12 @@ UniValue setgovheight(const JSONRPCRequest &request) {
 
     RPCTypeCheck(request.params, {UniValue::VOBJ, UniValue::VNUM, UniValue::VARR}, true);
 
+    const int height = request.params[1].getInt<int>();
+    if (height < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Height must be non-negative");
+    }
+    const uint32_t startHeight = static_cast<uint32_t>(height);
+
     auto [view, accountView, vaultView] = GetSnapshots();
 
     CDataStream varStream(SER_NETWORK, PROTOCOL_VERSION);
@@ -837,8 +843,6 @@ UniValue setgovheight(const JSONRPCRequest &request) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, res.msg);
     }
     varStream << name << *gv;
-
-    const uint32_t startHeight = request.params[1].getInt<int>();
 
     CDataStream metadata(DfTxMarker, SER_NETWORK, PROTOCOL_VERSION);
     metadata << static_cast<unsigned char>(CustomTxType::SetGovVariableHeight) << varStream << startHeight;
@@ -926,6 +930,12 @@ UniValue unsetgovheight(const JSONRPCRequest &request) {
 
     RPCTypeCheck(request.params, {UniValue::VOBJ, UniValue::VNUM, UniValue::VARR}, true);
 
+    const int height = request.params[1].getInt<int>();
+    if (height < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Height must be non-negative");
+    }
+    const uint32_t unsetHeight = static_cast<uint32_t>(height);
+
     CGovView::UnsetGovVars govs;
     for (const std::string &name : request.params[0].getKeys()) {
         if (auto gv = GovVariable::Create(name); !gv) {
@@ -939,8 +949,6 @@ UniValue unsetgovheight(const JSONRPCRequest &request) {
             }
         }
     }
-
-    const uint32_t unsetHeight = request.params[1].getInt<int>();
 
     CGovernanceUnsetHeightMessage unsetGovMsg{govs, unsetHeight};
 
