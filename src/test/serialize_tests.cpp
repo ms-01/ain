@@ -379,4 +379,28 @@ BOOST_AUTO_TEST_CASE(class_methods)
     BOOST_CHECK(methodtest3 == methodtest4);
 }
 
+BOOST_AUTO_TEST_CASE(string_unserialize_chunked)
+{
+    // Truncated stream declaring MAX_DESER_SIZE must throw without allocating 128 MiB in one shot.
+    CDataStream truncated(SER_DISK, PROTOCOL_VERSION);
+    WriteCompactSize(truncated, MAX_DESER_SIZE);
+    std::string out("stale");
+    BOOST_CHECK_THROW(truncated >> out, std::ios_base::failure);
+    BOOST_CHECK_LE(out.size(), 5000000U);
+
+    // Multi-chunk round-trip (> 5,000,000 bytes) must preserve all data.
+    const size_t large_size = 5000000U + 1024U;
+    std::string input(large_size, 'x');
+    input[0] = 'a';
+    input[5000000U] = 'b';
+    input[large_size - 1] = 'z';
+
+    CDataStream roundtrip(SER_DISK, PROTOCOL_VERSION);
+    roundtrip << input;
+    std::string decoded;
+    roundtrip >> decoded;
+    BOOST_CHECK_EQUAL(decoded.size(), input.size());
+    BOOST_CHECK(decoded == input);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

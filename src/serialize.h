@@ -663,10 +663,17 @@ void Serialize(Stream& os, const std::basic_string<C>& str)
 template<typename Stream, typename C>
 void Unserialize(Stream& is, std::basic_string<C>& str)
 {
+    // Limit size per read so bogus size value won't cause out of memory
+    str.clear();
     unsigned int nSize = ReadCompactSize(is);
-    str.resize(nSize);
-    if (nSize != 0)
-        is.read((char*)str.data(), nSize * sizeof(C));
+    unsigned int i = 0;
+    while (i < nSize)
+    {
+        unsigned int blk = std::min(nSize - i, (unsigned int)(1 + 4999999 / sizeof(C)));
+        str.resize(i + blk);
+        is.read((char*)&str[i], blk * sizeof(C));
+        i += blk;
+    }
 }
 
 
