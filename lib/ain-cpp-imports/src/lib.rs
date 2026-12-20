@@ -410,9 +410,9 @@ pub fn get_state_input_json() -> Option<String> {
 }
 
 /// Returns current DVM block height and highest DVM block header seen
-pub fn get_sync_status() -> Result<(i32, i32), Box<dyn Error>> {
+pub fn get_sync_status() -> Result<(i64, i64), Box<dyn Error>> {
     let [current_block, highest_block] = ffi::getEthSyncStatus();
-    Ok((current_block as i32, highest_block as i32))
+    Ok((current_block, highest_block))
 }
 
 /// Retrieves attribute values.

@@ -26,7 +26,7 @@ use crate::{
     filters::{GetFilterChangesResult, NewFilterRequest},
     logs::{GetLogsRequest, LogResult},
     receipt::ReceiptResult,
-    sync::{SyncInfo, SyncState},
+    sync::{compute_highest_block, SyncInfo, SyncState},
     transaction_request::{TransactionMessage, TransactionRequest},
     utils::{format_h256, format_u256, try_get_reverted_error_or_default},
 };
@@ -1117,11 +1117,11 @@ impl MetachainRPCServer for MetachainRPCModule {
         let (current_native_height, highest_native_block) =
             ain_cpp_imports::get_sync_status().map_err(RPCError::Error)?;
 
-        if current_native_height == -1 {
+        if current_native_height < 0 {
             return Err(to_custom_err("Block index not available"));
         }
 
-        match current_native_height != highest_native_block {
+        match current_native_height < highest_native_block {
             true => {
                 let current_block = self
                     .handler
@@ -1133,7 +1133,11 @@ impl MetachainRPCServer for MetachainRPCModule {
 
                 let starting_block = self.handler.block.get_starting_block_number();
 
-                let highest_block = current_block + (highest_native_block - current_native_height); // safe since current height cannot be higher than seen height
+                let highest_block = compute_highest_block(
+                    current_block,
+                    current_native_height,
+                    highest_native_block,
+                );
                 trace!(target:"rpc", "Highest native: {highest_native_block}\nCurrent native: {current_native_height}\nCurrent ETH: {current_block}\nHighest ETH: {highest_block}");
 
                 Ok(SyncState::Syncing(SyncInfo {
