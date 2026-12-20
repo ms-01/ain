@@ -100,4 +100,14 @@ CScript CreateScriptForHTLC(const JSONRPCRequest &request, uint32_t &blocks, std
 CPubKey PublickeyFromString(const std::string &pubkey);
 std::optional<FutureSwapHeightInfo> GetFuturesBlock(const uint32_t typeId, CCustomCSView &mnview);
 std::string CTransferDomainToString(const VMDomain domain);
+size_t GetMaxRPCPaginationLimit();
+uint64_t ParseRPCPaginationLimitInternal(const UniValue &val, uint64_t defaultLimit, uint64_t typeMax, bool zeroMeansMax);
+template <typename T = size_t>
+T ParseRPCPaginationLimit(const UniValue &val, T defaultLimit, bool zeroMeansMax = true) {
+    return static_cast<T>(ParseRPCPaginationLimitInternal(
+        val,
+        static_cast<uint64_t>(defaultLimit),
+        static_cast<uint64_t>(std::numeric_limits<T>::max()),
+        zeroMeansMax));
+}
 #endif  // DEFI_DFI_MN_RPC_H

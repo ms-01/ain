@@ -19,6 +19,7 @@
 #include <univalue.h>
 
 static const unsigned int DEFAULT_RPC_SERIALIZE_VERSION = 1;
+static constexpr int64_t DEFAULT_RPC_MAX_PAGINATION_LIMIT = 1000000;
 
 class CRPCCommand;
 

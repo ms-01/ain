@@ -239,14 +239,14 @@ UniValue listpoolpairs(const JSONRPCRequest &request) {
     }
 
     // parse pagination
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     DCT_ID start{0};
     bool including_start = true;
     {
         if (request.params.size() > 0) {
             UniValue paginationObj = request.params[0].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -258,9 +258,6 @@ UniValue listpoolpairs(const JSONRPCRequest &request) {
             if (!including_start) {
                 ++start.v;
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 
@@ -1358,14 +1355,14 @@ UniValue listpoolshares(const JSONRPCRequest &request) {
     auto pwallet = GetWallet(request);
 
     // parse pagination
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     DCT_ID start{0};
     bool including_start = true;
     {
         if (request.params.size() > 0) {
             UniValue paginationObj = request.params[0].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -1377,9 +1374,6 @@ UniValue listpoolshares(const JSONRPCRequest &request) {
             if (!including_start) {
                 ++start.v;
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 

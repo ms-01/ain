@@ -558,14 +558,14 @@ UniValue listmasternodes(const JSONRPCRequest &request) {
         verbose = request.params[1].get_bool();
     }
     // parse pagination
-    size_t limit = 1000000;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 1000000);
     uint256 start = {};
     bool including_start = true;
     {
         if (request.params.size() > 0) {
             UniValue paginationObj = request.params[0].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -574,9 +574,6 @@ UniValue listmasternodes(const JSONRPCRequest &request) {
             if (!paginationObj["including_start"].isNull()) {
                 including_start = paginationObj["including_start"].isTrue();
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 

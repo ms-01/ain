@@ -848,7 +848,7 @@ UniValue listgovproposalvotes(const JSONRPCRequest &request) {
     bool latestOnly = true;
     bool validOnly = true;
 
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     size_t start = 0;
     bool including_start = true;
 
@@ -877,7 +877,7 @@ UniValue listgovproposalvotes(const JSONRPCRequest &request) {
         if (!optionsObj["pagination"].isNull()) {
             UniValue paginationObj = optionsObj["pagination"].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -897,10 +897,6 @@ UniValue listgovproposalvotes(const JSONRPCRequest &request) {
 
         if (!optionsObj["valid"].isNull()) {
             validOnly = optionsObj["valid"].isTrue();
-        }
-
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     } else {
         if (!request.params.empty() && request.params[0].isStr()) {
@@ -928,7 +924,7 @@ UniValue listgovproposalvotes(const JSONRPCRequest &request) {
         if (request.params.size() > 3) {
             UniValue paginationObj = request.params[3].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -948,10 +944,6 @@ UniValue listgovproposalvotes(const JSONRPCRequest &request) {
 
         if (request.params.size() > 5) {
             validOnly = request.params[5].isTrue();
-        }
-
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 
@@ -1238,7 +1230,7 @@ UniValue listgovproposals(const JSONRPCRequest &request) {
 
     uint8_t type{0}, status{0};
     int cycle{0};
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     CProposalId start = {};
     bool including_start = true;
 
@@ -1278,7 +1270,7 @@ UniValue listgovproposals(const JSONRPCRequest &request) {
         if (!optionsObj["pagination"].isNull()) {
             auto paginationObj = optionsObj["pagination"].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -1324,7 +1316,7 @@ UniValue listgovproposals(const JSONRPCRequest &request) {
         if (request.params.size() > 3) {
             auto paginationObj = request.params[3].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -1334,10 +1326,6 @@ UniValue listgovproposals(const JSONRPCRequest &request) {
                 including_start = paginationObj["including_start"].isTrue();
             }
         }
-    }
-
-    if (limit == 0) {
-        limit = std::numeric_limits<decltype(limit)>::max();
     }
 
     UniValue ret{UniValue::VARR};

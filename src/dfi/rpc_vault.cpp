@@ -593,14 +593,14 @@ UniValue listvaults(const JSONRPCRequest &request) {
     }
 
     // parse pagination
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     CVaultId start = {};
     bool including_start = true;
     {
         if (request.params.size() > 1) {
             UniValue paginationObj = request.params[1].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -609,9 +609,6 @@ UniValue listvaults(const JSONRPCRequest &request) {
             if (!paginationObj["including_start"].isNull()) {
                 including_start = paginationObj["including_start"].isTrue();
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 
@@ -1212,14 +1209,14 @@ UniValue listauctions(const JSONRPCRequest &request) {
 
     // parse pagination
     CVaultId vaultId;
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     uint32_t height = 0;
     bool including_start = true;
     {
         if (request.params.size() > 0) {
             UniValue paginationObj = request.params[0].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 UniValue startObj = paginationObj["start"].get_obj();
@@ -1234,9 +1231,6 @@ UniValue listauctions(const JSONRPCRequest &request) {
             if (!paginationObj["including_start"].isNull()) {
                 including_start = paginationObj["including_start"].isTrue();
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 
@@ -1325,7 +1319,7 @@ UniValue listauctionhistory(const JSONRPCRequest &request) {
     }
 
     // parse pagination
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     AuctionHistoryKey start = {~0u};
     {
         if (request.params.size() > 1) {
@@ -1340,11 +1334,8 @@ UniValue listauctionhistory(const JSONRPCRequest &request) {
                 start.blockHeight = paginationObj["maxBlockHeight"].getInt<int64_t>();
             }
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 
@@ -1555,7 +1546,7 @@ UniValue listvaulthistory(const JSONRPCRequest &request) {
     uint32_t maxBlockHeight = std::numeric_limits<uint32_t>::max();
     uint32_t depth = maxBlockHeight;
     std::string tokenFilter;
-    uint32_t limit = 100;
+    uint32_t limit = ParseRPCPaginationLimit<uint32_t>(UniValue{}, 100);
     auto txType = CustomTxType::None;
     bool txTypeSearch{false};
 
@@ -1594,11 +1585,7 @@ UniValue listvaulthistory(const JSONRPCRequest &request) {
         }
 
         if (!optionsObj["limit"].isNull()) {
-            limit = (uint32_t)optionsObj["limit"].getInt<int64_t>();
-        }
-
-        if (limit == 0) {
-            limit = std::numeric_limits<uint32_t>::max();
+            limit = ParseRPCPaginationLimit<uint32_t>(optionsObj["limit"], limit);
         }
     }
 
