@@ -55,8 +55,8 @@ void CVMDomainGraphView::ForEachVMDomainTxEdges(
         std::make_pair(static_cast<uint8_t>(start.first), start.second));
 }
 
-CScopedTemplate::CScopedTemplate(BlockTemplateWrapper &evmTemplate)
-    : evmTemplate(evmTemplate) {}
+CScopedTemplate::CScopedTemplate(rust::Box<BlockTemplateWrapper> evmTemplate)
+    : evmTemplate(std::move(evmTemplate)) {}
 
 std::shared_ptr<CScopedTemplate> CScopedTemplate::Create(const uint64_t dvmBlockNumber,
                                                          const std::string minerAddress,
@@ -64,18 +64,14 @@ std::shared_ptr<CScopedTemplate> CScopedTemplate::Create(const uint64_t dvmBlock
                                                          const uint64_t timestamp,
                                                          const std::size_t mnview_ptr) {
     CrossBoundaryResult result;
-    BlockTemplateWrapper &evmTemplate =
+    rust::Box<BlockTemplateWrapper> evmTemplate =
         evm_try_unsafe_create_template(result, dvmBlockNumber, minerAddress, difficulty, timestamp, mnview_ptr);
     if (result.ok) {
-        return std::shared_ptr<CScopedTemplate>(new CScopedTemplate(evmTemplate));
+        return std::shared_ptr<CScopedTemplate>(new CScopedTemplate(std::move(evmTemplate)));
     }
     return nullptr;
 }
 
-CScopedTemplate::~CScopedTemplate() {
-    XResultStatusLogged(evm_try_unsafe_remove_template(result, evmTemplate));
-}
-
-BlockTemplateWrapper &CScopedTemplate::GetTemplate() const {
-    return evmTemplate;
+BlockTemplateWrapper &CScopedTemplate::GetTemplate() {
+    return *evmTemplate;
 }

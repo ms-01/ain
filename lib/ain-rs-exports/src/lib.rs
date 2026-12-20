@@ -191,12 +191,7 @@ pub mod ffi {
             difficulty: u32,
             timestamp: u64,
             mnview_ptr: usize,
-        ) -> &'static mut BlockTemplateWrapper;
-
-        fn evm_try_unsafe_remove_template(
-            result: &mut CrossBoundaryResult,
-            block_template: &mut BlockTemplateWrapper,
-        );
+        ) -> Box<BlockTemplateWrapper>;
 
         fn evm_try_disconnect_latest_block(result: &mut CrossBoundaryResult);
 

@@ -9,9 +9,11 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -460,6 +462,26 @@ BOOST_AUTO_TEST_CASE(evm_scoped_template_create_fails_for_invalid_miner_address)
     // reach getAttributeValues() with a null CCustomCSView and crash the test binary.
     const auto scoped = CScopedTemplate::Create(0, "not-an-address", 0, 0, 0);
     BOOST_CHECK(scoped == nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(evm_scoped_template_create_invalid_address_concurrent)
+{
+    // Exercise the owned rust::Box<BlockTemplateWrapper> error return and drop path concurrently.
+    std::vector<std::thread> threads;
+    std::atomic<int> failures{0};
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&failures]() {
+            for (int j = 0; j < 16; ++j) {
+                if (CScopedTemplate::Create(0, "not-an-address", 0, 0, 0) != nullptr) {
+                    ++failures;
+                }
+            }
+        });
+    }
+    for (auto &t : threads) {
+        t.join();
+    }
+    BOOST_CHECK_EQUAL(failures.load(), 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

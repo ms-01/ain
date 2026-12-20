@@ -56,9 +56,9 @@ public:
 };
 
 class CScopedTemplate {
-    explicit CScopedTemplate(BlockTemplateWrapper &blockTemplate);
+    explicit CScopedTemplate(rust::Box<BlockTemplateWrapper> blockTemplate);
 
-    BlockTemplateWrapper &evmTemplate;
+    rust::Box<BlockTemplateWrapper> evmTemplate;
 
 public:
     static std::shared_ptr<CScopedTemplate> Create(const uint64_t dvmBlockNumber,
@@ -66,9 +66,9 @@ public:
                                                    unsigned int difficulty,
                                                    const uint64_t timestamp,
                                                    const std::size_t mnview_ptr);
-    ~CScopedTemplate();
+    ~CScopedTemplate() = default;
 
-    BlockTemplateWrapper &GetTemplate() const;
+    BlockTemplateWrapper &GetTemplate();
 };
 
 #endif  // DEFI_DFI_EVM_H
