@@ -140,6 +140,8 @@ impl TracerService {
         let mut backend = self
             .get_backend_from_block(Some(block_number), Some(caller), Some(gas_price), overlay)
             .map_err(|e| format_err!("Could not restore backend {}", e))?;
+        let block_gas_limit = u64::try_from(backend.vicinity.block_gas_limit).unwrap_or(u64::MAX);
+        let gas_limit = gas_limit.min(block_gas_limit);
         let ctx = ExecutorContext {
             caller,
             to,
@@ -220,6 +222,8 @@ impl TracerService {
         let mut backend = self
             .get_backend_from_block(Some(block_number), Some(caller), Some(gas_price), None)
             .map_err(|e| format_err!("Could not restore backend {}", e))?;
+        let block_gas_limit = u64::try_from(backend.vicinity.block_gas_limit).unwrap_or(u64::MAX);
+        let gas_limit = gas_limit.min(block_gas_limit);
         let ctx = ExecutorContext {
             caller,
             to,

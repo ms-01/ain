@@ -12,7 +12,10 @@ use ethereum::{Block, BlockAny, PartialHeader};
 use ethereum_types::U256;
 use jsonrpsee::core::RpcResult;
 
-use crate::{block::BlockNumber, errors::RPCError};
+use crate::{
+    block::BlockNumber,
+    errors::{to_custom_err, RPCError},
+};
 
 /// The mempool entry type of a raw EVM transaction (`SystemTxType::EVMTx`).
 ///
@@ -269,6 +272,17 @@ pub fn build_pending_block(latest: &BlockAny, transactions: &[SignedTx]) -> Bloc
             .collect(),
         Vec::new(),
     )
+}
+
+/// Resolves the effective gas limit for read-only EVM RPC calls, capping
+/// caller-supplied values at `block_gas_limit`.
+///
+/// Values exceeding `u64::MAX` still return a conversion error so malformed
+/// inputs are rejected rather than silently truncated.
+pub fn cap_rpc_gas_limit(call_gas: Option<U256>, block_gas_limit: u64) -> RpcResult<u64> {
+    let requested =
+        u64::try_from(call_gas.unwrap_or(U256::from(block_gas_limit))).map_err(to_custom_err)?;
+    Ok(requested.min(block_gas_limit))
 }
 
 /// The current wall clock time in seconds since the Unix epoch.
@@ -601,5 +615,26 @@ mod tests {
             })
         )
         .is_err());
+    }
+
+    #[test]
+    fn cap_rpc_gas_limit_clamps_high_values_and_rejects_u64_overflow() {
+        const CAP: u64 = 30_000_000;
+
+        assert_eq!(cap_rpc_gas_limit(None, CAP).unwrap(), CAP);
+        assert_eq!(
+            cap_rpc_gas_limit(Some(U256::from(21_000u64)), CAP).unwrap(),
+            21_000
+        );
+        assert_eq!(cap_rpc_gas_limit(Some(U256::from(CAP)), CAP).unwrap(), CAP);
+        assert_eq!(
+            cap_rpc_gas_limit(Some(U256::from(CAP + 1)), CAP).unwrap(),
+            CAP
+        );
+        assert_eq!(
+            cap_rpc_gas_limit(Some(U256::from(u64::MAX)), CAP).unwrap(),
+            CAP
+        );
+        assert!(cap_rpc_gas_limit(Some(U256::from(u64::MAX) + U256::one()), CAP).is_err());
     }
 }

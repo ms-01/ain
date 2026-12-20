@@ -24,7 +24,7 @@ use crate::{
     trace::{handle_trace_params, TraceParams},
 };
 
-use super::common::{resolve_block, selector_kind, SelectorKind};
+use super::common::{cap_rpc_gas_limit, resolve_block, selector_kind, SelectorKind};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FeeEstimate {
@@ -162,8 +162,7 @@ impl MetachainDebugRPCServer for MetachainDebugRPCModule {
 
         // Get gas
         let block_gas_limit = ain_cpp_imports::get_attribute_values(None).block_gas_limit;
-        let gas_limit = u64::try_from(call.gas.unwrap_or(U256::from(block_gas_limit)))
-            .map_err(to_custom_err)?;
+        let gas_limit = cap_rpc_gas_limit(call.gas, block_gas_limit)?;
 
         // The `pending` selector resolves explicitly to the latest committed
         // block, the pending block cannot be executed against.
@@ -277,8 +276,7 @@ impl MetachainDebugRPCServer for MetachainDebugRPCModule {
         let block_gas_target_factor = attrs.block_gas_target_factor;
         let block_gas_limit = attrs.block_gas_limit;
 
-        let gas_limit = u64::try_from(call.gas.unwrap_or(U256::from(block_gas_limit)))
-            .map_err(to_custom_err)?;
+        let gas_limit = cap_rpc_gas_limit(call.gas, block_gas_limit)?;
 
         // Get gas price
         let block_base_fee = self
