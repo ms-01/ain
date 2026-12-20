@@ -36,14 +36,20 @@ pub fn h160_to_h256(h160: H160) -> H256 {
     h256
 }
 
-pub fn get_abi_encoded_string(input: &str) -> H256 {
+pub fn get_abi_encoded_string(input: &str) -> Result<H256> {
     let length = input.len();
+    if length > 31 {
+        return Err(format_err!(
+            "ABI short string exceeds maximum length of 31 bytes (got {length})"
+        )
+        .into());
+    }
 
     let mut storage_value = H256::default();
-    storage_value.0[31] = (length * 2) as u8; // safe due to character limits on token name/symbol on DVM
+    storage_value.0[31] = (length * 2) as u8;
     storage_value.0[..length].copy_from_slice(input.as_bytes());
 
-    storage_value
+    Ok(storage_value)
 }
 
 pub fn get_address_storage_index(slot: H256, address: H160) -> H256 {
@@ -271,7 +277,7 @@ mod tests {
         assert_eq!(&padded.0[..12], &[0u8; 12]);
         assert_eq!(&padded.0[12..], &addr.0);
 
-        let encoded = get_abi_encoded_string("DFI");
+        let encoded = get_abi_encoded_string("DFI").unwrap();
         assert_eq!(&encoded.0[..3], b"DFI");
         assert_eq!(encoded.0[31], 6);
 
@@ -285,6 +291,23 @@ mod tests {
         let uint_idx_1 = get_uint_storage_index(slot, 1);
         assert_ne!(uint_idx_0, H256::zero());
         assert_ne!(uint_idx_0, uint_idx_1);
+    }
+
+    #[test]
+    fn test_get_abi_encoded_string_bounds() {
+        let empty = get_abi_encoded_string("").unwrap();
+        assert_eq!(empty, H256::zero());
+
+        let exact_31 = "a".repeat(31);
+        let encoded_31 = get_abi_encoded_string(&exact_31).unwrap();
+        assert_eq!(&encoded_31.0[..31], exact_31.as_bytes());
+        assert_eq!(encoded_31.0[31], 62);
+
+        let len_32 = "b".repeat(32);
+        assert!(get_abi_encoded_string(&len_32).is_err());
+
+        let len_64 = "c".repeat(64);
+        assert!(get_abi_encoded_string(&len_64).is_err());
     }
 
     #[test]
