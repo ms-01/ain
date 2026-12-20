@@ -5770,13 +5770,23 @@ bool ProcessNewBlock(const CChainParams &chainparams,
         firstRunAfterIBD = false;
     }
     // only if tip was changed
-    if (!::ChainstateActive().IsInitialBlockDownload() && tip && tip != oldTip &&
-        spv::pspv)  // spv::pspv not necessary here, but for disabling in old tests
-    {
-        ProcessAuthsIfTipChanged(oldTip, tip, chainparams.GetConsensus());
+    if (!::ChainstateActive().IsInitialBlockDownload() && tip && tip != oldTip) {
+        if (spv::pspv)  // spv::pspv not necessary here, but for disabling in old tests
+        {
+            ProcessAuthsIfTipChanged(oldTip, tip, chainparams.GetConsensus());
 
-        if (tip->nHeight >= chainparams.GetConsensus().DF6DakotaHeight) {
-            panchors->CheckPendingAnchors();
+            if (tip->nHeight >= chainparams.GetConsensus().DF6DakotaHeight) {
+                panchors->CheckPendingAnchors();
+            }
+        } else {
+            const int anchoringFrequency = chainparams.GetConsensus().mn.anchoringFrequency;
+            if (anchoringFrequency > 0 && tip->nHeight % anchoringFrequency == 0) {
+                const int retentionBlocks = anchoringFrequency * 20;
+                if (tip->nHeight > retentionBlocks) {
+                    LOCK(cs_main);
+                    panchorauths->PruneOlderThan(static_cast<THeight>(tip->nHeight - retentionBlocks));
+                }
+            }
         }
     }
 

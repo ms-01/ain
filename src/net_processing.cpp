@@ -93,6 +93,16 @@ static constexpr std::chrono::microseconds OVERLOADED_PEER_TX_DELAY{std::chrono:
 static constexpr std::chrono::microseconds GETDATA_TX_INTERVAL{std::chrono::seconds{60}};
 /** Limit to avoid sending big packets. Not used in processing incoming GETDATA for compatibility */
 static const unsigned int MAX_GETDATA_SZ = 1000;
+/** Maximum number of in-flight anchor auth/confirm GETDATA requests per peer */
+static constexpr size_t MAX_PEER_ANCHOR_IN_FLIGHT = 200;
+/** Timeout before an unanswered in-flight anchor request slot expires */
+static constexpr std::chrono::microseconds ANCHOR_IN_FLIGHT_TIMEOUT{std::chrono::seconds{60}};
+/** Maximum number of anchor items processed from vRecvGetData per ProcessGetData turn */
+static constexpr size_t MAX_ANCHOR_GETDATA_PER_TURN = 100;
+/** Maximum number of anchor auth INV entries returned in a single GETANCHORAUTHS response */
+static constexpr size_t MAX_ANCHOR_AUTHS_PER_RESPONSE = 1000;
+/** Misbehavior score accrued for an invalid ANCHORAUTH or non-benign invalid ANCHORCONFIRM */
+static constexpr int INVALID_ANCHOR_MISBEHAVIOR_SCORE = 10;
 /** Capacity of recentConfirmed rolling bloom filter, scaled 10x over Bitcoin Core for DeFiChain's 64M block weight and 30s block cadence. */
 static constexpr unsigned int RECENT_CONFIRMED_FILTER_SIZE = 480000;
 
@@ -421,6 +431,9 @@ struct CNodeState {
 
     //! Whether this peer negotiated BIP 339 wtxid relay
     bool m_wtxid_relay{false};
+
+    //! In-flight MSG_ANCHOR_AUTH / MSG_ANCHOR_CONFIRM requests keyed by hash with request timestamp
+    std::map<uint256, std::chrono::microseconds> m_anchor_in_flight;
 
     CNodeState(CAddress addrIn, std::string addrNameIn, bool is_inbound, bool is_manual) :
         address(addrIn), name(std::move(addrNameIn)), m_is_inbound(is_inbound),
@@ -2044,29 +2057,59 @@ void static ProcessGetData(CNode* pfrom, const CChainParams& chainparams, CConnm
         }
     }
 
+    std::vector<CAnchorAuthMessage> vAnchorAuthsToSend;
+    std::vector<CAnchorConfirmMessage> vAnchorConfirmsToSend;
     {
         LOCK(cs_main);
 
+        size_t nAnchorProcessed = 0;
         while (it != pfrom->vRecvGetData.end() && (it->type == MSG_ANCHOR_AUTH || it->type == MSG_ANCHOR_CONFIRM)) {
+            if (interruptMsgProc) {
+                return;
+            }
+            if (pfrom->fPauseSend || nAnchorProcessed >= MAX_ANCHOR_GETDATA_PER_TURN) {
+                break;
+            }
+
             const CInv &inv = *it;
             it++;
+            nAnchorProcessed++;
 
             if (inv.type == MSG_ANCHOR_AUTH) {
                 LogPrint(BCLog::ANCHORING, "Searching anchorauth, hash: %s\n", inv.hash.ToString());
                 CAnchorAuthMessage const * auth = panchorauths->GetAuth(inv.hash);
                 if (auth) {
-                    LogPrint(BCLog::ANCHORING, "PushMessage anchorauth, hash: %s\n", auth->GetHash().ToString());
-                    connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::ANCHORAUTH, *auth));
+                    vAnchorAuthsToSend.push_back(*auth);
                 }
             }
             if (inv.type == MSG_ANCHOR_CONFIRM) {
                 CAnchorConfirmMessage const * message = panchorAwaitingConfirms->GetConfirm(inv.hash);
                 if (message) {
-                    LogPrint(BCLog::ANCHORING, "PushMessage anchorconfirm, hash: %s\n", message->GetHash().ToString());
-                    connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::ANCHORCONFIRM, *message));
+                    vAnchorConfirmsToSend.push_back(*message);
                 }
             }
         }
+    } // release cs_main
+
+    for (const auto &auth : vAnchorAuthsToSend) {
+        if (interruptMsgProc) {
+            return;
+        }
+        if (pfrom->fPauseSend) {
+            break;
+        }
+        LogPrint(BCLog::ANCHORING, "PushMessage anchorauth, hash: %s\n", auth.GetHash().ToString());
+        connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::ANCHORAUTH, auth));
+    }
+    for (const auto &message : vAnchorConfirmsToSend) {
+        if (interruptMsgProc) {
+            return;
+        }
+        if (pfrom->fPauseSend) {
+            break;
+        }
+        LogPrint(BCLog::ANCHORING, "PushMessage anchorconfirm, hash: %s\n", message.GetHash().ToString());
+        connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::ANCHORCONFIRM, message));
     }
 
     // Unknown types in the GetData stay in vRecvGetData and block any future
@@ -3107,6 +3150,19 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         uint32_t nFetchFlags = GetFetchFlags(pfrom);
         const auto current_time = GetTime<std::chrono::microseconds>();
         uint256* best_block{nullptr};
+        const bool fInIBD = ::ChainstateActive().IsInitialBlockDownload();
+        std::vector<CInv> vAnchorGetData;
+        std::set<uint256> seenAnchorInvs;
+        CNodeState* pnodeState = State(pfrom->GetId());
+        if (pnodeState) {
+            for (auto itFlight = pnodeState->m_anchor_in_flight.begin(); itFlight != pnodeState->m_anchor_in_flight.end(); ) {
+                if (current_time - itFlight->second >= ANCHOR_IN_FLIGHT_TIMEOUT) {
+                    itFlight = pnodeState->m_anchor_in_flight.erase(itFlight);
+                } else {
+                    ++itFlight;
+                }
+            }
+        }
 
         for (CInv &inv : vInv)
         {
@@ -3138,14 +3194,13 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                     best_block = &inv.hash;
                 }
             }
-            else if (inv.type == MSG_ANCHOR_AUTH) {
-                if (!fAlreadyHave && !fImporting && !fReindex) {
-                    connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::GETDATA, std::vector<CInv>{inv}));
-                }
-            }
-            else if (inv.type == MSG_ANCHOR_CONFIRM) {
-                if (!fAlreadyHave && !fImporting && !fReindex) {
-                    connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::GETDATA, std::vector<CInv>{inv}));
+            else if (inv.type == MSG_ANCHOR_AUTH || inv.type == MSG_ANCHOR_CONFIRM) {
+                if (!fAlreadyHave && !fImporting && !fReindex && !fInIBD &&
+                    seenAnchorInvs.insert(inv.hash).second && pnodeState &&
+                    !pnodeState->m_anchor_in_flight.count(inv.hash) &&
+                    pnodeState->m_anchor_in_flight.size() < MAX_PEER_ANCHOR_IN_FLIGHT) {
+                    pnodeState->m_anchor_in_flight.emplace(inv.hash, current_time);
+                    vAnchorGetData.push_back(inv);
                 }
             }
             else if (inv.IsGenTxMsg())
@@ -3157,6 +3212,12 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                     AddTxAnnouncement(*pfrom, ToGenTxid(inv), current_time);
                 }
             }
+        }
+
+        for (size_t offset = 0; offset < vAnchorGetData.size(); offset += MAX_GETDATA_SZ) {
+            const size_t end = std::min(offset + static_cast<size_t>(MAX_GETDATA_SZ), vAnchorGetData.size());
+            std::vector<CInv> batch(vAnchorGetData.begin() + offset, vAnchorGetData.begin() + end);
+            connman->PushMessage(pfrom, msgMaker.Make(NetMsgType::GETDATA, batch));
         }
 
         if (best_block != nullptr) {
@@ -3197,52 +3258,90 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
         }
         CAnchorAuthMessage auth;
         vRecv >> auth;
+        const uint256 authHash = auth.GetHash();
 
+        bool fAccepted = false;
+        bool fInvalidAuth = false;
+        bool fDoubleSign = false;
         // don't check spv here, but only our anchor index!
         {
             LOCK(cs_main);
-            if (panchorauths->GetAuth(auth.GetHash())) {
-                // reject ? or just skip&
-                return false;
-            }
-            if (panchorauths->GetVote(auth.GetSignHash(), auth.GetSigner())) {
-                // disconnect immidiately! possible even ban here, but only if sender peer is an author itself
+            if (panchorauths->GetAuth(authHash)) {
+                // reject ? or just skip
+            } else if (panchorauths->GetVote(auth.GetSignHash(), auth.GetSigner())) {
+                // disconnect immediately! possible even ban here, but only if sender peer is an author itself
                 pfrom->fDisconnect = true;
-                return false;
+                fDoubleSign = true;
+            } else {
+                LogPrint(BCLog::ANCHORING, "Got anchor auth, hash %s, blockheight: %d\n", authHash.ToString(), auth.height);
+
+                // if valid, add and rebroadcast
+                if (panchorauths->ValidateAuth(auth)) {
+                    panchorauths->AddAuth(auth);
+                    RelayAnchorAuths({CInv(MSG_ANCHOR_AUTH, authHash)}, *connman, pfrom);
+                    fAccepted = true;
+                } else {
+                    fInvalidAuth = true;
+                }
             }
+        } // release cs_main before acquiring g_cs_peer_state
 
-            LogPrint(BCLog::ANCHORING, "Got anchor auth, hash %s, blockheight: %d\n", auth.GetHash().ToString(), auth.height);
-
-            // if valid, add and rebroadcast
-            if (panchorauths->ValidateAuth(auth)) {
-                panchorauths->AddAuth(auth);
-                RelayAnchorAuths({CInv(MSG_ANCHOR_AUTH, auth.GetHash())}, *connman, pfrom);
-                return true;
+        {
+            LOCK_PEER();
+            if (CNodeState* pnodeState = State(pfrom->GetId())) {
+                pnodeState->m_anchor_in_flight.erase(authHash);
+            }
+            if (fInvalidAuth) {
+                Misbehaving(pfrom->GetId(), INVALID_ANCHOR_MISBEHAVIOR_SCORE,
+                            strprintf("invalid anchorauth %s", authHash.ToString()));
             }
         }
-        return false;
+        return !fDoubleSign && fAccepted;
     }
 
     if (strCommand == NetMsgType::ANCHORCONFIRM) {
-        if (fImporting || fReindex) {
+        if (fImporting || fReindex || ::ChainstateActive().IsInitialBlockDownload()) {
             LogPrint(BCLog::NET, "Ignoring anchorconfirm from peer=%d because node is in initial block download\n", pfrom->GetId());
             return true;
         }
 
         CAnchorConfirmMessage confirmMessage;
         vRecv >> confirmMessage;
+        const uint256 confirmHash = confirmMessage.GetHash();
 
-        LOCK(cs_main);
+        bool fPenalizeConfirm = false;
+        {
+            LOCK(cs_main);
 
-        if (!panchorAwaitingConfirms->GetConfirm(confirmMessage.GetHash())) {
-            LogPrint(BCLog::ANCHORING, "Got anchor confirm, hash %s, Anchor Message hash: %d\n", confirmMessage.GetHash().ToString(), confirmMessage.btcTxHash.ToString());
-            // if valid, AND UNIQUE AGAINST VOTER (this is encapsulated in the index itself) - add and rebroadcast
-            if (panchorAwaitingConfirms->Validate(confirmMessage) && panchorAwaitingConfirms->Add(confirmMessage)) {
-                RelayAnchorConfirm(confirmMessage.GetHash(), *connman, pfrom);
+            if (!panchorAwaitingConfirms->GetConfirm(confirmHash)) {
+                LogPrint(BCLog::ANCHORING, "Got anchor confirm, hash %s, Anchor Message hash: %d\n", confirmHash.ToString(), confirmMessage.btcTxHash.ToString());
+                // if valid, AND UNIQUE AGAINST VOTER (this is encapsulated in the index itself) - add and rebroadcast
+                if (panchorAwaitingConfirms->Validate(confirmMessage)) {
+                    if (panchorAwaitingConfirms->Add(confirmMessage)) {
+                        RelayAnchorConfirm(confirmHash, *connman, pfrom);
+                    }
+                } else {
+                    const bool fBenignConfirmFailure =
+                        !confirmMessage.GetSigner().IsNull() &&
+                        (!::ChainActive()[confirmMessage.anchorHeight] ||
+                         static_cast<bool>(pcustomcsview->GetRewardForAnchor(confirmMessage.btcTxHash)));
+                    fPenalizeConfirm = !fBenignConfirmFailure;
+                }
+            }
+        } // release cs_main before acquiring g_cs_peer_state
+
+        {
+            LOCK_PEER();
+            if (CNodeState* pnodeState = State(pfrom->GetId())) {
+                pnodeState->m_anchor_in_flight.erase(confirmHash);
+            }
+            if (fPenalizeConfirm) {
+                Misbehaving(pfrom->GetId(), INVALID_ANCHOR_MISBEHAVIOR_SCORE,
+                            strprintf("invalid anchorconfirm %s", confirmHash.ToString()));
             }
         }
 
-        return true;
+        return !fPenalizeConfirm;
     }
 
     if (strCommand == NetMsgType::GETBLOCKS) {
@@ -3485,6 +3584,9 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
             CBlockIndex const * pindex = LookupBlockIndex(auth.blockHash);
             if (pindex && ::ChainActive().Contains(pindex)) {
                 vInv.push_back(CInv(MSG_ANCHOR_AUTH, auth.GetHash()));
+                if (vInv.size() >= MAX_ANCHOR_AUTHS_PER_RESPONSE) {
+                    return false; // cap reached
+                }
             }
             return true;
         });
