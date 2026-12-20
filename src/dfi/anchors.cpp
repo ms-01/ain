@@ -380,6 +380,8 @@ bool CAnchorIndex::Load() {
     AssertLockHeld(cs_main);
 
     AnchorIndexImpl().swap(anchors);
+    top = nullptr;
+    possibleReActivation = false;
 
     std::function<void(const uint256 &, AnchorRec &)> onLoad = [this](const uint256 &, AnchorRec &rec) {
         // just for debug
