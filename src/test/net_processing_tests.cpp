@@ -1954,4 +1954,171 @@ BOOST_FIXTURE_TEST_CASE(verack_and_already_have_anchor_locks, TestChain100Setup)
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(anchor_p2p_dos_hardening, TestChain100Setup) {
+    auto connman = std::make_unique<CConnmanTest>(0x4f50, 0x4f50);
+    CConnman::Options connOpts;
+    connOpts.nMaxConnections = 125;
+    connOpts.nMaxOutboundFullRelay = 8;
+    connOpts.nMaxOutboundBlockRelay = 2;
+    connOpts.nMaxFeeler = 1;
+    connOpts.nSendBufferMaxSize = 1 << 22;
+    connOpts.nReceiveFloodSize = 1 << 22;
+    connman->Init(connOpts);
+    auto peerLogic = std::make_unique<PeerLogicValidation>(connman.get(), nullptr, scheduler);
+    std::atomic<bool> interrupt{false};
+    const CNetMsgMaker protoMaker(PROTOCOL_VERSION);
+    bool updateConnTime = false;
+
+    const int64_t baseTime = ::ChainActive().Tip()->GetBlockTime() + 10;
+    SetMockTime(baseTime);
+    BOOST_REQUIRE(!::ChainstateActive().IsInitialBlockDownload());
+
+    const NodeId pid = 42240;
+    CAddress addr(MakePeerService(0x0a000402), NODE_NETWORK);
+    CNode peer(pid, ServiceFlags(NODE_NETWORK | NODE_WITNESS), 0, INVALID_SOCKET, addr, 0, 0, CAddress(), 0, "",
+               ConnectionType::OUTBOUND_FULL_RELAY);
+    peer.SetSendVersion(PROTOCOL_VERSION);
+    peer.nVersion = PROTOCOL_VERSION;
+    peer.nServices = ServiceFlags(NODE_NETWORK | NODE_WITNESS);
+    peerLogic->InitializeNode(&peer);
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::VERACK));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    BOOST_REQUIRE(peer.fSuccessfullyConnected.load());
+
+    auto countGetDataMsgs = [](CNode &node) {
+        size_t msgs = 0;
+        size_t items = 0;
+        LOCK(node.cs_vSend);
+        for (const auto &msg : node.vSendMsg) {
+            if (msg.command != NetMsgType::GETDATA) continue;
+            ++msgs;
+            CDataStream stream(msg.data, SER_NETWORK, PROTOCOL_VERSION);
+            std::vector<CInv> invs;
+            stream >> invs;
+            items += invs.size();
+        }
+        return std::make_pair(msgs, items);
+    };
+
+    auto countSentCmd = [](CNode &node, const std::string &cmd) {
+        size_t count = 0;
+        LOCK(node.cs_vSend);
+        for (const auto &msg : node.vSendMsg) {
+            if (msg.command == cmd) ++count;
+        }
+        return count;
+    };
+
+    // 1. INV batching, deduplication, and MAX_PEER_ANCHOR_IN_FLIGHT (200) cap.
+    std::vector<CInv> invBatch;
+    invBatch.reserve(500);
+    for (uint32_t i = 0; i < 250; ++i) {
+        uint256 h = GetRandHash();
+        invBatch.emplace_back(MSG_ANCHOR_AUTH, h);
+        invBatch.emplace_back(MSG_ANCHOR_AUTH, h); // duplicate
+    }
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::INV, invBatch));
+    peerLogic->ProcessMessages(&peer, interrupt);
+
+    const auto [gdMsgs, gdItems] = countGetDataMsgs(peer);
+    BOOST_CHECK_EQUAL(gdMsgs, 1U);
+    BOOST_CHECK_EQUAL(gdItems, 200U);
+
+    // Additional INV while in-flight cap is full must emit no extra GETDATA.
+    std::vector<CInv> extraInv = {CInv(MSG_ANCHOR_AUTH, GetRandHash())};
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::INV, extraInv));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    BOOST_CHECK_EQUAL(countGetDataMsgs(peer).second, 200U);
+
+    // Advancing mocktime past ANCHOR_IN_FLIGHT_TIMEOUT (60s) frees slots.
+    SetMockTime(baseTime + 61);
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::INV, extraInv));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    BOOST_CHECK_EQUAL(countGetDataMsgs(peer).second, 201U);
+
+    // 2. ProcessGetData per-turn cap (100) and fPauseSend leave remaining items queued.
+    std::vector<CInv> anchorGetData;
+    anchorGetData.reserve(150);
+    const CBlockIndex *tip = ::ChainActive().Tip();
+    for (uint32_t i = 0; i < 150; ++i) {
+        CAnchorAuthMessage msg;
+        msg.previousAnchor = ArithToUint256(i + 1);
+        msg.height = tip->nHeight;
+        msg.blockHash = tip->GetBlockHash();
+        msg.nextTeam.insert(CKeyID(uint160(std::vector<unsigned char>(20, static_cast<unsigned char>(i & 0xff)))));
+        {
+            LOCK(cs_main);
+            panchorauths->AddAuth(msg);
+        }
+        anchorGetData.emplace_back(MSG_ANCHOR_AUTH, msg.GetHash());
+    }
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETDATA, anchorGetData));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    BOOST_CHECK_EQUAL(countSentCmd(peer, NetMsgType::ANCHORAUTH), 100U);
+    BOOST_CHECK_EQUAL(peer.vRecvGetData.size(), 50U);
+
+    // Setting fPauseSend must prevent further anchor sends without dropping queued items.
+    peer.fPauseSend = true;
+    peerLogic->ProcessMessages(&peer, interrupt);
+    BOOST_CHECK_EQUAL(countSentCmd(peer, NetMsgType::ANCHORAUTH), 100U);
+    BOOST_CHECK_EQUAL(peer.vRecvGetData.size(), 50U);
+    peer.fPauseSend = false;
+
+    // 3. Invalid ANCHORAUTH and ANCHORCONFIRM accrue misbehavior score without lock inversion.
+    CNodeStateStats statsBefore;
+    BOOST_REQUIRE(GetNodeStateStats(pid, statsBefore));
+    CAnchorAuthMessage badAuth;
+    badAuth.height = tip->nHeight + 50;
+    badAuth.blockHash = GetRandHash();
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::ANCHORAUTH, badAuth));
+    peerLogic->ProcessMessages(&peer, interrupt);
+
+    CAnchorConfirmMessage badConfirm;
+    badConfirm.btcTxHash = GetRandHash();
+    badConfirm.anchorHeight = tip->nHeight;
+    badConfirm.dfiBlockHash = tip->GetBlockHash();
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::ANCHORCONFIRM, badConfirm));
+    peerLogic->ProcessMessages(&peer, interrupt);
+
+    CNodeStateStats statsAfter;
+    BOOST_REQUIRE(GetNodeStateStats(pid, statsAfter));
+    BOOST_CHECK_EQUAL(statsAfter.nMisbehavior - statsBefore.nMisbehavior, 20);
+
+    // 4. GETANCHORAUTHS caps vInv at MAX_ANCHOR_AUTHS_PER_RESPONSE (1000).
+    for (uint32_t i = 0; i < 1050; ++i) {
+        CAnchorAuthMessage msg;
+        msg.previousAnchor = ArithToUint256(10000 + i);
+        msg.height = tip->nHeight;
+        msg.blockHash = tip->GetBlockHash();
+        LOCK(cs_main);
+        panchorauths->AddAuth(msg);
+    }
+    {
+        LOCK(peer.cs_vSend);
+        peer.vSendMsg.clear();
+    }
+    PushRecvMessage(peer, protoMaker.Make(NetMsgType::GETANCHORAUTHS, tip->GetBlockHash(), tip->GetBlockHash()));
+    peerLogic->ProcessMessages(&peer, interrupt);
+    size_t returnedAuthInvs = 0;
+    {
+        LOCK(peer.cs_vSend);
+        for (const auto &msg : peer.vSendMsg) {
+            if (msg.command != NetMsgType::INV) continue;
+            CDataStream stream(msg.data, SER_NETWORK, PROTOCOL_VERSION);
+            std::vector<CInv> invs;
+            stream >> invs;
+            returnedAuthInvs += invs.size();
+        }
+    }
+    BOOST_CHECK_EQUAL(returnedAuthInvs, 1000U);
+
+    peerLogic->FinalizeNode(pid, updateConnTime);
+    {
+        LOCK(cs_main);
+        panchorauths->PruneOlderThan(static_cast<THeight>(tip->nHeight + 1));
+        panchorAwaitingConfirms->Clear();
+    }
+    SetMockTime(0);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
