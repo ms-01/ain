@@ -718,7 +718,7 @@ UniValue listoracles(const JSONRPCRequest &request) {
     // parse pagination
     COracleId start = {};
     bool including_start = true;
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     {
         if (request.params.size() > 0) {
             UniValue paginationObj = request.params[0].get_obj();
@@ -729,11 +729,8 @@ UniValue listoracles(const JSONRPCRequest &request) {
                 including_start = paginationObj["including_start"].isTrue();
             }
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 
@@ -811,7 +808,7 @@ UniValue listlatestrawprices(const JSONRPCRequest &request) {
     // parse pagination
     COracleId start = {};
     bool including_start = true;
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     {
         if (request.params.size() > 1) {
             UniValue paginationObj = request.params[1].get_obj();
@@ -822,11 +819,8 @@ UniValue listlatestrawprices(const JSONRPCRequest &request) {
                 including_start = paginationObj["including_start"].isTrue();
             }
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 
@@ -937,12 +931,12 @@ ResVal<CAmount> GetAggregatePrice(CCustomCSView &view,
 namespace {
 
     UniValue GetAllAggregatePrices(CCustomCSView &view, uint64_t lastBlockTime, const UniValue &paginationObj) {
-        size_t limit = 100;
+        size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
         uint32_t start = 0;
         bool including_start = true;
         if (!paginationObj.empty()) {
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 including_start = false;
@@ -951,9 +945,6 @@ namespace {
             if (!paginationObj["including_start"].isNull()) {
                 including_start = paginationObj["including_start"].isTrue();
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
 
         if (!including_start) {
@@ -1201,21 +1192,18 @@ UniValue listfixedintervalprices(const JSONRPCRequest &request) {
         return *res;
     }
 
-    size_t limit = 100;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 100);
     CTokenCurrencyPair start{};
     {
         if (request.params.size() > 0) {
             UniValue paginationObj = request.params[0].get_obj();
             if (!paginationObj["limit"].isNull()) {
-                limit = (size_t)paginationObj["limit"].getInt<int64_t>();
+                limit = ParseRPCPaginationLimit(paginationObj["limit"], limit);
             }
             if (!paginationObj["start"].isNull()) {
                 auto priceFeedId = paginationObj["start"].getValStr();
                 start = DecodePriceFeedString(priceFeedId);
             }
-        }
-        if (limit == 0) {
-            limit = std::numeric_limits<decltype(limit)>::max();
         }
     }
 

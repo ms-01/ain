@@ -6,7 +6,7 @@
 """Test listaccounts RPC pagination"""
 
 from test_framework.test_framework import DefiTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 
 
 class AccountsValidatingTest(DefiTestFramework):
@@ -15,7 +15,7 @@ class AccountsValidatingTest(DefiTestFramework):
         self.setup_clean_chain = True
         self.extra_args = [
             ["-txnotokens=0", "-amkheight=50", "-eunosheight=101"],
-            ["-txnotokens=0", "-amkheight=50", "-eunosheight=101"],
+            ["-txnotokens=0", "-amkheight=50", "-eunosheight=101", "-rpcmaxpaginationlimit=2"],
         ]
 
     def run_test(self):
@@ -96,6 +96,18 @@ class AccountsValidatingTest(DefiTestFramework):
         result2 = node1.listaccounts(pagination)
         # check for length, we should get 2 entries since listaccounts RPC should return all accounts even with pagination.
         assert_equal(len(result2), 2)
+        ###########################################################################################
+        # Negative limit must be rejected with RPC_INVALID_PARAMETER (-8)
+        assert_raises_rpc_error(-8, "must be >= 0", node.listaccounts, {"limit": -1})
+        assert_raises_rpc_error(-8, "must be >= 0", node.listmasternodes, {"limit": -1})
+        assert_raises_rpc_error(-8, "must be >= 0", node.listaccounthistory, "mine", {"limit": -1})
+        assert_raises_rpc_error(-8, "must be >= 0", node.icx_listorders, {"limit": -1})
+
+        # Configured -rpcmaxpaginationlimit=2 caps limit=0 and rejects explicit limit > 2
+        assert_equal(len(node1.listaccounts({"limit": 0})), 2)
+        assert_raises_rpc_error(-8, "rpcmaxpaginationlimit", node1.listaccounts, {"limit": 3})
+        icx_empty = node1.icx_listorders({"limit": 0})
+        assert_equal(list(icx_empty.keys()), ["WARNING"])
 
 
 if __name__ == "__main__":

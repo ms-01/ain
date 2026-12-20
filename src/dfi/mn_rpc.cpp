@@ -1407,3 +1407,41 @@ void RegisterMNBlockchainRPCCommands(CRPCTable &tableRPC) {
         tableRPC.appendCommand(commands[vcidx].name, &commands[vcidx]);
     }
 }
+
+size_t GetMaxRPCPaginationLimit() {
+    const int64_t configured = gArgs.GetArg("-rpcmaxpaginationlimit", DEFAULT_RPC_MAX_PAGINATION_LIMIT);
+    if (configured < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid -rpcmaxpaginationlimit value: must be >= 0");
+    }
+    return static_cast<size_t>(configured);
+}
+
+uint64_t ParseRPCPaginationLimitInternal(const UniValue &val,
+                                         uint64_t defaultLimit,
+                                         uint64_t typeMax,
+                                         bool zeroMeansMax) {
+    const uint64_t maxLimit = static_cast<uint64_t>(GetMaxRPCPaginationLimit());
+    const uint64_t effectiveMax = (maxLimit > 0 && maxLimit < typeMax) ? maxLimit : typeMax;
+
+    if (val.isNull()) {
+        return std::min(defaultLimit, effectiveMax);
+    }
+
+    const int64_t raw = val.getInt<int64_t>();
+    if (raw < 0) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid limit value: must be >= 0");
+    }
+    if (raw == 0) {
+        return zeroMeansMax ? effectiveMax : 0;
+    }
+
+    const uint64_t parsed = static_cast<uint64_t>(raw);
+    if (parsed > typeMax) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid limit value: out of range");
+    }
+    if (maxLimit > 0 && parsed > maxLimit) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                           strprintf("Invalid limit value: exceeds -rpcmaxpaginationlimit (%u)", maxLimit));
+    }
+    return parsed;
+}

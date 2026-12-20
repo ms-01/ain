@@ -1369,7 +1369,7 @@ UniValue icxlistorders(const JSONRPCRequest &request) {
     }
         .Check(request);
 
-    size_t limit = 50;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 50, false);
     std::string tokenSymbol, chain;
     uint256 orderTxid;
     bool closed = false, offers = false;
@@ -1388,7 +1388,7 @@ UniValue icxlistorders(const JSONRPCRequest &request) {
             offers = true;
         }
         if (!byObj["limit"].isNull()) {
-            limit = (size_t)byObj["limit"].getInt<int64_t>();
+            limit = ParseRPCPaginationLimit(byObj["limit"], limit, false);
         }
         if (!byObj["closed"].isNull()) {
             closed = byObj["closed"].get_bool();
@@ -1515,7 +1515,7 @@ UniValue icxlisthtlcs(const JSONRPCRequest &request) {
                            "{\"offerTx\"}");
     }
 
-    size_t limit = 20;
+    size_t limit = ParseRPCPaginationLimit<size_t>(UniValue{}, 20, false);
     uint256 offerTxid;
     bool closed = false;
 
@@ -1530,7 +1530,7 @@ UniValue icxlisthtlcs(const JSONRPCRequest &request) {
         closed = byObj["closed"].get_bool();
     }
     if (!byObj["limit"].isNull()) {
-        limit = (size_t)byObj["limit"].getInt<int64_t>();
+        limit = ParseRPCPaginationLimit(byObj["limit"], limit, false);
     }
 
     UniValue ret(UniValue::VOBJ);

@@ -12,6 +12,7 @@
 
 #include <consensus/params.h>
 #include <core_io.h>
+#include <dfi/mn_rpc.h>
 #include <init.h>
 #include <interfaces/chain.h>
 #include <key.h>
@@ -1596,6 +1597,62 @@ BOOST_AUTO_TEST_CASE(rpc_dfi_validation_and_errors)
         CheckRPCThrowsAny("evmtx");
         CheckRPCThrowsAny("evmtx", MakeParams({UniValue("bad_addr"), UniValue(0), UniValue(1), UniValue(21000), UniValue("bad_to"), UniValue(1)}));
     }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_pagination_limit_validation)
+{
+    struct ArgGuard {
+        const std::string key;
+        const int64_t prevVal;
+        explicit ArgGuard(std::string k, int64_t defVal)
+            : key(std::move(k)), prevVal(gArgs.GetArg(key, defVal)) {}
+        ~ArgGuard() {
+            gArgs.ForceSetArg(key, std::to_string(prevVal));
+        }
+    };
+
+    ArgGuard guard("-rpcmaxpaginationlimit", DEFAULT_RPC_MAX_PAGINATION_LIMIT);
+
+    auto checkInvalidParam = [](auto &&fn) {
+        BOOST_CHECK_EXCEPTION(fn(), UniValue, [](const UniValue &e) {
+            return e.isObject() && e["code"].getInt<int>() == RPC_INVALID_PARAMETER;
+        });
+    };
+
+    // Default cap (1000000) before any ForceSetArg override
+    BOOST_CHECK_EQUAL(GetMaxRPCPaginationLimit(), static_cast<size_t>(DEFAULT_RPC_MAX_PAGINATION_LIMIT));
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue{}, 100), 100U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue{}, 1000000), 1000000U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue(0), 100, true), 1000000U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue(0), 50, false), 0U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue(25), 100), 25U);
+    checkInvalidParam([] { ParseRPCPaginationLimit<size_t>(UniValue(-1), 100); });
+    checkInvalidParam([] { ParseRPCPaginationLimit<size_t>(UniValue(std::numeric_limits<int64_t>::min()), 100); });
+    checkInvalidParam([] { ParseRPCPaginationLimit<size_t>(UniValue(1000001), 100); });
+
+    // Custom lower cap
+    gArgs.ForceSetArg("-rpcmaxpaginationlimit", "50");
+    BOOST_CHECK_EQUAL(GetMaxRPCPaginationLimit(), 50U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue{}, 100), 50U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue{}, 1000000), 50U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue(0), 100, true), 50U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue(0), 20, false), 0U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue(50), 100), 50U);
+    checkInvalidParam([] { ParseRPCPaginationLimit<size_t>(UniValue(51), 100); });
+
+    // Disabled cap (0 = unlimited) and uint32_t range check
+    gArgs.ForceSetArg("-rpcmaxpaginationlimit", "0");
+    BOOST_CHECK_EQUAL(GetMaxRPCPaginationLimit(), 0U);
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<size_t>(UniValue(0), 100, true), std::numeric_limits<size_t>::max());
+    BOOST_CHECK_EQUAL(ParseRPCPaginationLimit<uint32_t>(UniValue(0), 100, true), std::numeric_limits<uint32_t>::max());
+    checkInvalidParam([] {
+        ParseRPCPaginationLimit<uint32_t>(
+            UniValue(static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1), 100);
+    });
+
+    // Negative configured cap
+    gArgs.ForceSetArg("-rpcmaxpaginationlimit", "-5");
+    checkInvalidParam([] { GetMaxRPCPaginationLimit(); });
 }
 
 BOOST_AUTO_TEST_SUITE_END()
