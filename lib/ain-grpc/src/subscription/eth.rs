@@ -12,10 +12,10 @@ use jsonrpsee::{
     core::{async_trait, SubscriptionResult},
     proc_macros::rpc,
     types::ErrorObjectOwned,
-    PendingSubscriptionSink, SubscriptionMessage,
+    PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink,
 };
 use log::{debug, trace};
-use tokio::runtime::Handle as AsyncHandle;
+use tokio::{runtime::Handle as AsyncHandle, sync::broadcast};
 
 use crate::{
     errors::RPCError,
@@ -39,6 +39,19 @@ fn log_criteria(params: Option<&SubscriptionParams>) -> FilterCriteria {
             }
         })
         .unwrap_or_default()
+}
+
+/// Awaits the next broadcast notification or returns `Ok(None)` immediately when
+/// the WebSocket subscription sink closes, preventing idle subscriber task leaks.
+async fn recv_or_closed(
+    rx: &mut broadcast::Receiver<Notification>,
+    sink: &SubscriptionSink,
+) -> Result<Option<Notification>, broadcast::error::RecvError> {
+    tokio::select! {
+        biased;
+        () = sink.closed() => Ok(None),
+        res = rx.recv() => res.map(Some),
+    }
 }
 
 /// Metachain WebSockets interface.
@@ -87,7 +100,11 @@ impl MetachainPubSubServer for MetachainPubSubModule {
         // limit as `eth_getLogs` / `eth_newFilter`, i.e. the very same error object
         // is returned for the very same payload.
         if let Subscription::Logs = &subscription {
-            if let Err(e) = log_criteria(params.as_ref()).verify_topics() {
+            let criteria = log_criteria(params.as_ref());
+            if let Err(e) = criteria
+                .verify_addresses()
+                .and_then(|()| criteria.verify_topics())
+            {
                 pending
                     .reject(ErrorObjectOwned::from(RPCError::EvmError(e)))
                     .await;
@@ -104,7 +121,10 @@ impl MetachainPubSubServer for MetachainPubSubModule {
             Subscription::NewHeads => {
                 let fut = async move {
                     while !sink.is_closed() {
-                        if let Notification::Block(hash) = rx.recv().await? {
+                        let Some(notification) = recv_or_closed(&mut rx, &sink).await? else {
+                            break;
+                        };
+                        if let Notification::Block(hash) = notification {
                             if let Some(block) = handler.storage.get_block_by_hash(&hash)? {
                                 if sink
                                     .send(SubscriptionMessage::from_json(&PubSubResult::Header(
@@ -132,7 +152,10 @@ impl MetachainPubSubServer for MetachainPubSubModule {
                 let criteria = log_criteria(params.as_ref());
                 let fut = async move {
                     while !sink.is_closed() {
-                        let logs = match rx.recv().await? {
+                        let Some(notification) = recv_or_closed(&mut rx, &sink).await? else {
+                            break;
+                        };
+                        let logs = match notification {
                             Notification::Block(hash) => {
                                 if let Some(block) = handler.storage.get_block_by_hash(&hash)? {
                                     handler
@@ -175,7 +198,10 @@ impl MetachainPubSubServer for MetachainPubSubModule {
             Subscription::NewPendingTransactions => {
                 let fut = async move {
                     while !sink.is_closed() {
-                        if let Notification::Transaction(hash) = rx.recv().await? {
+                        let Some(notification) = recv_or_closed(&mut rx, &sink).await? else {
+                            break;
+                        };
+                        if let Notification::Transaction(hash) = notification {
                             if sink
                                 .send(SubscriptionMessage::from_json(
                                     &PubSubResult::TransactionHash(hash),
@@ -228,7 +254,10 @@ impl MetachainPubSubServer for MetachainPubSubModule {
                     }
 
                     while !sink.is_closed() {
-                        if let Notification::Block(_) = rx.recv().await? {
+                        let Some(notification) = recv_or_closed(&mut rx, &sink).await? else {
+                            break;
+                        };
+                        if let Notification::Block(_) = notification {
                             let sync_status = get_sync_status()?;
                             if sync_status.current_block != last_sync_status.current_block {
                                 if !sync_status.syncing {
@@ -574,5 +603,61 @@ mod tests {
             .await
             .expect("close timeout");
         assert!(closed.is_none());
+    }
+
+    #[test]
+    fn subscription_rejects_too_many_addresses_and_topics_per_position() {
+        use ain_evm::filters::{MAX_FILTER_ADDRESSES, MAX_FILTER_TOPICS_PER_POSITION};
+        use ethereum_types::{H160, H256};
+
+        let addrs: Vec<String> = (0..=MAX_FILTER_ADDRESSES)
+            .map(|i| format!("{:#x}", H160::from_low_u64_be(i as u64)))
+            .collect();
+        let addr_criteria = criteria(json!({ "address": addrs }));
+        let err = addr_criteria.verify_addresses().unwrap_err();
+        assert!(
+            err.to_string().contains("exceed max addresses"),
+            "unexpected error: {err}"
+        );
+
+        let topics: Vec<String> = (0..=MAX_FILTER_TOPICS_PER_POSITION)
+            .map(|i| format!("{:#x}", H256::from_low_u64_be(i as u64)))
+            .collect();
+        let topic_criteria = criteria(json!({ "topics": [topics] }));
+        let err = topic_criteria.verify_topics().unwrap_err();
+        assert!(
+            err.to_string().contains("exceed max topics per position"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_new_heads_exits_when_sink_closed_without_notifications() {
+        use std::time::Duration;
+
+        use super::{MetachainPubSubModule, MetachainPubSubServer};
+        use crate::tests::harness::TestServices;
+
+        let services = TestServices::new();
+        let rpc =
+            MetachainPubSubModule::new(services.evm.clone(), tokio::runtime::Handle::current())
+                .into_rpc();
+
+        let sub = rpc
+            .subscribe_unbounded("eth_subscribe", ["newHeads"])
+            .await
+            .expect("subscribe newHeads");
+
+        assert_eq!(services.evm.subscriptions.tx.receiver_count(), 1);
+        drop(sub);
+
+        // Without sending any notification, the spawned task must exit promptly.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while services.evm.subscriptions.tx.receiver_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("subscriber task leaked after sink close");
     }
 }

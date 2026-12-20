@@ -19,6 +19,12 @@ use crate::{
 // The maximum number of topic criteria allowed, vm.LOG4 - vm.LOG0
 pub const MAX_TOPICS: usize = 4;
 
+// The maximum number of contract addresses allowed in a log filter
+pub const MAX_FILTER_ADDRESSES: usize = 1_000;
+
+// The maximum number of alternative topics allowed per topic position
+pub const MAX_FILTER_TOPICS_PER_POSITION: usize = 1_000;
+
 // The default LRU cache size
 const FILTER_LRU_CACHE_DEFAULT_SIZE: usize = 5000;
 
@@ -74,7 +80,18 @@ pub struct FilterCriteria {
 }
 
 impl FilterCriteria {
-    /// Validates the number of topic positions of the criteria (at most `MAX_TOPICS`).
+    /// Validates the number of contract addresses of the criteria (at most `MAX_FILTER_ADDRESSES`).
+    pub fn verify_addresses(&self) -> Result<()> {
+        if let Some(addresses) = &self.addresses {
+            if addresses.len() > MAX_FILTER_ADDRESSES {
+                return Err(FilterError::ExceedMaxAddresses.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the number of topic positions of the criteria (at most `MAX_TOPICS`)
+    /// and the number of alternative topics per position (at most `MAX_FILTER_TOPICS_PER_POSITION`).
     ///
     /// This check is independent of the block range, so it can be used by the RPC
     /// surfaces that do not carry a block range (e.g. `eth_subscribe`).
@@ -82,6 +99,12 @@ impl FilterCriteria {
         if let Some(topics) = &self.topics {
             if topics.len() > MAX_TOPICS {
                 return Err(FilterError::ExceedMaxTopics.into());
+            }
+            if topics
+                .iter()
+                .any(|topic| topic.len() > MAX_FILTER_TOPICS_PER_POSITION)
+            {
+                return Err(FilterError::ExceedMaxTopicsPerPosition.into());
             }
         }
         Ok(())
@@ -91,6 +114,7 @@ impl FilterCriteria {
         if self.block_hash.is_some() && (self.from_block.is_some() || self.to_block.is_some()) {
             return Err(FilterError::InvalidFilter.into());
         }
+        self.verify_addresses()?;
         self.verify_topics()?;
         if self.block_hash.is_none() {
             let from_block = if let Some(from) = self.from_block {
@@ -132,7 +156,9 @@ pub enum FilterError {
     FilterNotFound,
     InvalidBlockRange,
     ExceedBlockRange,
+    ExceedMaxAddresses,
     ExceedMaxTopics,
+    ExceedMaxTopicsPerPosition,
     BlockNotFound,
 }
 
@@ -145,7 +171,11 @@ impl From<FilterError> for EVMError {
                 format_err!("fromBlock is greater than toBlock").into()
             }
             FilterError::ExceedBlockRange => format_err!("block range exceed max limit").into(),
+            FilterError::ExceedMaxAddresses => format_err!("exceed max addresses").into(),
             FilterError::ExceedMaxTopics => format_err!("exceed max topics").into(),
+            FilterError::ExceedMaxTopicsPerPosition => {
+                format_err!("exceed max topics per position").into()
+            }
             FilterError::BlockNotFound => format_err!("header not found").into(),
         }
     }
@@ -290,37 +320,52 @@ impl FilterService {
         criteria: &FilterCriteria,
         logs: std::collections::HashMap<ethereum_types::H160, Vec<LogIndex>>,
     ) -> Vec<LogIndex> {
-        // Filter by addresses
+        use std::collections::HashSet;
+
+        // Filter by addresses using HashSet lookup for O(1) average matching.
         let logs: Vec<LogIndex> = match &criteria.addresses {
             None => logs.into_iter().flat_map(|(_, log)| log).collect(),
-            Some(addresses) => logs
-                .into_iter()
-                .filter(|(address, _)| addresses.contains(address))
-                .flat_map(|(_, log)| log)
-                .collect(),
+            Some(addresses) if addresses.is_empty() => return Vec::new(),
+            Some(addresses) => {
+                let address_set: HashSet<&H160> = addresses.iter().collect();
+                logs.into_iter()
+                    .filter(|(address, _)| address_set.contains(address))
+                    .flat_map(|(_, log)| log)
+                    .collect()
+            }
         };
 
-        // Filter by topics
+        // Filter by topics using per-position HashSet lookup for O(1) average matching.
         match &criteria.topics {
             None => logs,
-            Some(topics) => logs
-                .into_iter()
-                .filter(|log| {
-                    // A log can only match if it provides at least as many topics as the
-                    // filter has positions (wildcard positions included).
-                    if log.topics.len() < topics.len() {
-                        return false;
-                    }
-                    topics.iter().enumerate().all(|(idx, topic)| {
+            Some(topics) => {
+                let topic_sets: Vec<Option<HashSet<&H256>>> = topics
+                    .iter()
+                    .map(|topic| {
                         if topic.is_empty() {
-                            // Any topic is accepted at this position.
-                            true
+                            None
                         } else {
-                            topic.contains(&log.topics[idx])
+                            Some(topic.iter().collect())
                         }
                     })
-                })
-                .collect(),
+                    .collect();
+                logs.into_iter()
+                    .filter(|log| {
+                        // A log can only match if it provides at least as many topics as the
+                        // filter has positions (wildcard positions included).
+                        if log.topics.len() < topic_sets.len() {
+                            return false;
+                        }
+                        topic_sets.iter().enumerate().all(|(idx, topic_set)| {
+                            match topic_set {
+                                // Any topic is accepted at this position.
+                                None => true,
+                                Some(set) => set.contains(&log.topics[idx]),
+                            }
+                        })
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -972,7 +1017,9 @@ mod filter_topics_tests {
             FilterError::FilterNotFound,
             FilterError::InvalidBlockRange,
             FilterError::ExceedBlockRange,
+            FilterError::ExceedMaxAddresses,
             FilterError::ExceedMaxTopics,
+            FilterError::ExceedMaxTopicsPerPosition,
             FilterError::BlockNotFound,
         ] {
             let evm_err: EVMError = err.into();
@@ -1141,5 +1188,137 @@ mod filter_topics_tests {
         assert!(svc.delete_filter(tx_fid));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_addresses_and_topics_per_position_limits() {
+        use super::{MAX_FILTER_ADDRESSES, MAX_FILTER_TOPICS_PER_POSITION};
+
+        let at_limit_addrs = (0..MAX_FILTER_ADDRESSES)
+            .map(|i| H160::from_low_u64_be(i as u64))
+            .collect();
+        let mut criteria = FilterCriteria {
+            addresses: Some(at_limit_addrs),
+            ..Default::default()
+        };
+        criteria.verify_addresses().unwrap();
+        criteria.verify_criteria(U256::from(100)).unwrap();
+
+        let over_limit_addrs = (0..=MAX_FILTER_ADDRESSES)
+            .map(|i| H160::from_low_u64_be(i as u64))
+            .collect();
+        let mut criteria_over_addrs = FilterCriteria {
+            addresses: Some(over_limit_addrs),
+            ..Default::default()
+        };
+        let err = criteria_over_addrs.verify_addresses().unwrap_err();
+        assert!(
+            err.to_string().contains("exceed max addresses"),
+            "unexpected error: {err}"
+        );
+        let err = criteria_over_addrs
+            .verify_criteria(U256::from(100))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceed max addresses"),
+            "unexpected error: {err}"
+        );
+
+        let at_limit_topics: Vec<H256> = (0..MAX_FILTER_TOPICS_PER_POSITION)
+            .map(|i| H256::from_low_u64_be(i as u64))
+            .collect();
+        let mut criteria_topics = FilterCriteria {
+            topics: Some(vec![at_limit_topics]),
+            ..Default::default()
+        };
+        criteria_topics.verify_topics().unwrap();
+        criteria_topics.verify_criteria(U256::from(100)).unwrap();
+
+        let over_limit_topics: Vec<H256> = (0..=MAX_FILTER_TOPICS_PER_POSITION)
+            .map(|i| H256::from_low_u64_be(i as u64))
+            .collect();
+        let mut criteria_over_topics = FilterCriteria {
+            topics: Some(vec![vec![], over_limit_topics]),
+            ..Default::default()
+        };
+        let err = criteria_over_topics.verify_topics().unwrap_err();
+        assert!(
+            err.to_string().contains("exceed max topics per position"),
+            "unexpected error: {err}"
+        );
+        let err = criteria_over_topics
+            .verify_criteria(U256::from(100))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceed max topics per position"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn filter_logs_hashset_preserves_matching_semantics() {
+        let addr_a = H160::from_low_u64_be(1);
+        let addr_b = H160::from_low_u64_be(2);
+        let addr_c = H160::from_low_u64_be(3);
+        let t1 = H256::from_low_u64_be(11);
+        let t2 = H256::from_low_u64_be(22);
+        let t3 = H256::from_low_u64_be(33);
+
+        let mk_log = |address: H160, topics: Vec<H256>, idx: u64| LogIndex {
+            block_hash: H256::zero(),
+            block_number: U256::from(1),
+            topics,
+            data: vec![],
+            log_index: U256::from(idx),
+            address,
+            removed: false,
+            transaction_hash: H256::zero(),
+            transaction_index: U256::zero(),
+        };
+
+        let logs_map = || {
+            let mut m = HashMap::new();
+            m.insert(
+                addr_a,
+                vec![mk_log(addr_a, vec![t1, t2], 0), mk_log(addr_a, vec![t1], 1)],
+            );
+            m.insert(addr_b, vec![mk_log(addr_b, vec![t3, t2], 2)]);
+            m.insert(addr_c, vec![mk_log(addr_c, vec![t1, t3], 3)]);
+            m
+        };
+
+        // Empty Some(vec![]) addresses matches nothing
+        let res = FilterService::filter_logs(
+            &FilterCriteria {
+                addresses: Some(vec![]),
+                ..Default::default()
+            },
+            logs_map(),
+        );
+        assert!(res.is_empty());
+
+        // Empty Some(vec![]) topics matches all logs
+        let res = FilterService::filter_logs(
+            &FilterCriteria {
+                topics: Some(vec![]),
+                ..Default::default()
+            },
+            logs_map(),
+        );
+        assert_eq!(res.len(), 4);
+
+        // Multiple addresses + wildcard pos 0 + OR alternatives at pos 1
+        // Log with only 1 topic must NOT match a 2-position filter
+        let mut res = FilterService::filter_logs(
+            &FilterCriteria {
+                addresses: Some(vec![addr_a, addr_b]),
+                topics: Some(vec![vec![], vec![t2, t3]]),
+                ..Default::default()
+            },
+            logs_map(),
+        );
+        res.sort_by_key(|l| l.log_index);
+        let idxs: Vec<u64> = res.iter().map(|l| l.log_index.as_u64()).collect();
+        assert_eq!(idxs, vec![0, 2]);
     }
 }
