@@ -405,23 +405,12 @@ fn evm_try_unsafe_validate_transferdomain_tx_in_template(
     Ok(())
 }
 
-fn block_template_err_wrapper() -> &'static mut BlockTemplateWrapper {
-    // We don't really care if multiple thread reinitialize or use it as long as the refs live
-    // So we just use unsafe mut pattern since it's purely for err condition that is intented
-    // to never be used
-    static mut CELL: std::cell::OnceCell<BlockTemplateWrapper> = std::cell::OnceCell::new();
-    unsafe {
-        let v = CELL.get_or_init(|| BlockTemplateWrapper(None));
-        #[allow(mutable_transmutes)]
-        std::mem::transmute(v)
-    }
-}
-
 /// Creates an EVM block template.
 ///
 /// # Returns
 ///
-/// Returns the EVM template.
+/// Returns the owned EVM template wrapper. On error, `result.ok` is `false`
+/// and the returned wrapper contains `None`.
 pub fn evm_try_unsafe_create_template(
     result: &mut CrossBoundaryResult,
     dvm_block: u64,
@@ -429,7 +418,7 @@ pub fn evm_try_unsafe_create_template(
     difficulty: u32,
     timestamp: u64,
     mnview_ptr: usize,
-) -> &'static mut BlockTemplateWrapper {
+) -> Box<BlockTemplateWrapper> {
     let miner_address = if miner_address.is_empty() {
         H160::zero()
     } else {
@@ -437,7 +426,7 @@ pub fn evm_try_unsafe_create_template(
             Ok(a) => a,
             Err(_) => {
                 cross_boundary_error(result, "Invalid address");
-                return block_template_err_wrapper();
+                return Box::new(BlockTemplateWrapper(None));
             }
         }
     };
@@ -452,29 +441,14 @@ pub fn evm_try_unsafe_create_template(
         ) {
             Ok(template) => cross_boundary_success_return(
                 result,
-                Box::leak(Box::new(BlockTemplateWrapper(Some(template)))),
+                Box::new(BlockTemplateWrapper(Some(template))),
             ),
             Err(e) => {
                 cross_boundary_error(result, e.to_string());
-                block_template_err_wrapper()
+                Box::new(BlockTemplateWrapper(None))
             }
         }
     }
-}
-
-/// /// Discards an EVM block template.
-///
-/// # Arguments
-///
-/// * `template` - The EVM BlockTemplate.
-///
-#[ffi_fallible]
-fn evm_try_unsafe_remove_template(template: &mut BlockTemplateWrapper) -> Result<()> {
-    // Will be dropped when Box out of scope (end of this fn)
-    unsafe {
-        let _ = Box::from_raw(template);
-    }
-    Ok(())
 }
 
 /// Add an EVM transaction to a specific block template.
