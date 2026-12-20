@@ -1563,9 +1563,15 @@ bool static AlreadyHave(const CInv& inv, bool include_reconsiderable = true) EXC
         }
 
     case MSG_ANCHOR_AUTH:
-        return panchorauths->GetAuth(inv.hash) != nullptr;
+        {
+            LOCK(cs_main);
+            return panchorauths->GetAuth(inv.hash) != nullptr;
+        }
     case MSG_ANCHOR_CONFIRM:
-        return panchorAwaitingConfirms->GetConfirm(inv.hash) != nullptr;
+        {
+            LOCK(cs_main);
+            return panchorAwaitingConfirms->GetConfirm(inv.hash) != nullptr;
+        }
     }
     // Don't know what it is, just say we already got one
     return true;
@@ -2932,6 +2938,9 @@ bool static ProcessMessage(CNode* pfrom, const std::string& strCommand, CDataStr
                 state->m_wtxid_relay = true;
                 ++g_wtxid_relay_peers;
             }
+        }
+        {
+            LOCK(cs_main);
             panchorAwaitingConfirms->ForEachConfirm([&connman, &msgMaker, &pfrom](const CAnchorConfirmMessage & confirm) {
                 CInv inv(MSG_ANCHOR_CONFIRM, confirm.GetHash());
                 LogPrint(BCLog::ANCHORING, "%s: inv: confirm message for NEW PEER, hash: %s, peer=%d\n", __func__, inv.hash.ToString(), pfrom->GetId());
