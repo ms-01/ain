@@ -32,6 +32,21 @@ inline bool IOErrorIsPermanent(int err)
 }
 
 /**
+ * Convert a socket timeout in seconds to milliseconds for WinSock SO_RCVTIMEO/SO_SNDTIMEO.
+ * Non-positive values map to 0 (no timeout). Values that would overflow uint32_t are clamped
+ * to std::numeric_limits<uint32_t>::max() (~49.7 days).
+ */
+constexpr uint32_t SocketTimeoutSecondsToMs(int timeout_sec) noexcept
+{
+    if (timeout_sec <= 0) return 0;
+    constexpr uint64_t MAX_SEC = std::numeric_limits<uint32_t>::max() / 1000U;
+    if (static_cast<uint64_t>(timeout_sec) > MAX_SEC) {
+        return std::numeric_limits<uint32_t>::max();
+    }
+    return static_cast<uint32_t>(timeout_sec) * 1000U;
+}
+
+/**
  * RAII helper class that manages a socket and closes it automatically when it goes out of scope.
  */
 class Sock

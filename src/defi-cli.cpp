@@ -15,6 +15,7 @@
 #include <rpc/protocol.h>
 #include <rpc/request.h>
 #include <tinyformat.h>
+#include <util/sock.h>
 #include <util/strencodings.h>
 #include <util/system.h>
 #include <util/translation.h>
@@ -214,11 +215,17 @@ public:
             if (fd == SOCKET_ERROR) continue;
 
             // Set the socket timeouts
+#ifdef WIN32
+            const DWORD timeout_ms = static_cast<DWORD>(SocketTimeoutSecondsToMs(m_timeout));
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+#else
             struct timeval tv;
-            tv.tv_sec = m_timeout;
+            tv.tv_sec = m_timeout > 0 ? m_timeout : 0;
             tv.tv_usec = 0;
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+#endif
 
             if (ConnectSocket(fd, ai->ai_addr, ai->ai_addrlen, error)) {
                 m_socket = fd;
