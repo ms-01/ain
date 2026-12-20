@@ -432,6 +432,48 @@ BOOST_AUTO_TEST_CASE(mn_checks_anchor_reward_tx_validation) {
         BOOST_CHECK(!resSigs.ok);
         BOOST_CHECK(resSigs.msg.find("signatures") != std::string::npos);
     }
+
+    // 5. Malformed/empty/truncated/oversized metadata rejected cleanly without throwing
+    {
+        // Empty payload
+        auto resEmptyOld = ApplyAnchorRewardTx(mnview, tx, 400, uint256(), {}, consensus);
+        BOOST_CHECK(!resEmptyOld.ok);
+        BOOST_CHECK_EQUAL(resEmptyOld.dbgMsg, "bad-ar-decode");
+
+        auto resEmptyPlus = ApplyAnchorRewardTxPlus(mnview, tx, 500, {}, consensus);
+        BOOST_CHECK(!resEmptyPlus.ok);
+        BOOST_CHECK_EQUAL(resEmptyPlus.dbgMsg, "bad-ar-decode");
+
+        // Truncated payload
+        CAnchorFinalizationMessage finMsgOld;
+        finMsgOld.btcTxHash = NextCheckTx();
+        finMsgOld.anchorHeight = 10;
+        CDataStream ssOld(SER_NETWORK, PROTOCOL_VERSION);
+        ssOld << finMsgOld;
+        const std::vector<unsigned char> truncOld(ssOld.begin(), ssOld.begin() + 5);
+        auto resTruncOld = ApplyAnchorRewardTx(mnview, tx, 400, uint256(), truncOld, consensus);
+        BOOST_CHECK(!resTruncOld.ok);
+        BOOST_CHECK_EQUAL(resTruncOld.dbgMsg, "bad-ar-decode");
+
+        CAnchorFinalizationMessagePlus finMsgPlus;
+        finMsgPlus.btcTxHash = NextCheckTx();
+        finMsgPlus.anchorHeight = 10;
+        CDataStream ssPlus(SER_NETWORK, PROTOCOL_VERSION);
+        ssPlus << finMsgPlus;
+        const std::vector<unsigned char> truncPlus(ssPlus.begin(), ssPlus.begin() + 5);
+        auto resTruncPlus = ApplyAnchorRewardTxPlus(mnview, tx, 500, truncPlus, consensus);
+        BOOST_CHECK(!resTruncPlus.ok);
+        BOOST_CHECK_EQUAL(resTruncPlus.dbgMsg, "bad-ar-decode");
+
+        // Oversized compact-size vector count (exceeds MAX_SIZE)
+        std::vector<unsigned char> oversizedPlus(ssPlus.begin(), ssPlus.end());
+        BOOST_REQUIRE(!oversizedPlus.empty());
+        oversizedPlus.pop_back();  // drop trailing 0-length sigs count
+        oversizedPlus.insert(oversizedPlus.end(), {0xfe, 0x00, 0x00, 0x00, 0x03});
+        auto resOversizedPlus = ApplyAnchorRewardTxPlus(mnview, tx, 500, oversizedPlus, consensus);
+        BOOST_CHECK(!resOversizedPlus.ok);
+        BOOST_CHECK_EQUAL(resOversizedPlus.dbgMsg, "bad-ar-decode");
+    }
 }
 
 BOOST_AUTO_TEST_CASE(mn_checks_oracle_price_feed_and_vault_price_valid) {
