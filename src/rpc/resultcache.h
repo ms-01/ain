@@ -2,7 +2,9 @@
 #define DEFI_RPC_RESULTCACHE_H
 
 #include <atomic>
+#include <cstddef>
 #include <dfi/balances.h>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -23,22 +25,33 @@ struct CGetBurnInfoResult {
 
 class RPCResultCache {
 public:
+    static constexpr size_t DEFAULT_MAX_ENTRIES = 1024;
+
     enum RPCCacheMode {
         None,
         Smart,
         All
     };
 
+    explicit RPCResultCache(size_t maxEntries = DEFAULT_MAX_ENTRIES) : maxEntries(maxEntries) {}
     void Init(RPCCacheMode mode);
     std::optional<UniValue> TryGet(const JSONRPCRequest &request);
     const UniValue& Set(const JSONRPCRequest &request, const UniValue &value);
     bool InvalidateCaches(bool force = false);
+    size_t Size() const;
 
 private:
-    AtomicMutex aMutex;
+    struct CacheEntry {
+        UniValue value;
+        std::list<std::string>::iterator lruIt;
+    };
+
+    mutable AtomicMutex aMutex;
     std::set<std::string> smartModeList{};
-    RPCCacheMode mode{RPCCacheMode::None};
-    std::map<std::string, UniValue> cacheMap{};
+    std::atomic<RPCCacheMode> mode{RPCCacheMode::None};
+    size_t maxEntries{DEFAULT_MAX_ENTRIES};
+    std::list<std::string> lruList{};
+    std::map<std::string, CacheEntry> cacheMap{};
     int cacheHeight{0};
 
 };
@@ -56,13 +69,24 @@ struct CMemoizedResultValue {
 
 class MemoizedResultCache {
 public:
+    static constexpr size_t DEFAULT_MAX_ENTRIES = 64;
+
+    explicit MemoizedResultCache(size_t maxEntries = DEFAULT_MAX_ENTRIES) : maxEntries(maxEntries) {}
     void Init(RPCResultCache::RPCCacheMode mode);
     CMemoizedResultValue GetOrDefault(const JSONRPCRequest &request);
     void Set(const JSONRPCRequest &request, const CMemoizedResultValue &value);
+    size_t Size() const;
 private:
-    AtomicMutex aMutex;
-    std::map<std::string, CMemoizedResultValue> cacheMap{};
-    RPCResultCache::RPCCacheMode mode{RPCResultCache::RPCCacheMode::None};
+    struct CacheEntry {
+        CMemoizedResultValue value;
+        std::list<std::string>::iterator lruIt;
+    };
+
+    mutable AtomicMutex aMutex;
+    size_t maxEntries{DEFAULT_MAX_ENTRIES};
+    std::list<std::string> lruList{};
+    std::map<std::string, CacheEntry> cacheMap{};
+    std::atomic<RPCResultCache::RPCCacheMode> mode{RPCResultCache::RPCCacheMode::None};
 };
 
 MemoizedResultCache& GetMemoizedResultCache();
