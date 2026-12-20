@@ -9,6 +9,7 @@
 #include <sync.h>
 
 #include <stdint.h>
+#include <string>
 #include <vector>
 
 extern RecursiveMutex cs_main;
@@ -21,6 +22,7 @@ class CBlock;
 class CBlockIndex;
 class CCustomCSView;
 class CTxMemPool;
+class CTxUndo;
 class UniValue;
 class CTransaction;
 
@@ -54,6 +56,9 @@ UniValue blockheaderToJSON(const CBlockIndex* tip, const CBlockIndex* blockindex
 
 /** Used by getblockstats to get feerates at different percentiles by weight  */
 void CalculatePercentilesByWeight(CAmount result[NUM_GETBLOCKSTATS_PERCENTILES], std::vector<std::pair<CAmount, int64_t>>& scores, int64_t total_weight);
+
+/** Used by getblockstats to compute per-transaction DFI output/input totals, fee, and UTXO size delta safely. */
+bool CalculateBlockStatsTxDfi(const CTransaction& tx, const CTxUndo* txundo, bool loop_outputs, bool loop_inputs, CAmount& tx_total_out, CAmount& txfee, int64_t& utxo_size_inc, std::string& err);
 
 /** Build next-block DVM signing parameters (sighash lookup table and fork_id) as JSON */
 UniValue BuildSigningInfo(int tipHeight, const Consensus::Params& consensusParams);

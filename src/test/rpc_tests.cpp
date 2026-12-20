@@ -12,12 +12,14 @@
 
 #include <consensus/params.h>
 #include <core_io.h>
+#include <dfi/accounts.h>
 #include <dfi/mn_rpc.h>
 #include <init.h>
 #include <interfaces/chain.h>
 #include <key.h>
 #include <key_io.h>
 #include <primitives/transaction.h>
+#include <undo.h>
 #include <util/rbf.h>
 #include <script/interpreter.h>
 #include <script/signingprovider.h>
@@ -1653,6 +1655,123 @@ BOOST_AUTO_TEST_CASE(rpc_pagination_limit_validation)
     // Negative configured cap
     gArgs.ForceSetArg("-rpcmaxpaginationlimit", "-5");
     checkInvalidParam([] { GetMaxRPCPaginationLimit(); });
+}
+
+BOOST_AUTO_TEST_CASE(rpc_getblockstats_dfi_fee_accounting)
+{
+    constexpr int64_t per_utxo_overhead = sizeof(COutPoint) + sizeof(uint32_t) + sizeof(bool);
+    const CScript script = CScript() << OP_TRUE;
+    const uint256 prevhash = uint256S("01");
+
+    // 1. Non-DFI outputs exceeding DFI inputs and non-DFI inputs must be ignored for fee/total_out,
+    //    while still counting toward utxo_size_inc.
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(COutPoint(prevhash, 0));
+        mtx.vin.emplace_back(COutPoint(prevhash, 1));
+        mtx.vout.emplace_back(90 * COIN, script, DCT_ID{0});
+        mtx.vout.emplace_back(5000 * COIN, script, DCT_ID{1});
+
+        CTxUndo txundo;
+        txundo.vprevout.emplace_back(CTxOut(100 * COIN, script, DCT_ID{0}), 1, false);
+        txundo.vprevout.emplace_back(CTxOut(20 * COIN, script, DCT_ID{2}), 1, false);
+
+        int64_t expected_utxo_size_inc = 0;
+        for (const auto& out : mtx.vout) {
+            expected_utxo_size_inc += GetSerializeSize(out, PROTOCOL_VERSION) + per_utxo_overhead;
+        }
+        for (const auto& coin : txundo.vprevout) {
+            expected_utxo_size_inc -= GetSerializeSize(coin.out, PROTOCOL_VERSION) + per_utxo_overhead;
+        }
+
+        CAmount tx_total_out = 0;
+        CAmount txfee = 0;
+        int64_t utxo_size_inc = 0;
+        std::string err;
+        BOOST_CHECK(CalculateBlockStatsTxDfi(CTransaction(mtx), &txundo, true, true, tx_total_out, txfee, utxo_size_inc, err));
+        BOOST_CHECK(err.empty());
+        BOOST_CHECK_EQUAL(tx_total_out, 90 * COIN);
+        BOOST_CHECK_EQUAL(txfee, 10 * COIN);
+        BOOST_CHECK_EQUAL(utxo_size_inc, expected_utxo_size_inc);
+    }
+
+    // 2. AccountToUtxos minted DFI outputs (index >= mintingOutputsStart) stay excluded.
+    {
+        CAccountToUtxosMessage msg;
+        msg.mintingOutputsStart = 1;
+        CDataStream metadata(DfTxMarker, SER_NETWORK, PROTOCOL_VERSION);
+        metadata << static_cast<unsigned char>(CustomTxType::AccountToUtxos) << msg;
+        CScript metadata_script;
+        metadata_script << OP_RETURN << ToByteVector(metadata);
+
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(COutPoint(prevhash, 0));
+        mtx.vout.emplace_back(0, metadata_script, DCT_ID{0});
+        mtx.vout.emplace_back(50 * COIN, script, DCT_ID{0});
+
+        CTxUndo txundo;
+        txundo.vprevout.emplace_back(CTxOut(1 * COIN, script, DCT_ID{0}), 1, false);
+
+        CAmount tx_total_out = 0;
+        CAmount txfee = 0;
+        int64_t utxo_size_inc = 0;
+        std::string err;
+        BOOST_CHECK(CalculateBlockStatsTxDfi(CTransaction(mtx), &txundo, true, true, tx_total_out, txfee, utxo_size_inc, err));
+        BOOST_CHECK(err.empty());
+        BOOST_CHECK_EQUAL(tx_total_out, 0);
+        BOOST_CHECK_EQUAL(txfee, 1 * COIN);
+    }
+
+    // 3. Negative DFI fee returns error instead of aborting via assert.
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(COutPoint(prevhash, 0));
+        mtx.vout.emplace_back(11 * COIN, script, DCT_ID{0});
+
+        CTxUndo txundo;
+        txundo.vprevout.emplace_back(CTxOut(10 * COIN, script, DCT_ID{0}), 1, false);
+
+        CAmount tx_total_out = 0;
+        CAmount txfee = 0;
+        int64_t utxo_size_inc = 0;
+        std::string err;
+        BOOST_CHECK(!CalculateBlockStatsTxDfi(CTransaction(mtx), &txundo, true, true, tx_total_out, txfee, utxo_size_inc, err));
+        BOOST_CHECK(!err.empty());
+    }
+
+    // 4. Signed int64_t overflow on DFI outputs is rejected safely.
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(COutPoint(prevhash, 0));
+        mtx.vout.emplace_back(MAX_MONEY, script, DCT_ID{0});
+        mtx.vout.emplace_back(1, script, DCT_ID{0});
+
+        CAmount tx_total_out = 0;
+        CAmount txfee = 0;
+        int64_t utxo_size_inc = 0;
+        std::string err;
+        BOOST_CHECK(!CalculateBlockStatsTxDfi(CTransaction(mtx), nullptr, true, false, tx_total_out, txfee, utxo_size_inc, err));
+        BOOST_CHECK(!err.empty());
+    }
+
+    // 5. Signed int64_t overflow on DFI inputs is rejected safely.
+    {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(COutPoint(prevhash, 0));
+        mtx.vin.emplace_back(COutPoint(prevhash, 1));
+        mtx.vout.emplace_back(1, script, DCT_ID{0});
+
+        CTxUndo txundo;
+        txundo.vprevout.emplace_back(CTxOut(MAX_MONEY, script, DCT_ID{0}), 1, false);
+        txundo.vprevout.emplace_back(CTxOut(1, script, DCT_ID{0}), 1, false);
+
+        CAmount tx_total_out = 0;
+        CAmount txfee = 0;
+        int64_t utxo_size_inc = 0;
+        std::string err;
+        BOOST_CHECK(!CalculateBlockStatsTxDfi(CTransaction(mtx), &txundo, true, true, tx_total_out, txfee, utxo_size_inc, err));
+        BOOST_CHECK(!err.empty());
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
