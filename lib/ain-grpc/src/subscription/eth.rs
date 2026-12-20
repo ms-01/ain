@@ -20,6 +20,7 @@ use tokio::runtime::Handle as AsyncHandle;
 use crate::{
     errors::RPCError,
     subscription::{PubSubResult, Subscription, SubscriptionParams, SyncStatus},
+    sync::compute_highest_block,
 };
 
 /// Builds the filter criteria of a log subscription from the subscription params.
@@ -196,16 +197,18 @@ impl MetachainPubSubServer for MetachainPubSubModule {
                     let get_sync_status = || -> Result<SyncStatus, anyhow::Error> {
                         let (current, highest) = ain_cpp_imports::get_sync_status()
                             .map_err(|_| format_err!("failed to get sync status"))?;
+                        if current < 0 {
+                            return Err(format_err!("Block index not available"));
+                        }
                         let current_block = handler
                             .storage
                             .get_latest_block()?
                             .ok_or(format_err!("Unable to find latest block"))?
                             .header
                             .number;
-                        let diff = U256::from(highest.saturating_sub(current));
-                        let highest_block = current_block.saturating_add(diff);
+                        let highest_block = compute_highest_block(current_block, current, highest);
                         Ok(SyncStatus {
-                            syncing: current != highest,
+                            syncing: current < highest,
                             starting_block: handler.block.get_starting_block_number(),
                             current_block,
                             highest_block,
