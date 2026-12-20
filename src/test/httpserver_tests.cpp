@@ -4,6 +4,7 @@
 
 #include <httpserver.h>
 #include <netaddress.h>
+#include <util/sock.h>
 #include <util/threadpool.h>
 #include <util/url.h>
 
@@ -13,6 +14,7 @@
 
 #include <chrono>
 #include <future>
+#include <limits>
 #include <string>
 
 BOOST_FIXTURE_TEST_SUITE(httpserver_tests, BasicTestingSetup)
@@ -221,6 +223,22 @@ BOOST_AUTO_TEST_CASE(threadpool_concurrent_execution_and_interrupt)
     pool.Stop();
     BOOST_CHECK_EQUAL(pool.WorkersCount(), 0U);
     BOOST_CHECK_EQUAL(pool.WorkQueueSize(), 0U);
+}
+
+BOOST_AUTO_TEST_CASE(socket_timeout_seconds_to_ms)
+{
+    static_assert(SocketTimeoutSecondsToMs(0) == 0U);
+    static_assert(SocketTimeoutSecondsToMs(900) == 900000U);
+    static_assert(SocketTimeoutSecondsToMs(4294967) == 4294967000U);
+    static_assert(SocketTimeoutSecondsToMs(4294968) == std::numeric_limits<uint32_t>::max());
+
+    BOOST_CHECK_EQUAL(SocketTimeoutSecondsToMs(0), 0U);
+    BOOST_CHECK_EQUAL(SocketTimeoutSecondsToMs(-1), 0U);
+    BOOST_CHECK_EQUAL(SocketTimeoutSecondsToMs(std::numeric_limits<int>::min()), 0U);
+    BOOST_CHECK_EQUAL(SocketTimeoutSecondsToMs(900), 900000U);
+    BOOST_CHECK_EQUAL(SocketTimeoutSecondsToMs(4294967), 4294967000U);
+    BOOST_CHECK_EQUAL(SocketTimeoutSecondsToMs(4294968), std::numeric_limits<uint32_t>::max());
+    BOOST_CHECK_EQUAL(SocketTimeoutSecondsToMs(std::numeric_limits<int>::max()), std::numeric_limits<uint32_t>::max());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
