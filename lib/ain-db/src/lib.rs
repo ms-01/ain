@@ -11,7 +11,7 @@ use anyhow::format_err;
 use log::debug;
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamily, ColumnFamilyDescriptor, DBCompressionType, DBIterator,
-    Direction, IteratorMode, Options, DB,
+    Direction, IteratorMode, Options, WriteBatch, DB,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
@@ -100,6 +100,11 @@ impl Rocks {
 
     fn delete_cf(&self, cf: &ColumnFamily, key: &[u8]) -> Result<()> {
         self.0.delete_cf(cf, key)?;
+        Ok(())
+    }
+
+    pub fn write(&self, batch: WriteBatch) -> Result<()> {
+        self.0.write(batch)?;
         Ok(())
     }
 
@@ -269,6 +274,17 @@ where
 
     pub fn delete(&self, key: &C::Index) -> Result<()> {
         self.backend.delete_cf(self.handle()?, &C::key(key)?)
+    }
+
+    pub fn put_batch(&self, batch: &mut WriteBatch, key: &C::Index, value: &C::Type) -> Result<()> {
+        let serialized_value = bincode::serialize(value)?;
+        batch.put_cf(self.handle()?, C::key(key)?, serialized_value);
+        Ok(())
+    }
+
+    pub fn delete_batch(&self, batch: &mut WriteBatch, key: &C::Index) -> Result<()> {
+        batch.delete_cf(self.handle()?, C::key(key)?);
+        Ok(())
     }
 
     pub fn iter(
@@ -595,5 +611,47 @@ mod tests {
         let rocks_err = Rocks::open(&missing_path, vec![], Some(opts)).unwrap_err();
         assert!(rocks_err.to_string().contains("RocksDB Error:"));
         let _: &dyn Error = &rocks_err;
+    }
+
+    #[test]
+    fn write_batch_applies_puts_and_deletes_atomically() {
+        let dir = TempDbDir::new("write_batch");
+        let db = open_test_db(&dir);
+        let col = LedgerColumn::<ItemsCol> {
+            backend: Arc::clone(&db),
+            column: PhantomData,
+        };
+
+        let v1 = TestValue {
+            label: "one".to_string(),
+            amount: 1,
+        };
+        let v2 = TestValue {
+            label: "two".to_string(),
+            amount: 2,
+        };
+        let v3 = TestValue {
+            label: "three".to_string(),
+            amount: 3,
+        };
+
+        col.put(&1, &v1).unwrap();
+        col.put(&2, &v2).unwrap();
+
+        let mut batch = WriteBatch::default();
+        col.delete_batch(&mut batch, &1).unwrap();
+        col.put_batch(&mut batch, &2, &v3).unwrap();
+        col.put_batch(&mut batch, &3, &v3).unwrap();
+
+        // Uncommitted batch must not be visible yet
+        assert_eq!(col.get(&1).unwrap(), Some(v1));
+        assert_eq!(col.get(&2).unwrap(), Some(v2));
+        assert_eq!(col.get(&3).unwrap(), None);
+
+        db.write(batch).unwrap();
+
+        assert_eq!(col.get(&1).unwrap(), None);
+        assert_eq!(col.get(&2).unwrap(), Some(v3.clone()));
+        assert_eq!(col.get(&3).unwrap(), Some(v3));
     }
 }

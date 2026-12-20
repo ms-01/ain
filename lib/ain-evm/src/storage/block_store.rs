@@ -282,44 +282,53 @@ impl Rollback for BlockStore {
                 "[disconnect_latest_block] disconnecting block number : {:x?}",
                 block.header.number
             );
+            let mut batch = rocksdb::WriteBatch::default();
+
             let transactions_cf = self.column::<columns::Transactions>();
             let receipts_cf = self.column::<columns::Receipts>();
             for tx in &block.transactions {
-                transactions_cf.delete(&tx.hash())?;
-                receipts_cf.delete(&tx.hash())?;
+                transactions_cf.delete_batch(&mut batch, &tx.hash())?;
+                receipts_cf.delete_batch(&mut batch, &tx.hash())?;
             }
 
             let blocks_cf = self.column::<columns::Blocks>();
-            blocks_cf.delete(&block.header.number)?;
+            blocks_cf.delete_batch(&mut batch, &block.header.number)?;
 
             let blocks_map_cf = self.column::<columns::BlockMap>();
-            blocks_map_cf.delete(&block.header.hash())?;
+            blocks_map_cf.delete_batch(&mut batch, &block.header.hash())?;
 
-            if let Some(block) = self.get_block_by_hash(&block.header.parent_hash)? {
-                let latest_block_cf = self.column::<columns::LatestBlockNumber>();
-                // latest_block_cf.put(&"", &block.header.number)?;
-                latest_block_cf.put(&String::new(), &block.header.number)?;
+            let latest_block_cf = self.column::<columns::LatestBlockNumber>();
+            if let Some(parent_block) = self.get_block_by_hash(&block.header.parent_hash)? {
+                latest_block_cf.put_batch(
+                    &mut batch,
+                    &String::new(),
+                    &parent_block.header.number,
+                )?;
+            } else {
+                latest_block_cf.delete_batch(&mut batch, &String::new())?;
             }
 
             let logs_cf = self.column::<columns::AddressLogsMap>();
-            logs_cf.delete(&block.header.number)?;
+            logs_cf.delete_batch(&mut batch, &block.header.number)?;
 
+            // Retain AddressCodeMap entries (keyed by (address, code_hash)) so earlier blocks
+            // referencing the same bytecode remain intact; only drop the per-block index.
             let block_deployed_codes_cf = self.column::<columns::BlockDeployedCodeHashes>();
-            let address_codes_cf = self.column::<columns::AddressCodeMap>();
-
             for item in block_deployed_codes_cf.iter(
                 Some((block.header.number, H160::zero())),
                 rocksdb::Direction::Forward,
             )? {
-                let ((block_number, address), hash) = item?;
+                let ((block_number, address), _hash) = item?;
 
                 if block_number == block.header.number {
-                    address_codes_cf.delete(&(address, hash))?;
-                    block_deployed_codes_cf.delete(&(block.header.number, address))?;
+                    block_deployed_codes_cf
+                        .delete_batch(&mut batch, &(block.header.number, address))?;
                 } else {
                     break;
                 }
             }
+
+            self.0.write(batch)?;
         }
         Ok(())
     }
@@ -589,7 +598,8 @@ mod tests {
         let state_hash = store.hash_db_state().unwrap();
         assert!(!state_hash.is_empty());
 
-        // Disconnect block 2 -> block 2, tx2, rec2, logs@2, and all block-2 deployed code removed; latest rolls back to block 1
+        // Disconnect block 2 -> block 2, tx2, rec2, logs@2, and block-2 deployed-code index removed;
+        // AddressCodeMap entries are retained; latest rolls back to block 1
         store.disconnect_latest_block().unwrap();
         assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b1_hash);
         assert!(store.get_block_by_number(&U256::from(2)).unwrap().is_none());
@@ -597,9 +607,18 @@ mod tests {
         assert!(store.get_transaction_by_hash(&tx2.hash()).unwrap().is_none());
         assert!(store.get_receipt(&tx2.hash()).unwrap().is_none());
         assert!(store.get_logs(&U256::from(2)).unwrap().is_none());
-        assert!(store.get_code_by_hash(addr2, &code2_hash).unwrap().is_none());
-        assert!(store.get_code_by_hash(addr2_mid, &code2_mid_hash).unwrap().is_none());
-        assert!(store.get_code_by_hash(addr2_max, &code2_max_hash).unwrap().is_none());
+        assert_eq!(
+            store.get_code_by_hash(addr2, &code2_hash).unwrap().unwrap(),
+            vec![0x60, 0x02]
+        );
+        assert_eq!(
+            store.get_code_by_hash(addr2_mid, &code2_mid_hash).unwrap().unwrap(),
+            vec![0x60, 0x03]
+        );
+        assert_eq!(
+            store.get_code_by_hash(addr2_max, &code2_max_hash).unwrap().unwrap(),
+            vec![0x60, 0x04]
+        );
         let block_deployed_codes_cf = store.column::<columns::BlockDeployedCodeHashes>();
         assert!(block_deployed_codes_cf.get(&(U256::from(2), addr2)).unwrap().is_none());
         assert!(block_deployed_codes_cf.get(&(U256::from(2), addr2_mid)).unwrap().is_none());
@@ -631,5 +650,161 @@ mod tests {
         assert!(matches!(DumpArg::try_from("blockmap".to_string()), Ok(DumpArg::BlockMap)));
         assert!(matches!(DumpArg::try_from("logs".to_string()), Ok(DumpArg::Logs)));
         assert!(DumpArg::try_from("invalid".to_string()).is_err());
+    }
+
+    #[test]
+    fn disconnect_latest_block_preserves_shared_code_handles_genesis_and_persists_on_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "ain_evm_block_store_genesis_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let shared_addr = H160::from_low_u64_be(0xabcd);
+        let shared_code_hash = H256::from_low_u64_be(0x5a1e);
+        let shared_code = vec![0x60, 0x42, 0x60, 0x00, 0x52];
+        let b1_only_addr = H160::from_low_u64_be(0xd00d);
+        let b1_only_code_hash = H256::from_low_u64_be(0xb10c);
+        let b1_only_code = vec![0x60, 0x99];
+
+        let tx0 = sample_tx(0, 0x100);
+        let block0 = sample_block(0, H256::zero(), vec![tx0.clone()]);
+        let b0_hash = block0.header.hash();
+        let rec0 = sample_receipt(&tx0, &block0, 0);
+
+        let tx1 = sample_tx(1, 0x200);
+        let block1 = sample_block(1, b0_hash, vec![tx1.clone()]);
+        let b1_hash = block1.header.hash();
+        let rec1 = sample_receipt(&tx1, &block1, 0);
+
+        {
+            let store = BlockStore::new(&dir).expect("open BlockStore");
+
+            // Disconnecting an empty store is a no-op
+            store.disconnect_latest_block().unwrap();
+            assert!(store.get_latest_block().unwrap().is_none());
+
+            // Insert genesis (block 0) and block 1 sharing (shared_addr, shared_code_hash)
+            store.put_block(&block0).unwrap();
+            store.put_latest_block(Some(&block0)).unwrap();
+            store.put_receipts(vec![rec0]).unwrap();
+            store
+                .put_logs(
+                    shared_addr,
+                    vec![sample_log(tx0.hash(), &block0, shared_addr, 0)],
+                    U256::zero(),
+                )
+                .unwrap();
+            store
+                .put_code(U256::zero(), shared_addr, &shared_code_hash, &shared_code)
+                .unwrap();
+
+            store.put_block(&block1).unwrap();
+            store.put_latest_block(Some(&block1)).unwrap();
+            store.put_receipts(vec![rec1]).unwrap();
+            store
+                .put_logs(
+                    b1_only_addr,
+                    vec![sample_log(tx1.hash(), &block1, b1_only_addr, 0)],
+                    U256::from(1),
+                )
+                .unwrap();
+            store
+                .put_code(U256::from(1), shared_addr, &shared_code_hash, &shared_code)
+                .unwrap();
+            store
+                .put_code(U256::from(1), b1_only_addr, &b1_only_code_hash, &b1_only_code)
+                .unwrap();
+            store.flush().unwrap();
+
+            // Disconnect block 1: rolls back to genesis and preserves shared & historical bytecode
+            store.disconnect_latest_block().unwrap();
+            assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b0_hash);
+            assert!(store.get_block_by_number(&U256::from(1)).unwrap().is_none());
+            assert!(store.get_block_by_hash(&b1_hash).unwrap().is_none());
+            assert!(store.get_transaction_by_hash(&tx1.hash()).unwrap().is_none());
+            assert!(store.get_receipt(&tx1.hash()).unwrap().is_none());
+            assert!(store.get_logs(&U256::from(1)).unwrap().is_none());
+            assert_eq!(
+                store
+                    .get_code_by_hash(shared_addr, &shared_code_hash)
+                    .unwrap()
+                    .unwrap(),
+                shared_code
+            );
+            assert_eq!(
+                store
+                    .get_code_by_hash(b1_only_addr, &b1_only_code_hash)
+                    .unwrap()
+                    .unwrap(),
+                b1_only_code
+            );
+
+            let deployed_cf = store.column::<columns::BlockDeployedCodeHashes>();
+            assert!(deployed_cf.get(&(U256::from(1), shared_addr)).unwrap().is_none());
+            assert!(deployed_cf.get(&(U256::from(1), b1_only_addr)).unwrap().is_none());
+            assert_eq!(
+                deployed_cf.get(&(U256::zero(), shared_addr)).unwrap(),
+                Some(shared_code_hash)
+            );
+        }
+
+        // Reopen and verify block 1 disconnect persisted, then disconnect genesis (block 0)
+        {
+            let store = BlockStore::new(&dir).expect("reopen BlockStore after block 1 disconnect");
+            assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b0_hash);
+            assert!(store.get_block_by_number(&U256::from(1)).unwrap().is_none());
+            assert_eq!(
+                store
+                    .get_code_by_hash(shared_addr, &shared_code_hash)
+                    .unwrap()
+                    .unwrap(),
+                shared_code
+            );
+
+            store.disconnect_latest_block().unwrap();
+            assert!(store.get_latest_block().unwrap().is_none());
+            assert!(store
+                .column::<columns::LatestBlockNumber>()
+                .get(&String::new())
+                .unwrap()
+                .is_none());
+            assert!(store.get_block_by_number(&U256::zero()).unwrap().is_none());
+            assert!(store.get_block_by_hash(&b0_hash).unwrap().is_none());
+            assert!(store.get_transaction_by_hash(&tx0.hash()).unwrap().is_none());
+            assert!(store.get_receipt(&tx0.hash()).unwrap().is_none());
+            assert!(store.get_logs(&U256::zero()).unwrap().is_none());
+            assert!(store
+                .column::<columns::BlockDeployedCodeHashes>()
+                .get(&(U256::zero(), shared_addr))
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                store
+                    .get_code_by_hash(shared_addr, &shared_code_hash)
+                    .unwrap()
+                    .unwrap(),
+                shared_code
+            );
+
+            // Second disconnect on empty store remains a no-op
+            store.disconnect_latest_block().unwrap();
+            assert!(store.get_latest_block().unwrap().is_none());
+        }
+
+        // Reopen after genesis disconnect and verify LatestBlockNumber stays deleted
+        {
+            let store = BlockStore::new(&dir).expect("reopen BlockStore after genesis disconnect");
+            assert!(store.get_latest_block().unwrap().is_none());
+            assert!(store
+                .column::<columns::LatestBlockNumber>()
+                .get(&String::new())
+                .unwrap()
+                .is_none());
+            assert!(store.get_block_by_number(&U256::zero()).unwrap().is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
