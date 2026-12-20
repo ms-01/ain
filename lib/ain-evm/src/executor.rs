@@ -762,7 +762,7 @@ impl<'backend> AinExecutor<'backend> {
                     symbol
                 );
 
-                let storage = dst20_name_info(dvm_block.unwrap_or(0), &name, &symbol);
+                let storage = dst20_name_info(dvm_block.unwrap_or(0), &name, &symbol)?;
 
                 self.update_storage(address, storage)?;
                 let (tx, receipt) = rename_contract_tx(token_id, &base_fee)?;
