@@ -326,9 +326,9 @@ impl EVMBackend {
     ) -> Result<()> {
         if df25_active {
             for address in self.overlay.deletes.drain() {
-                self.state
-                    .remove(address.as_bytes())
-                    .expect("Error removing address in state");
+                self.state.remove(address.as_bytes()).map_err(|e| {
+                    BackendError::TrieError(format!("Error removing address in state: {e}"))
+                })?;
 
                 if !is_miner {
                     self.trie_store.trie_db.trie_remove(address.as_bytes());
@@ -355,9 +355,9 @@ impl EVMBackend {
             }
 
             if !df25_active && self.overlay.deletes.contains(&address) {
-                self.state
-                    .remove(address.as_bytes())
-                    .expect("Error removing address in state");
+                self.state.remove(address.as_bytes()).map_err(|e| {
+                    BackendError::TrieError(format!("Error removing address in state: {e}"))
+                })?;
 
                 if !is_miner {
                     self.trie_store.trie_db.trie_remove(address.as_bytes());
@@ -373,14 +373,16 @@ impl EVMBackend {
                     .trie_restore(address.as_bytes(), None, account.storage_root.into())
                     .map_err(|e| BackendError::TrieRestoreFailed(e.to_string()))?;
 
-                storage.into_iter().for_each(|(k, v)| {
+                for (k, v) in storage {
                     trace!(
                         "Apply::Modify storage {address:?}, key: {:x} value: {:x}",
                         k,
                         v
                     );
-                    let _ = storage_trie.insert(k.as_bytes(), v.as_bytes());
-                });
+                    storage_trie
+                        .insert(k.as_bytes(), v.as_bytes())
+                        .map_err(|e| BackendError::TrieError(e.to_string()))?;
+                }
                 account.storage_root = storage_trie.commit().into();
             }
 
