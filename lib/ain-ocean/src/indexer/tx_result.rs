@@ -11,7 +11,7 @@ pub fn index(
     result_ptr: usize,
 ) -> Result<()> {
     let txid = Txid::from_byte_array(tx_hash);
-    let result = TxResult::from((tx_type, result_ptr));
+    let result = TxResult::try_from((tx_type, result_ptr))?;
     services.result.put(&txid, &result)
 }
 
@@ -67,5 +67,26 @@ mod tests {
             env.services.result.get(&txid).unwrap().unwrap(),
             TxResult::None
         ));
+    }
+
+    #[test]
+    fn test_tx_result_index_rejects_null_and_misaligned_pointers() {
+        let env = TestServices::new("tx-result-invalid-ptr");
+        let tx_hash = [9u8; 32];
+        let txid = Txid::from_byte_array(tx_hash);
+
+        assert!(index(&env.services, CustomTxType::PoolSwap as u8, tx_hash, 0).is_err());
+        assert!(index(&env.services, CustomTxType::PoolSwapV2 as u8, tx_hash, 0).is_err());
+
+        let buf = [0u64; 4];
+        let misaligned_ptr = buf.as_ptr() as usize + 1;
+        assert!(index(
+            &env.services,
+            CustomTxType::PoolSwap as u8,
+            tx_hash,
+            misaligned_ptr
+        )
+        .is_err());
+        assert!(env.services.result.get(&txid).unwrap().is_none());
     }
 }

@@ -798,9 +798,23 @@ fn evm_try_unsafe_make_signed_tx(raw_tx: &str) -> Result<usize> {
     Ok(ptr as *const SignedTx as usize)
 }
 
+fn try_take_signed_tx(instance: usize) -> Result<Box<SignedTx>> {
+    if instance == 0 {
+        return Err(format_err!("SignedTx pointer is null").into());
+    }
+    let align = std::mem::align_of::<SignedTx>();
+    if instance % align != 0 {
+        return Err(format_err!(
+            "SignedTx pointer {instance:#x} is misaligned (required alignment {align})"
+        )
+        .into());
+    }
+    Ok(unsafe { Box::from_raw(instance as *mut SignedTx) })
+}
+
 #[ffi_fallible]
 fn evm_try_unsafe_cache_signed_tx(raw_tx: &str, instance: usize) -> Result<()> {
-    let signed_tx = unsafe { Box::from_raw(instance as *mut SignedTx) };
+    let signed_tx = try_take_signed_tx(instance)?;
     SERVICES
         .evm
         .core
@@ -914,4 +928,26 @@ fn evm_try_unsafe_rename_dst20(
 #[ffi_fallible]
 fn evm_try_get_hash_db_state() -> Result<String> {
     SERVICES.evm.storage.hash_db_state()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::try_take_signed_tx;
+    use ain_evm::transaction::SignedTx;
+
+    #[test]
+    fn test_try_take_signed_tx_rejects_null_pointer() {
+        assert!(try_take_signed_tx(0).is_err());
+    }
+
+    #[test]
+    fn test_try_take_signed_tx_rejects_misaligned_pointer() {
+        let align = std::mem::align_of::<SignedTx>();
+        assert!(align > 1);
+        let buf = [0u64; 16];
+        let misaligned_ptr = buf.as_ptr() as usize + 1;
+        assert_ne!(misaligned_ptr % align, 0);
+
+        assert!(try_take_signed_tx(misaligned_ptr).is_err());
+    }
 }
