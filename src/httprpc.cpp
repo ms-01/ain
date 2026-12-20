@@ -376,11 +376,12 @@ static bool InitRPCAuthentication()
         LogPrintf("Config options rpcuser and rpcpassword will soon be deprecated. Locally-run instances may remove rpcuser to use cookie-based auth, or may be replaced with rpcauth. Please see share/rpcauth for rpcauth auth generation.\n");
         strRPCUserColonPass = gArgs.GetArg("-rpcuser", "") + ":" + gArgs.GetArg("-rpcpassword", "");
     }
-    // Parse the -rpcauth entries once at startup, so that a malformed entry is
-    // reported as a configuration error instead of silently failing every
-    // multi-user login later on. The accepted grammar is the very same one the
-    // runtime authentication path uses (name, salt and hash separated by ':' or
-    // '$'), therefore no working configuration is rejected here.
+    // Parse the -rpcauth entries once at startup, warning and ignoring any
+    // malformed or legacy plaintext entry (e.g. <user>:<password>) instead of
+    // aborting startup or silently failing every multi-user login later on.
+    // The accepted grammar is the very same one the runtime authentication path
+    // uses (name, salt and hash separated by ':' or '$'), therefore no working
+    // configuration is rejected here.
     for (const std::string& strRPCAuth : gArgs.GetArgs("-rpcauth")) {
         if (strRPCAuth.empty()) {
             // An empty value is ignored, just like it is at runtime.
@@ -390,11 +391,8 @@ static bool InitRPCAuthentication()
         boost::split(vFields, strRPCAuth, boost::is_any_of(":$"));
         if (vFields.size() != 3) {
             // Do not log the value itself, it may contain credentials.
-            LogPrintf("Invalid -rpcauth argument.\n");
-            uiInterface.ThreadSafeMessageBox(
-                _("Invalid -rpcauth argument. Expected the format <user>:<salt>$<hash>.").translated,
-                "", CClientUIInterface::MSG_ERROR);
-            return false;
+            InitWarning(_("Invalid -rpcauth argument. Expected the format <user>:<salt>$<hash>. Ignoring entry.").translated);
+            continue;
         }
         g_rpcauth.push_back(std::move(vFields));
     }

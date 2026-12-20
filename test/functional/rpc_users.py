@@ -5,7 +5,6 @@
 """Test multiple RPC users."""
 
 from test_framework.test_framework import DefiTestFramework
-from test_framework.test_node import ErrorMatch
 from test_framework.util import (
     assert_equal,
     get_datadir_path,
@@ -126,20 +125,39 @@ class HTTPBasicsTest(DefiTestFramework):
 
         self.test_auth(self.nodes[1], self.rpcuser, self.rpcpassword)
 
-        ###############################################################
-        # Check that a malformed -rpcauth aborts the node startup    #
-        ###############################################################
-        self.log.info("Check that an invalid -rpcauth aborts the startup")
-        self.stop_node(1)
-        self.nodes[1].assert_start_raises_init_error(
-            extra_args=["-rpcauth=foo"],
-            expected_msg="Unable to start HTTP server",
-            match=ErrorMatch.PARTIAL_REGEX,
+        ######################################################################
+        # Check that malformed / legacy plaintext -rpcauth warns and ignores #
+        ######################################################################
+        self.log.info(
+            "Check that malformed and legacy plaintext -rpcauth warn without aborting startup"
         )
-        self.nodes[1].assert_start_raises_init_error(
-            extra_args=["-rpcauth=foo:bar"],
-            expected_msg="Unable to start HTTP server",
-            match=ErrorMatch.PARTIAL_REGEX,
+        self.stop_node(1)
+        legacy_user = "legacyuser"
+        legacy_pass = "supersecretpw"
+        debug_log_path = os.path.join(self.nodes[1].datadir, self.chain, "debug.log")
+        log_offset = os.path.getsize(debug_log_path)
+
+        self.start_node(
+            1,
+            extra_args=[
+                "-rpcauth=foo",
+                "-rpcauth={}:{}".format(legacy_user, legacy_pass),
+            ],
+        )
+        # Ignored legacy plaintext entry must not authenticate
+        assert_equal(401, call_with_auth(self.nodes[1], legacy_user, legacy_pass).status)
+        # Existing rpcuser/rpcpassword must still authenticate
+        assert_equal(200, call_with_auth(self.nodes[1], self.rpcuser, self.rpcpassword).status)
+        self.stop_node(1)
+
+        with open(debug_log_path, "r", encoding="utf8") as f:
+            f.seek(log_offset)
+            new_log = f.read()
+        assert "Invalid -rpcauth argument" in new_log, (
+            "Expected warning for invalid -rpcauth argument in debug.log"
+        )
+        assert legacy_pass not in new_log, (
+            "Legacy plaintext rpcauth password leaked into debug.log"
         )
 
         self.log.info("Check that an empty -rpcauth is still accepted")

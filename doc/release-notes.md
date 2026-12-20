@@ -275,14 +275,14 @@ CLI and RPC operational hardening
   exceeded`) instead of a bare status code. **Clients that specifically check
   for the status code 500 have to be adapted.**
 
-- A malformed `-rpcauth` value now aborts the node startup instead of being
-  silently ignored (upstream Bitcoin Core #20461). The accepted format is
-  unchanged (`<user>:<salt>$<hash>`, see `share/rpcauth`); an empty value is
-  still ignored. A malformed entry is reported as
-  `Invalid -rpcauth argument. Expected the format <user>:<salt>$<hash>.` and the
-  node stops with `Error: Unable to start HTTP server. See debug log for
-  details.` **Operators with a broken `-rpcauth` configuration have to fix it
-  before upgrading**, as such a node now refuses to start.
+- A malformed or legacy plaintext `-rpcauth` value (such as
+  `<user>:<password>`) now logs a warning and is ignored instead of aborting
+  node startup. The accepted format is unchanged (`<user>:<salt>$<hash>`, see
+  `share/rpcauth`); an empty value is still ignored. An invalid entry logs
+  `Warning: Invalid -rpcauth argument. Expected the format <user>:<salt>$<hash>. Ignoring entry.`
+  without printing the raw credential value, and startup continues normally
+  (preserving compatibility with legacy desktop wallets that write plaintext
+  `rpcauth` entries).
 
 - With `-blocksonly` the node no longer maintains fee estimates (upstream
   Bitcoin Core #18766), because the estimates could never be updated without
