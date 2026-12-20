@@ -279,14 +279,16 @@ pub struct ApiError {
     status: StatusCode,
 }
 
+fn system_time_millis(now: std::time::SystemTime) -> u128 {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
 impl ApiError {
     #[must_use]
     pub fn new(status: StatusCode, message: String, url: String) -> Self {
-        let current_time = std::time::SystemTime::now();
-        let at = current_time
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("Time went backwards")
-            .as_millis();
+        let at = system_time_millis(std::time::SystemTime::now());
 
         let r#type = match status {
             StatusCode::NOT_FOUND => ErrorKind::NotFound,
@@ -448,5 +450,14 @@ mod tests {
             internal.into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn test_system_time_millis_handles_pre_epoch_clock_skew() {
+        let pre_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(super::system_time_millis(pre_epoch), 0);
+
+        let post_epoch = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1234);
+        assert_eq!(super::system_time_millis(post_epoch), 1234);
     }
 }

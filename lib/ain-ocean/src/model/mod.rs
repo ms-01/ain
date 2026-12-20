@@ -109,6 +109,14 @@ mod tests {
     }
 
     #[test]
+    fn test_oracle_interval_seconds_deserialize_rejects_non_string() {
+        for invalid in ["900", "null", "{}", "[]", "true"] {
+            let err = serde_json::from_str::<OracleIntervalSeconds>(invalid);
+            assert!(err.is_err(), "expected error for input {invalid}");
+        }
+    }
+
+    #[test]
     fn test_transaction_vin_from_vin_and_txid() {
         let txid = Txid::from_byte_array([7u8; 32]);
         let cb = TransactionVin::from_vin_and_txid(

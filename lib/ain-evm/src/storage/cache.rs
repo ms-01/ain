@@ -1,9 +1,9 @@
-use std::{borrow::ToOwned, num::NonZeroUsize, sync::RwLock};
+use std::{borrow::ToOwned, num::NonZeroUsize};
 
 use ethereum::{BlockAny, TransactionV2};
 use ethereum_types::{H256, U256};
 use lru::LruCache;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use super::traits::{BlockStorage, Rollback, TransactionStorage};
 use crate::Result;
@@ -21,19 +21,13 @@ impl Cache {
     const DEFAULT_CACHE_SIZE: usize = 1000;
 
     pub fn new(cache_size: Option<usize>) -> Self {
+        let capacity = NonZeroUsize::new(cache_size.unwrap_or(Self::DEFAULT_CACHE_SIZE))
+            .unwrap_or(NonZeroUsize::MIN);
         Cache {
-            transactions: Mutex::new(LruCache::new(
-                NonZeroUsize::new(cache_size.unwrap_or(Self::DEFAULT_CACHE_SIZE)).unwrap(),
-            )),
-            blocks: Mutex::new(LruCache::new(
-                NonZeroUsize::new(cache_size.unwrap_or(Self::DEFAULT_CACHE_SIZE)).unwrap(),
-            )),
-            block_hashes: Mutex::new(LruCache::new(
-                NonZeroUsize::new(cache_size.unwrap_or(Self::DEFAULT_CACHE_SIZE)).unwrap(),
-            )),
-            contract_code: Mutex::new(LruCache::new(
-                NonZeroUsize::new(cache_size.unwrap_or(Self::DEFAULT_CACHE_SIZE)).unwrap(),
-            )),
+            transactions: Mutex::new(LruCache::new(capacity)),
+            blocks: Mutex::new(LruCache::new(capacity)),
+            block_hashes: Mutex::new(LruCache::new(capacity)),
+            contract_code: Mutex::new(LruCache::new(capacity)),
             latest_block: RwLock::new(None),
         }
     }
@@ -72,17 +66,12 @@ impl BlockStorage for Cache {
     }
 
     fn get_latest_block(&self) -> Result<Option<BlockAny>> {
-        let block = self
-            .latest_block
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(ToOwned::to_owned);
+        let block = self.latest_block.read().as_ref().map(ToOwned::to_owned);
         Ok(block)
     }
 
     fn put_latest_block(&self, block: Option<&BlockAny>) -> Result<()> {
-        let mut cache = self.latest_block.write().unwrap();
+        let mut cache = self.latest_block.write();
         *cache = block.cloned();
         Ok(())
     }
@@ -157,5 +146,50 @@ impl Cache {
     pub fn put_code(&self, hash: H256, code: &[u8]) -> Result<()> {
         self.contract_code.lock().put(hash, code.to_vec());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ethereum::{Block, PartialHeader};
+    use ethereum_types::{Bloom, H160};
+
+    use super::*;
+
+    fn sample_block(number: u64) -> BlockAny {
+        let partial = PartialHeader {
+            parent_hash: H256::zero(),
+            beneficiary: H160::from_low_u64_be(0xbeef),
+            state_root: H256::from_low_u64_be(number),
+            receipts_root: H256::zero(),
+            logs_bloom: Bloom::default(),
+            difficulty: U256::zero(),
+            number: U256::from(number),
+            gas_limit: U256::from(30_000_000u64),
+            gas_used: U256::from(21_000u64),
+            timestamp: 1_700_000_000 + number,
+            extra_data: Vec::new(),
+            mix_hash: H256::zero(),
+            nonce: Default::default(),
+            base_fee: U256::from(10_000_000_000u64),
+        };
+        Block::new(partial, Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn zero_cache_size_clamps_to_one_and_latest_block_round_trips() {
+        let cache = Cache::new(Some(0));
+        assert_eq!(cache.transactions.lock().cap().get(), 1);
+        assert_eq!(cache.blocks.lock().cap().get(), 1);
+        assert_eq!(cache.block_hashes.lock().cap().get(), 1);
+        assert_eq!(cache.contract_code.lock().cap().get(), 1);
+
+        assert!(cache.get_latest_block().unwrap().is_none());
+        let block = sample_block(42);
+        cache.put_latest_block(Some(&block)).unwrap();
+        let latest = cache.get_latest_block().unwrap().expect("expected block");
+        assert_eq!(latest.header.number, U256::from(42));
+        cache.put_latest_block(None).unwrap();
+        assert!(cache.get_latest_block().unwrap().is_none());
     }
 }
