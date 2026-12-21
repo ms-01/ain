@@ -1006,6 +1006,7 @@ Res CLoansConsensus::operator()(const CLoanPaybackLoanV2Message &obj) const {
                 }
             }
 
+            const bool isDF25 = Consensus::IsDF25Active(height, consensus);
             CAmount paybackUsdPrice{0}, loanUsdPrice{0}, penaltyPct{COIN};
 
             auto paybackToken = mnview.GetToken(paybackTokenId);
@@ -1047,13 +1048,15 @@ Res CLoansConsensus::operator()(const CLoanPaybackLoanV2Message &obj) const {
                     return std::move(resVal);
                 }
 
-                const bool isDF25 = Consensus::IsDF25Active(height, consensus);
                 if (isDF25) {
                     const auto safePaybackUsdPrice = SafeMultiplyAmounts(*resVal.val, penaltyPct);
                     if (!safePaybackUsdPrice) {
                         return safePaybackUsdPrice;
                     }
                     paybackUsdPrice = *safePaybackUsdPrice.val;
+                    if (paybackUsdPrice <= 0) {
+                        return DeFiErrors::LoanAssetPriceInvalid();
+                    }
 
                     // Calculate the DFI amount in DUSD
                     const auto safeUsdAmount = SafeMultiplyAmounts(paybackUsdPrice, kv.second);
@@ -1134,19 +1137,42 @@ Res CLoansConsensus::operator()(const CLoanPaybackLoanV2Message &obj) const {
             auto subInterest = TotalInterest(*rate, height);
 
             if (subInterest < 0) {
-                TrackNegativeInterest(
-                    mnview,
-                    {loanTokenId, currentLoanAmount > std::abs(subInterest) ? std::abs(subInterest) : subInterest});
+                if (isDF25) {
+                    const uint64_t absSubInterest = -static_cast<uint64_t>(subInterest);
+                    const CAmount trackedInterest =
+                        static_cast<uint64_t>(currentLoanAmount) > absSubInterest
+                            ? static_cast<CAmount>(absSubInterest)
+                            : currentLoanAmount;
+                    TrackNegativeInterest(mnview, {loanTokenId, trackedInterest});
+                } else {
+                    TrackNegativeInterest(
+                        mnview,
+                        {loanTokenId, currentLoanAmount > std::abs(subInterest) ? std::abs(subInterest) : subInterest});
+                }
             }
 
-            // In the case of negative subInterest the amount ends up being added to paybackAmount
-            auto subLoan = paybackAmount - subInterest;
+            CAmount subLoan;
+            if (isDF25) {
+                const __int128 subLoan128 =
+                    static_cast<__int128>(paybackAmount) - static_cast<__int128>(subInterest);
+                if (paybackAmount < subInterest) {
+                    subInterest = paybackAmount;
+                    subLoan = 0;
+                } else if (subLoan128 > static_cast<__int128>(currentLoanAmount)) {
+                    subLoan = currentLoanAmount;
+                } else {
+                    subLoan = static_cast<CAmount>(subLoan128);
+                }
+            } else {
+                // In the case of negative subInterest the amount ends up being added to paybackAmount
+                subLoan = paybackAmount - subInterest;
 
-            if (paybackAmount < subInterest) {
-                subInterest = paybackAmount;
-                subLoan = 0;
-            } else if (currentLoanAmount - subLoan < 0) {
-                subLoan = currentLoanAmount;
+                if (paybackAmount < subInterest) {
+                    subInterest = paybackAmount;
+                    subLoan = 0;
+                } else if (currentLoanAmount - subLoan < 0) {
+                    subLoan = currentLoanAmount;
+                }
             }
 
             if (loanToken->symbol == "DUSD") {
@@ -1192,21 +1218,50 @@ Res CLoansConsensus::operator()(const CLoanPaybackLoanV2Message &obj) const {
             CalculateOwnerRewards(obj.from);
 
             if (paybackTokenId == loanTokenId) {
-                res = mnview.SubMintedTokens(loanTokenId, subInterest > 0 ? subLoan : subLoan + subInterest);
+                if (isDF25) {
+                    const __int128 subMinted128 =
+                        subInterest > 0 ? static_cast<__int128>(subLoan)
+                                        : static_cast<__int128>(subLoan) + static_cast<__int128>(subInterest);
+                    if (subMinted128 > static_cast<__int128>(std::numeric_limits<CAmount>::max())) {
+                        return Res::Err("overflow");
+                    }
+                    const CAmount subMinted = subMinted128 < 0 ? 0 : static_cast<CAmount>(subMinted128);
+                    res = mnview.SubMintedTokens(loanTokenId, subMinted, /*rejectNegative=*/true);
+                } else {
+                    res = mnview.SubMintedTokens(loanTokenId, subInterest > 0 ? subLoan : subLoan + subInterest);
+                }
                 if (!res) {
                     return res;
                 }
 
                 // If interest was negative remove it from sub amount
                 if (height >= static_cast<uint32_t>(consensus.DF19FortCanningEpilogueHeight) && subInterest < 0) {
-                    subLoan += subInterest;
+                    if (isDF25) {
+                        const __int128 adjustedSubLoan128 =
+                            static_cast<__int128>(subLoan) + static_cast<__int128>(subInterest);
+                        subLoan = adjustedSubLoan128 < 0 ? 0 : static_cast<CAmount>(adjustedSubLoan128);
+                    } else {
+                        subLoan += subInterest;
+                    }
                 }
 
                 // Do not sub balance if negative interest fully negates the current loan amount
-                if (!(subInterest < 0 && std::abs(subInterest) >= currentLoanAmount)) {
+                const bool negIntCoversLoan =
+                    isDF25 ? (subInterest < 0 &&
+                              -static_cast<uint64_t>(subInterest) >= static_cast<uint64_t>(currentLoanAmount))
+                           : (subInterest < 0 && std::abs(subInterest) >= currentLoanAmount);
+                if (!negIntCoversLoan) {
                     // If negative interest plus payback amount overpays then reduce payback amount by the
                     // difference
-                    if (subInterest < 0 && paybackAmount - subInterest > currentLoanAmount) {
+                    if (isDF25) {
+                        if (subInterest < 0 &&
+                            static_cast<__int128>(paybackAmount) - static_cast<__int128>(subInterest) >
+                                static_cast<__int128>(currentLoanAmount)) {
+                            const __int128 cappedSubLoan128 =
+                                static_cast<__int128>(currentLoanAmount) + static_cast<__int128>(subInterest);
+                            subLoan = cappedSubLoan128 < 0 ? 0 : static_cast<CAmount>(cappedSubLoan128);
+                        }
+                    } else if (subInterest < 0 && paybackAmount - subInterest > currentLoanAmount) {
                         subLoan = currentLoanAmount + subInterest;
                     }
 
@@ -1236,32 +1291,108 @@ Res CLoansConsensus::operator()(const CLoanPaybackLoanV2Message &obj) const {
                 }
             } else {
                 CAmount subInToken;
-                const auto subAmount = subLoan + subInterest;
+                CAmount subAmount;
+                if (isDF25) {
+                    const __int128 subAmount128 =
+                        static_cast<__int128>(subLoan) + static_cast<__int128>(subInterest);
+                    if (subAmount128 > static_cast<__int128>(std::numeric_limits<CAmount>::max())) {
+                        return Res::Err("overflow");
+                    }
+                    subAmount = subAmount128 < 0 ? 0 : static_cast<CAmount>(subAmount128);
 
-                // if payback overpay loan and interest amount
-                if (paybackAmount > subAmount) {
-                    if (loanToken->symbol == "DUSD") {
-                        subInToken = DivideAmounts(subAmount, paybackUsdPrice);
-                        if (MultiplyAmounts(subInToken, paybackUsdPrice) != subAmount) {
-                            subInToken += 1;
+                    // if payback overpay loan and interest amount
+                    if (paybackAmount > subAmount) {
+                        if (paybackUsdPrice <= 0) {
+                            return DeFiErrors::LoanAssetPriceInvalid();
+                        }
+                        if (loanToken->symbol == "DUSD") {
+                            const auto safeSubInToken = SafeDivideAmounts(subAmount, paybackUsdPrice);
+                            if (!safeSubInToken) {
+                                return safeSubInToken;
+                            }
+                            subInToken = *safeSubInToken.val;
+
+                            const auto safeRoundCheck = SafeMultiplyAmounts(subInToken, paybackUsdPrice);
+                            if (!safeRoundCheck) {
+                                return safeRoundCheck;
+                            }
+                            if (*safeRoundCheck.val != subAmount) {
+                                if (subInToken == std::numeric_limits<CAmount>::max()) {
+                                    return Res::Err("overflow");
+                                }
+                                subInToken += 1;
+                            }
+                        } else {
+                            if (loanUsdPrice <= 0) {
+                                return DeFiErrors::LoanAssetPriceInvalid();
+                            }
+                            const auto safeTempAmount = SafeMultiplyAmounts(subAmount, loanUsdPrice);
+                            if (!safeTempAmount) {
+                                return safeTempAmount;
+                            }
+                            const auto safeSubInToken = SafeDivideAmounts(*safeTempAmount.val, paybackUsdPrice);
+                            if (!safeSubInToken) {
+                                return safeSubInToken;
+                            }
+                            subInToken = *safeSubInToken.val;
+
+                            const auto safeRoundMul = SafeMultiplyAmounts(subInToken, paybackUsdPrice);
+                            if (!safeRoundMul) {
+                                return safeRoundMul;
+                            }
+                            const auto safeRoundDiv = SafeDivideAmounts(*safeRoundMul.val, loanUsdPrice);
+                            if (!safeRoundDiv) {
+                                return safeRoundDiv;
+                            }
+                            if (*safeRoundDiv.val != subAmount) {
+                                if (subInToken == std::numeric_limits<CAmount>::max()) {
+                                    return Res::Err("overflow");
+                                }
+                                subInToken += 1;
+                            }
                         }
                     } else {
-                        auto tempAmount = MultiplyAmounts(subAmount, loanUsdPrice);
-
-                        subInToken = DivideAmounts(tempAmount, paybackUsdPrice);
-                        if (DivideAmounts(MultiplyAmounts(subInToken, paybackUsdPrice), loanUsdPrice) != subAmount) {
-                            subInToken += 1;
-                        }
+                        subInToken = kv.second;
                     }
                 } else {
-                    subInToken = kv.second;
+                    subAmount = subLoan + subInterest;
+
+                    // if payback overpay loan and interest amount
+                    if (paybackAmount > subAmount) {
+                        if (loanToken->symbol == "DUSD") {
+                            subInToken = DivideAmounts(subAmount, paybackUsdPrice);
+                            if (MultiplyAmounts(subInToken, paybackUsdPrice) != subAmount) {
+                                subInToken += 1;
+                            }
+                        } else {
+                            auto tempAmount = MultiplyAmounts(subAmount, loanUsdPrice);
+
+                            subInToken = DivideAmounts(tempAmount, paybackUsdPrice);
+                            if (DivideAmounts(MultiplyAmounts(subInToken, paybackUsdPrice), loanUsdPrice) !=
+                                subAmount) {
+                                subInToken += 1;
+                            }
+                        }
+                    } else {
+                        subInToken = kv.second;
+                    }
                 }
 
                 shouldSetVariable = true;
 
-                auto penalty = MultiplyAmounts(subInToken, COIN - penaltyPct);
-
-                const bool isDF25 = Consensus::IsDF25Active(height, consensus);
+                CAmount penalty;
+                if (isDF25) {
+                    if (penaltyPct > COIN) {
+                        return Res::Err("negative amount");
+                    }
+                    const auto safePenalty = SafeMultiplyAmounts(subInToken, COIN - penaltyPct);
+                    if (!safePenalty) {
+                        return safePenalty;
+                    }
+                    penalty = *safePenalty.val;
+                } else {
+                    penalty = MultiplyAmounts(subInToken, COIN - penaltyPct);
+                }
                 if (paybackTokenId == DCT_ID{0}) {
                     CDataStructureV0 liveKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::PaybackDFITokens};
                     auto balances = attributes->GetValue(liveKey, CBalances{});

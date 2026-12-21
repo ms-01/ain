@@ -230,7 +230,7 @@ public:
 
     Res BayfrontFlagsCleanup();
     Res AddMintedTokens(DCT_ID const &id, const CAmount &amount);
-    Res SubMintedTokens(DCT_ID const &id, const CAmount &amount);
+    Res SubMintedTokens(DCT_ID const &id, const CAmount &amount, bool rejectNegative = false);
 
     // tags
     struct ID {

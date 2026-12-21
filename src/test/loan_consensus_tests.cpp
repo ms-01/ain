@@ -1056,4 +1056,271 @@ BOOST_AUTO_TEST_CASE(safe_amount_math_df25_get_amount_take_loan_and_payback_v2) 
     }
 }
 
+BOOST_AUTO_TEST_CASE(sub_minted_tokens_reject_negative_df25) {
+    Consensus::Params consensus = MakeTestConsensus();
+    CCustomCSView mnview(*pcustomcsview);
+    const DCT_ID tokenId = CreateBaseToken(mnview, consensus, "NEGT", /*isDAT=*/true, /*isLoan=*/false);
+    BOOST_REQUIRE(mnview.AddMintedTokens(tokenId, 50 * COIN).ok);
+
+    // Default (pre-DF25 compatible) allows negative amount without rejecting
+    {
+        CCustomCSView tmp(mnview);
+        const auto res = tmp.SubMintedTokens(tokenId, -10 * COIN);
+        BOOST_CHECK(res.ok);
+        auto after = tmp.GetToken(tokenId);
+        BOOST_REQUIRE(after.has_value());
+        BOOST_CHECK_EQUAL(after->minted, 60 * COIN);
+    }
+
+    // Opt-in DF25 mode rejects negative amounts and leaves minted unchanged
+    {
+        CCustomCSView tmp(mnview);
+        const auto res = tmp.SubMintedTokens(tokenId, -10 * COIN, /*rejectNegative=*/true);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, "cannot subtract negative amount from minted tokens");
+        auto after = tmp.GetToken(tokenId);
+        BOOST_REQUIRE(after.has_value());
+        BOOST_CHECK_EQUAL(after->minted, 50 * COIN);
+    }
+
+    // Opt-in DF25 mode accepts zero and rejects amounts > minted
+    {
+        CCustomCSView tmp(mnview);
+        BOOST_CHECK(tmp.SubMintedTokens(tokenId, 0, /*rejectNegative=*/true).ok);
+        auto afterZero = tmp.GetToken(tokenId);
+        BOOST_REQUIRE(afterZero.has_value());
+        BOOST_CHECK_EQUAL(afterZero->minted, 50 * COIN);
+
+        const auto tooMuch = tmp.SubMintedTokens(tokenId, 51 * COIN, /*rejectNegative=*/true);
+        BOOST_CHECK(!tooMuch.ok);
+        BOOST_CHECK_EQUAL(tooMuch.msg, "not enough tokens exist to subtract this amount");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(payback_loan_v2_negative_interest_df25) {
+    Consensus::Params consensus = MakeTestConsensus();
+    // Use heights above REGTEST Params().GetConsensus().DF18FortCanningGreatWorldHeight (10000000)
+    // so WriteInterestRate/GetInterestRate use LoanInterestV3ByVault (which supports negative interest).
+    consensus.DF25Height = 10000100;
+    const uint64_t ts = 2000;
+    const CScript owner = MakeKeyScript(0x61);
+
+    CCoinsViewEmpty baseCoins;
+    CCoinsViewCache coins(&baseCoins);
+    const CTransaction ownerTx = MakeAuthTx(coins, owner, NextLoanTestTx());
+
+    CCustomCSView mnview(*pcustomcsview);
+    mnview.SetLastHeight(consensus.DF25Height - 1);
+
+    // Ensure DFI token exists
+    if (!mnview.GetToken(DCT_ID{0})) {
+        BOOST_REQUIRE(mnview.CreateDFIToken().ok);
+    }
+
+    // Store loan scheme
+    BOOST_REQUIRE(mnview.StoreLoanScheme(MakeSchemeMsg("MIN150", 150, 0)).ok);
+
+    // Helper to create a loan token
+    auto createLoanToken = [&](const std::string &sym, CAmount initialMinted) -> DCT_ID {
+        const DCT_ID id = CreateBaseToken(mnview, consensus, sym, /*isDAT=*/true, /*isLoan=*/true);
+        BOOST_REQUIRE(mnview.AddMintedTokens(id, initialMinted).ok);
+
+        CLoanSetLoanTokenImplementation lt;
+        lt.symbol = sym;
+        lt.name = sym;
+        lt.interest = 0;
+        lt.fixedIntervalPriceId = {sym, "USD"};
+        lt.creationTx = NextLoanTestTx();
+        BOOST_REQUIRE(mnview.SetLoanToken(lt, id).ok);
+        return id;
+    };
+
+    const DCT_ID dusdId = createLoanToken("DUSD", 1000 * COIN);
+    const DCT_ID tslaId = createLoanToken("TSLA", 1000 * COIN);
+
+    // Enable DFI payback for DUSD and TSLA with 0% fee
+    auto attrs = mnview.GetAttributes();
+    BOOST_REQUIRE(attrs != nullptr);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::PaybackDFI}, true);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::PaybackDFIFeePCT}, CAmount{0});
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::PaybackDFI}, true);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::PaybackDFIFeePCT}, CAmount{0});
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+    // Register DFI as collateral token so IsVaultPriceValid passes
+    CLoanSetCollateralTokenImplementation dfiCol;
+    dfiCol.idToken = DCT_ID{0};
+    dfiCol.factor = COIN;
+    dfiCol.fixedIntervalPriceId = {"DFI", "USD"};
+    dfiCol.creationTx = NextLoanTestTx();
+    BOOST_REQUIRE(mnview.CreateLoanCollateralToken(dfiCol).ok);
+
+    SetupOracleAndFixedPrices(mnview,
+                              {
+                                  {"DFI", COIN},
+                                  {"DUSD", COIN},
+                                  {"TSLA", 2 * COIN},
+                              },
+                              ts);
+
+    const CVaultId vaultId = NextLoanTestTx();
+    CVaultData vault;
+    vault.ownerAddress = owner;
+    vault.schemeId = "MIN150";
+    BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+    BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {DCT_ID{0}, 10000 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, 10 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {tslaId, 10 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddBalance(owner, {DCT_ID{0}, 1000 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddBalance(owner, {dusdId, 1000 * COIN}).ok);
+
+    auto setNegativeInterest = [&](CCustomCSView &view, DCT_ID tokenId, CAmount negAmount, uint32_t height) {
+        CInterestRateV3 rate{};
+        rate.height = height;
+        rate.interestPerBlock = {true, 0};
+        rate.interestToHeight = {true, base_uint<128>(static_cast<uint64_t>(negAmount)) * HIGH_PRECISION_SCALER};
+        view.WriteInterestRate(std::make_pair(vaultId, tokenId), rate, height);
+    };
+
+    // Temporarily enable -negativeinterest to verify TrackNegativeInterest fix
+    const bool prevNegInt = gArgs.GetBoolArg("-negativeinterest", DEFAULT_NEGATIVE_INTEREST);
+    gArgs.ForceSetArg("-negativeinterest", "1");
+    struct RestoreNegInt {
+        bool prev;
+        ~RestoreNegInt() { gArgs.ForceSetArg("-negativeinterest", prev ? "1" : "0"); }
+    } restoreNegInt{prevNegInt};
+
+    // 1. Same-token payback with |subInterest| > currentLoanAmount:
+    //    - Post-DF25: minted is NOT inflated, and NegativeInt tracks +currentLoanAmount (10 COIN).
+    //    - Pre-DF25: minted IS inflated (legacy behavior), and NegativeInt tracks negative subInterest (-25 COIN).
+    {
+        CCustomCSView tmp(mnview);
+        setNegativeInterest(tmp, dusdId, 25 * COIN, consensus.DF25Height);
+
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[dusdId].balances[dusdId] = 5 * COIN;
+
+        BlockContext blockCtx{static_cast<uint32_t>(consensus.DF25Height), ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        const auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        auto tokAfter = tmp.GetToken(dusdId);
+        BOOST_REQUIRE(tokAfter.has_value());
+        BOOST_CHECK_EQUAL(tokAfter->minted, 1000 * COIN);
+
+        auto tmpAttrs = tmp.GetAttributes();
+        BOOST_REQUIRE(tmpAttrs != nullptr);
+        const CDataStructureV0 negKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::NegativeInt};
+        const auto negBalances = tmpAttrs->GetValue(negKey, CBalances{});
+        BOOST_CHECK_EQUAL(negBalances.balances.count(dusdId) ? negBalances.balances.at(dusdId) : 0, 10 * COIN);
+    }
+    {
+        CCustomCSView tmp(mnview);
+        setNegativeInterest(tmp, dusdId, 25 * COIN, consensus.DF25Height - 1);
+
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[dusdId].balances[dusdId] = 5 * COIN;
+
+        BlockContext blockCtx{static_cast<uint32_t>(consensus.DF25Height - 1), ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        const auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        auto tokAfter = tmp.GetToken(dusdId);
+        BOOST_REQUIRE(tokAfter.has_value());
+        BOOST_CHECK_EQUAL(tokAfter->minted, 1015 * COIN);
+
+        // Pre-DF25 TrackLiveBalance calls CBalances::Add with negative subInterest (-25 COIN), which fails silently
+        auto tmpAttrs = tmp.GetAttributes();
+        BOOST_REQUIRE(tmpAttrs != nullptr);
+        const CDataStructureV0 negKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::NegativeInt};
+        const auto negBalances = tmpAttrs->GetValue(negKey, CBalances{});
+        BOOST_CHECK_EQUAL(negBalances.balances.count(dusdId) ? negBalances.balances.at(dusdId) : 0, 0);
+    }
+
+    // 2. Cross-token payback with |subInterest| > currentLoanAmount (DUSD & non-DUSD TSLA):
+    //    Post-DF25 clamps subAmount >= 0 so DivideAmounts/MultiplyAmounts never wrap negative values.
+    for (const auto loanId : {dusdId, tslaId}) {
+        CCustomCSView tmp(mnview);
+        setNegativeInterest(tmp, loanId, 25 * COIN, consensus.DF25Height);
+
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[loanId].balances[DCT_ID{0}] = 5 * COIN;
+
+        BlockContext blockCtx{static_cast<uint32_t>(consensus.DF25Height), ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        const auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+    }
+
+    // 3. Cross-token payback with paybackUsdPrice == 0 rejected cleanly post-DF25 (DUSD & TSLA)
+    // 3a. 100% fee (penaltyPct == 0)
+    for (const auto loanId : {dusdId, tslaId}) {
+        CCustomCSView tmp(mnview);
+        auto tmpAttrs = tmp.GetAttributes();
+        tmpAttrs->SetValue(CDataStructureV0{AttributeTypes::Token, loanId.v, TokenKeys::PaybackDFIFeePCT}, COIN);
+        BOOST_REQUIRE(tmp.SetVariable(*tmpAttrs).ok);
+
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[loanId].balances[DCT_ID{0}] = 1 * COIN;
+
+        BlockContext blockCtx{static_cast<uint32_t>(consensus.DF25Height), ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        const auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::LoanAssetPriceInvalid().msg);
+    }
+    // 3b. Zero oracle price for payback token (DFI/USD == 0)
+    for (const auto loanId : {dusdId, tslaId}) {
+        CCustomCSView tmp(mnview);
+        SetupOracleAndFixedPrices(tmp,
+                                  {
+                                      {"DFI", 0},
+                                      {"DUSD", COIN},
+                                      {"TSLA", 2 * COIN},
+                                  },
+                                  ts);
+
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[loanId].balances[DCT_ID{0}] = 1 * COIN;
+
+        BlockContext blockCtx{static_cast<uint32_t>(consensus.DF25Height), ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        const auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, DeFiErrors::LoanAssetPriceInvalid().msg);
+    }
+
+    // 4. Same-token payback with paybackAmount near INT64_MAX and negative subInterest (no signed overflow / UB)
+    {
+        CCustomCSView tmp(mnview);
+        setNegativeInterest(tmp, dusdId, 100 * COIN, consensus.DF25Height);
+
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[dusdId].balances[dusdId] = std::numeric_limits<CAmount>::max() - 10;
+
+        BlockContext blockCtx{static_cast<uint32_t>(consensus.DF25Height), ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        const auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        auto tokAfter = tmp.GetToken(dusdId);
+        BOOST_REQUIRE(tokAfter.has_value());
+        BOOST_CHECK_EQUAL(tokAfter->minted, 1000 * COIN);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
