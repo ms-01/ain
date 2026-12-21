@@ -2222,4 +2222,190 @@ BOOST_AUTO_TEST_CASE(transferdomain_mapped_auth_parsing_bounds_checks) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(tokensplit_lp_migration_dust_first_lp_df25) {
+    LOCK(cs_main);
+    ScopedTaskPool taskPool;
+
+    auto runSplit = [](const CAmount firstLpBalance,
+                       const CAmount secondLpBalance,
+                       const CAmount initReserveA,
+                       const CAmount initReserveB,
+                       const uint32_t splitHeight,
+                       const bool expectSuccess,
+                       const CAmount expectedDustRefundA,
+                       const CAmount expectedDustRefundB,
+                       const CAmount expectedNewTotalLiq,
+                       const CAmount expectedNewReserveA,
+                       const CAmount expectedNewReserveB,
+                       const CAmount expectedSecondLpBalance) {
+        CCustomCSView mnview(*pcustomcsview);
+        const Consensus::Params &consensus = Params().GetConsensus();
+        mnview.SetLastHeight(splitHeight - 1);
+
+        const DCT_ID dusdId = CreateValToken(mnview, "DUSD", /*isDAT=*/true, /*isLoan=*/true);
+        const DCT_ID tslaId = CreateValToken(mnview, "TSLA", /*isDAT=*/true, /*isLoan=*/true);
+        const DCT_ID lpId = CreateValToken(mnview, "TSLA-DUSD", /*isDAT=*/true, /*isLoan=*/false, /*isLPS=*/true);
+
+        // Configure oracle and loan token attributes required by TokenSplits/VaultSplits
+        {
+            COracle oracle;
+            oracle.oracleAddress = MakeOwnerScript(0xd0);
+            oracle.weightage = 10;
+            oracle.availablePairs.insert({"TSLA", "USD"});
+            const COracleId oracleId = NextValTestTx();
+            BOOST_REQUIRE(mnview.AppointOracle(oracleId, oracle).ok);
+            BOOST_REQUIRE(mnview.SetOracleData(oracleId, 1700079990, {{"TSLA", {{"USD", 200 * COIN}}}}).ok);
+
+            CFixedIntervalPrice fip;
+            fip.priceFeedId = {"TSLA", "USD"};
+            fip.priceRecord[0] = 200 * COIN;
+            fip.priceRecord[1] = 200 * COIN;
+            fip.timestamp = 1700079990;
+            BOOST_REQUIRE(mnview.SetFixedIntervalPrice(fip).ok);
+        }
+
+        {
+            auto attrs = mnview.GetAttributes();
+            attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::FixedIntervalPriceId},
+                            CTokenCurrencyPair{"DUSD", "USD"});
+            attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingEnabled}, true);
+            attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingInterest}, CAmount{0});
+
+            attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::FixedIntervalPriceId},
+                            CTokenCurrencyPair{"TSLA", "USD"});
+            attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::LoanMintingEnabled}, true);
+            attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::LoanMintingInterest}, COIN);
+
+            attrs->SetValue(CDataStructureV0{AttributeTypes::Locks, ParamIDs::TokenID, tslaId.v}, true);
+            attrs->SetValue(CDataStructureV0{AttributeTypes::Oracles, OracleIDs::Splits, splitHeight},
+                            OracleSplits{{tslaId.v, int32_t{2}}});
+            BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+        }
+
+        const CScript dustHolder = MakeOwnerScript(0xd1);
+        const CScript normalHolder = MakeOwnerScript(0xd2);
+
+        CPoolPair pool;
+        pool.idTokenA = tslaId;
+        pool.idTokenB = dusdId;
+        pool.commission = COIN / 500;
+        pool.ownerAddress = normalHolder;
+        pool.status = true;
+        pool.creationTx = NextValTestTx();
+        pool.creationHeight = 10;
+        BOOST_REQUIRE(mnview.SetPoolPair(lpId, 10, pool).ok);
+        pool.reserveA = initReserveA;
+        pool.reserveB = initReserveB;
+        pool.totalLiquidity = firstLpBalance + secondLpBalance + CPoolPair::MINIMUM_LIQUIDITY;
+        BOOST_REQUIRE(mnview.SetPoolPair(lpId, 10, pool).ok);
+        BOOST_REQUIRE(mnview.AddBalance(dustHolder, {lpId, firstLpBalance}).ok);
+        BOOST_REQUIRE(mnview.AddBalance(normalHolder, {lpId, secondLpBalance}).ok);
+
+        const uint256 newTslaTx = NextValTestTx();
+        const uint256 newLpTx = NextValTestTx();
+        CreationTxs creationTxs;
+        creationTxs[tslaId.v] = {newTslaTx, {{lpId, newLpTx}}};
+
+        CBlock block;
+        CBlockIndex idx;
+        uint256 bhash = NextValTestTx();
+        idx.phashBlock = &bhash;
+        idx.nHeight = static_cast<int>(splitHeight);
+        idx.nTime = 1700080000;
+
+        BlockContext blockCtx{splitHeight, static_cast<uint64_t>(idx.nTime), consensus, &mnview, /*enabled=*/false};
+        auto res = ProcessDeFiEventFallible(block, &idx, Params(), creationTxs, blockCtx);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        const auto oldTok = mnview.GetToken(tslaId);
+        BOOST_REQUIRE(oldTok.has_value());
+        if (expectSuccess) {
+            BOOST_CHECK_EQUAL(oldTok->symbol, "TSLA/v1");
+            BOOST_CHECK(oldTok->IsFinalized());
+
+            const auto newTslaId = mnview.GetToken("TSLA");
+            BOOST_REQUIRE(newTslaId.has_value());
+            BOOST_CHECK_NE(newTslaId->first.v, tslaId.v);
+
+            const auto newPool = mnview.GetPoolPair(newTslaId->first, dusdId);
+            BOOST_REQUIRE(newPool.has_value());
+            const DCT_ID newLpId = newPool->first;
+            BOOST_CHECK_EQUAL(newPool->second.totalLiquidity, expectedNewTotalLiq);
+            BOOST_CHECK_EQUAL(newPool->second.reserveA, expectedNewReserveA);
+            BOOST_CHECK_EQUAL(newPool->second.reserveB, expectedNewReserveB);
+
+            // Dust holder gets refunded underlying tokens and 0 new LP tokens
+            BOOST_CHECK_EQUAL(mnview.GetBalance(dustHolder, newLpId).nValue, 0);
+            BOOST_CHECK_EQUAL(mnview.GetBalance(dustHolder, newTslaId->first).nValue, expectedDustRefundA);
+            BOOST_CHECK_EQUAL(mnview.GetBalance(dustHolder, dusdId).nValue, expectedDustRefundB);
+
+            // Normal holder cleanly initializes the new pool
+            BOOST_CHECK_EQUAL(mnview.GetBalance(normalHolder, newLpId).nValue, expectedSecondLpBalance);
+        } else {
+            // Pre-DF25: PoolSplits catches uint_error (derived from std::runtime_error) and returns Err,
+            // so ExecuteTokenSplits aborts the split without renaming or finalizing the old token.
+            BOOST_CHECK_EQUAL(oldTok->symbol, "TSLA");
+            BOOST_CHECK(!oldTok->IsFinalized());
+            BOOST_CHECK_EQUAL(mnview.GetBalance(dustHolder, lpId).nValue, firstLpBalance);
+            BOOST_CHECK_EQUAL(mnview.GetBalance(normalHolder, lpId).nValue, secondLpBalance);
+        }
+    };
+
+    const uint32_t df25Height = static_cast<uint32_t>(Params().GetConsensus().DF25Height);
+    BOOST_REQUIRE(df25Height > 0);
+    // In regtest DF25Height defaults to 1; temporarily raise it so we can test pre-DF25 behavior
+    const uint32_t testSplitHeight = static_cast<uint32_t>(Params().GetConsensus().DF24Height) + 50;
+    auto &mutableConsensus = const_cast<Consensus::Params &>(Params().GetConsensus());
+    struct RestoreDF25 {
+        int &height;
+        int saved;
+        ~RestoreDF25() { height = saved; }
+    } restoreDf25{mutableConsensus.DF25Height, mutableConsensus.DF25Height};
+
+    // 1. Pre-DF25: dust first LP (500 > 400 sorted first, sqrt(1000 * 500) = 707 < 1000)
+    // leaves totalLiquidity=1000 with reserveA=0, causing division by zero on second LP.
+    mutableConsensus.DF25Height = static_cast<int>(testSplitHeight) + 1;
+    runSplit(/*firstLpBalance=*/500,
+             /*secondLpBalance=*/400,
+             /*initReserveA=*/1900,
+             /*initReserveB=*/1900,
+             testSplitHeight,
+             /*expectSuccess=*/false,
+             0, 0, 0, 0, 0, 0);
+
+    // 2. Post-DF25: same dust first LP is refunded without mutating totalLiquidity;
+    // second LP inherits MINIMUM_LIQUIDITY (400 + 1000 = 1400) and initializes pool with 2x split on A.
+    // sqrt(2800 * 1400) = 1979 -> minted LP = 1979 - 1000 = 979, totalLiquidity = 1979.
+    mutableConsensus.DF25Height = static_cast<int>(testSplitHeight);
+    runSplit(/*firstLpBalance=*/500,
+             /*secondLpBalance=*/400,
+             /*initReserveA=*/1900,
+             /*initReserveB=*/1900,
+             testSplitHeight,
+             /*expectSuccess=*/true,
+             /*expectedDustRefundA=*/1000,
+             /*expectedDustRefundB=*/500,
+             /*expectedNewTotalLiq=*/1979,
+             /*expectedNewReserveA=*/2800,
+             /*expectedNewReserveB=*/1400,
+             /*expectedSecondLpBalance=*/979);
+
+    // 3. Post-DF25 exact MINIMUM_LIQUIDITY boundary:
+    // First LP (1000 > 900): resA=500 -> split 2x -> 1000, resB=1000 -> sqrt(1000 * 1000) = 1000 == MINIMUM_LIQUIDITY.
+    // Refunded with totalLiquidity left at 0; second LP gets 900 + 1000 = 1900 -> resA=950 (2x=1900), resB=1900.
+    // sqrt(1900 * 1900) = 1900 -> minted LP = 900, totalLiquidity = 1900.
+    runSplit(/*firstLpBalance=*/1000,
+             /*secondLpBalance=*/900,
+             /*initReserveA=*/1450,
+             /*initReserveB=*/2900,
+             testSplitHeight,
+             /*expectSuccess=*/true,
+             /*expectedDustRefundA=*/1000,
+             /*expectedDustRefundB=*/1000,
+             /*expectedNewTotalLiq=*/1900,
+             /*expectedNewReserveA=*/1900,
+             /*expectedNewReserveB=*/1900,
+             /*expectedSecondLpBalance=*/900);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

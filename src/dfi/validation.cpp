@@ -1890,45 +1890,89 @@ static Res PoolSplits(CCustomCSView &view,
                     continue;
                 }
 
+                const bool df25Active =
+                    Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
                 CAmount liquidity{0};
-                if (newPoolPair.totalLiquidity == 0) {
-                    liquidity = (arith_uint256(amountA) * amountB).sqrt().GetLow64();
-                    liquidity -= CPoolPair::MINIMUM_LIQUIDITY;
-                    newPoolPair.totalLiquidity = CPoolPair::MINIMUM_LIQUIDITY;
-                } else {
-                    CAmount liqA =
-                        (arith_uint256(amountA) * newPoolPair.totalLiquidity / newPoolPair.reserveA).GetLow64();
-                    CAmount liqB =
-                        (arith_uint256(amountB) * newPoolPair.totalLiquidity / newPoolPair.reserveB).GetLow64();
-                    liquidity = std::min(liqA, liqB);
+                if (df25Active) {
+                    CAmount baseTotalLiquidity = newPoolPair.totalLiquidity;
+                    if (baseTotalLiquidity == 0) {
+                        liquidity = (arith_uint256(amountA) * amountB).sqrt().GetLow64();
+                        if (liquidity <= CPoolPair::MINIMUM_LIQUIDITY) {
+                            refundBalances();
+                            continue;
+                        }
+                        liquidity -= CPoolPair::MINIMUM_LIQUIDITY;
+                        baseTotalLiquidity = CPoolPair::MINIMUM_LIQUIDITY;
+                    } else {
+                        CAmount liqA =
+                            (arith_uint256(amountA) * baseTotalLiquidity / newPoolPair.reserveA).GetLow64();
+                        CAmount liqB =
+                            (arith_uint256(amountB) * baseTotalLiquidity / newPoolPair.reserveB).GetLow64();
+                        liquidity = std::min(liqA, liqB);
 
-                    if (liquidity == 0) {
+                        if (liquidity == 0) {
+                            refundBalances();
+                            continue;
+                        }
+                    }
+
+                    auto resTotal = SafeAdd(baseTotalLiquidity, liquidity);
+                    auto resA = SafeAdd(newPoolPair.reserveA, amountA);
+                    auto resB = SafeAdd(newPoolPair.reserveB, amountB);
+                    if (!resTotal || !resA || !resB) {
                         refundBalances();
                         continue;
                     }
-                }
 
-                auto resTotal = SafeAdd(newPoolPair.totalLiquidity, liquidity);
-                if (!resTotal) {
-                    refundBalances();
-                    continue;
-                }
-                newPoolPair.totalLiquidity = *resTotal;
+                    res = addView.AddBalance(owner, {newPoolId, liquidity});
+                    if (!res) {
+                        refundBalances();
+                        continue;
+                    }
 
-                auto resA = SafeAdd(newPoolPair.reserveA, amountA);
-                auto resB = SafeAdd(newPoolPair.reserveB, amountB);
-                if (resA && resB) {
+                    newPoolPair.totalLiquidity = *resTotal;
                     newPoolPair.reserveA = *resA;
                     newPoolPair.reserveB = *resB;
                 } else {
-                    refundBalances();
-                    continue;
-                }
+                    if (newPoolPair.totalLiquidity == 0) {
+                        liquidity = (arith_uint256(amountA) * amountB).sqrt().GetLow64();
+                        liquidity -= CPoolPair::MINIMUM_LIQUIDITY;
+                        newPoolPair.totalLiquidity = CPoolPair::MINIMUM_LIQUIDITY;
+                    } else {
+                        CAmount liqA =
+                            (arith_uint256(amountA) * newPoolPair.totalLiquidity / newPoolPair.reserveA).GetLow64();
+                        CAmount liqB =
+                            (arith_uint256(amountB) * newPoolPair.totalLiquidity / newPoolPair.reserveB).GetLow64();
+                        liquidity = std::min(liqA, liqB);
 
-                res = addView.AddBalance(owner, {newPoolId, liquidity});
-                if (!res) {
-                    refundBalances();
-                    continue;
+                        if (liquidity == 0) {
+                            refundBalances();
+                            continue;
+                        }
+                    }
+
+                    auto resTotal = SafeAdd(newPoolPair.totalLiquidity, liquidity);
+                    if (!resTotal) {
+                        refundBalances();
+                        continue;
+                    }
+                    newPoolPair.totalLiquidity = *resTotal;
+
+                    auto resA = SafeAdd(newPoolPair.reserveA, amountA);
+                    auto resB = SafeAdd(newPoolPair.reserveB, amountB);
+                    if (resA && resB) {
+                        newPoolPair.reserveA = *resA;
+                        newPoolPair.reserveB = *resB;
+                    } else {
+                        refundBalances();
+                        continue;
+                    }
+
+                    res = addView.AddBalance(owner, {newPoolId, liquidity});
+                    if (!res) {
+                        refundBalances();
+                        continue;
+                    }
                 }
                 addView.Flush();
                 auto oldPoolLogStr = CTokenAmount{oldPoolId, amount}.ToString();
