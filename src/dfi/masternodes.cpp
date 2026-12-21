@@ -1177,13 +1177,24 @@ CAmount CVaultAssets::precisionRatio() const {
 ResVal<CAmount> CCustomCSView::GetAmountInCurrency(CAmount amount,
                                                    CTokenCurrencyPair priceFeedId,
                                                    bool useNextPrice,
-                                                   bool requireLivePrice) {
+                                                   bool requireLivePrice,
+                                                   bool useSafeMath) {
     auto priceResult = GetValidatedIntervalPrice(priceFeedId, useNextPrice, requireLivePrice);
     if (!priceResult) {
         return priceResult;
     }
 
     auto price = *priceResult.val;
+    if (useSafeMath) {
+        const auto res = SafeMultiplyAmounts(price, amount);
+        if (!res) {
+            if (res.msg == "overflow") {
+                return DeFiErrors::AmountOverflowAsValuePrice(amount, price);
+            }
+            return res;
+        }
+        return res;
+    }
     auto amountInCurrency = MultiplyAmounts(price, amount);
     if (price > COIN) {
         if (amountInCurrency < amount) {
@@ -1284,8 +1295,9 @@ Res CCustomCSView::PopulateLoansData(CVaultAssets &result,
         if (totalAmount < 0) {
             totalAmount = 0;
         }
+        const bool useSafeMath = Consensus::IsDF25Active(height, Params().GetConsensus());
         const auto amountInCurrency =
-            GetAmountInCurrency(totalAmount, token->fixedIntervalPriceId, useNextPrice, requireLivePrice);
+            GetAmountInCurrency(totalAmount, token->fixedIntervalPriceId, useNextPrice, requireLivePrice, useSafeMath);
         if (!amountInCurrency) {
             return amountInCurrency;
         }
@@ -1318,8 +1330,9 @@ Res CCustomCSView::PopulateCollateralData(CVaultAssets &result,
             return Res::Err("Collateral token with id (%s) does not exist!", tokenId.ToString());
         }
 
+        const bool useSafeMath = Consensus::IsDF25Active(height, Params().GetConsensus());
         auto amountInCurrency =
-            GetAmountInCurrency(tokenAmount, token->fixedIntervalPriceId, useNextPrice, requireLivePrice);
+            GetAmountInCurrency(tokenAmount, token->fixedIntervalPriceId, useNextPrice, requireLivePrice, useSafeMath);
         if (!amountInCurrency) {
             return amountInCurrency;
         }

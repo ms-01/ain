@@ -815,21 +815,41 @@ Res CLoansConsensus::operator()(const CLoanTakeLoanMessage &obj) const {
             return Res::Err("No live fixed prices for %s/%s", tokenCurrency.first, tokenCurrency.second);
         }
 
+        const bool isDF25 = Consensus::IsDF25Active(height, consensus);
         for (int i = 0; i < 2; i++) {
             // check active and next price
             auto price = priceFeed.val->priceRecord[int(i > 0)];
-            auto amount = MultiplyAmounts(price, tokenAmount);
-            if (price > COIN) {
-                if (amount < tokenAmount) {
+            CAmount amount{};
+            if (isDF25) {
+                const auto safeAmount = SafeMultiplyAmounts(price, tokenAmount);
+                if (!safeAmount) {
                     return Res::Err(
                         "Value/price too high (%s/%s)", GetDecimalString(tokenAmount), GetDecimalString(price));
                 }
+                amount = *safeAmount.val;
+            } else {
+                amount = MultiplyAmounts(price, tokenAmount);
+                if (price > COIN) {
+                    if (amount < tokenAmount) {
+                        return Res::Err(
+                            "Value/price too high (%s/%s)", GetDecimalString(tokenAmount), GetDecimalString(price));
+                    }
+                }
             }
             auto &totalLoans = i > 0 ? totalLoansNextPrice : totalLoansActivePrice;
-            auto prevLoans = totalLoans;
-            totalLoans += amount;
-            if (prevLoans > totalLoans) {
-                return Res::Err("Exceed maximum loans");
+            if (isDF25) {
+                constexpr auto maxTotalLoans = static_cast<uint64_t>(std::numeric_limits<CAmount>::max());
+                const auto uAmount = static_cast<uint64_t>(amount);
+                if (totalLoans > maxTotalLoans || uAmount > maxTotalLoans - totalLoans) {
+                    return Res::Err("Exceed maximum loans");
+                }
+                totalLoans += uAmount;
+            } else {
+                auto prevLoans = totalLoans;
+                totalLoans += amount;
+                if (prevLoans > totalLoans) {
+                    return Res::Err("Exceed maximum loans");
+                }
             }
         }
 
@@ -997,30 +1017,71 @@ Res CLoansConsensus::operator()(const CLoanPaybackLoanV2Message &obj) const {
                     return std::move(resVal);
                 }
 
-                paybackUsdPrice = MultiplyAmounts(*resVal.val, penaltyPct);
+                const bool isDF25 = Consensus::IsDF25Active(height, consensus);
+                if (isDF25) {
+                    const auto safePaybackUsdPrice = SafeMultiplyAmounts(*resVal.val, penaltyPct);
+                    if (!safePaybackUsdPrice) {
+                        return safePaybackUsdPrice;
+                    }
+                    paybackUsdPrice = *safePaybackUsdPrice.val;
 
-                // Calculate the DFI amount in DUSD
-                auto usdAmount = MultiplyAmounts(paybackUsdPrice, kv.second);
-
-                if (loanToken->symbol == "DUSD") {
-                    paybackAmount = usdAmount;
-                    if (paybackUsdPrice > COIN) {
-                        if (paybackAmount < kv.second) {
+                    // Calculate the DFI amount in DUSD
+                    const auto safeUsdAmount = SafeMultiplyAmounts(paybackUsdPrice, kv.second);
+                    if (!safeUsdAmount) {
+                        if (safeUsdAmount.msg == "overflow") {
                             return DeFiErrors::AmountOverflowAsValuePrice(kv.second, paybackUsdPrice);
                         }
+                        return safeUsdAmount;
+                    }
+                    const auto usdAmount = *safeUsdAmount.val;
+
+                    if (loanToken->symbol == "DUSD") {
+                        paybackAmount = usdAmount;
+                    } else {
+                        // Get dToken price in USD
+                        const CTokenCurrencyPair dTokenUsdPair{loanToken->symbol, "USD"};
+                        bool useNextPrice{false}, requireLivePrice{true};
+                        const auto resVal =
+                            mnview.GetValidatedIntervalPrice(dTokenUsdPair, useNextPrice, requireLivePrice);
+                        if (!resVal) {
+                            return std::move(resVal);
+                        }
+
+                        loanUsdPrice = *resVal.val;
+
+                        const auto safePaybackAmount = SafeDivideAmounts(usdAmount, loanUsdPrice);
+                        if (!safePaybackAmount) {
+                            return safePaybackAmount;
+                        }
+                        paybackAmount = *safePaybackAmount.val;
                     }
                 } else {
-                    // Get dToken price in USD
-                    const CTokenCurrencyPair dTokenUsdPair{loanToken->symbol, "USD"};
-                    bool useNextPrice{false}, requireLivePrice{true};
-                    const auto resVal = mnview.GetValidatedIntervalPrice(dTokenUsdPair, useNextPrice, requireLivePrice);
-                    if (!resVal) {
-                        return std::move(resVal);
+                    paybackUsdPrice = MultiplyAmounts(*resVal.val, penaltyPct);
+
+                    // Calculate the DFI amount in DUSD
+                    auto usdAmount = MultiplyAmounts(paybackUsdPrice, kv.second);
+
+                    if (loanToken->symbol == "DUSD") {
+                        paybackAmount = usdAmount;
+                        if (paybackUsdPrice > COIN) {
+                            if (paybackAmount < kv.second) {
+                                return DeFiErrors::AmountOverflowAsValuePrice(kv.second, paybackUsdPrice);
+                            }
+                        }
+                    } else {
+                        // Get dToken price in USD
+                        const CTokenCurrencyPair dTokenUsdPair{loanToken->symbol, "USD"};
+                        bool useNextPrice{false}, requireLivePrice{true};
+                        const auto resVal =
+                            mnview.GetValidatedIntervalPrice(dTokenUsdPair, useNextPrice, requireLivePrice);
+                        if (!resVal) {
+                            return std::move(resVal);
+                        }
+
+                        loanUsdPrice = *resVal.val;
+
+                        paybackAmount = DivideAmounts(usdAmount, loanUsdPrice);
                     }
-
-                    loanUsdPrice = *resVal.val;
-
-                    paybackAmount = DivideAmounts(usdAmount, loanUsdPrice);
                 }
             }
 

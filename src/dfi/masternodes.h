@@ -588,7 +588,8 @@ public:
     ResVal<CAmount> GetAmountInCurrency(CAmount amount,
                                         CTokenCurrencyPair priceFeedId,
                                         bool useNextPrice = false,
-                                        bool requireLivePrice = true);
+                                        bool requireLivePrice = true,
+                                        bool useSafeMath = false);
 
     ResVal<CVaultAssets> GetVaultAssets(const CVaultId &vaultId,
                                         const CBalances &collaterals,
