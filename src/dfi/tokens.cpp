@@ -323,18 +323,28 @@ Res CTokensView::AddMintedTokens(DCT_ID const &id, const CAmount &amount) {
     return Res::Ok();
 }
 
-Res CTokensView::SubMintedTokens(DCT_ID const &id, const CAmount &amount) {
+Res CTokensView::SubMintedTokens(DCT_ID const &id, const CAmount &amount, bool rejectNegative) {
     auto tokenImpl = GetToken(id);
     if (!tokenImpl) {
         return Res::Err("token with id %d does not exist!", id.v);
     }
 
-    auto resMinted = tokenImpl->minted - amount;
-    if (resMinted < 0) {
-        return Res::Err("not enough tokens exist to subtract this amount");
-    }
+    if (rejectNegative) {
+        if (amount < 0) {
+            return Res::Err("cannot subtract negative amount from minted tokens");
+        }
+        if (tokenImpl->minted < amount) {
+            return Res::Err("not enough tokens exist to subtract this amount");
+        }
+        tokenImpl->minted -= amount;
+    } else {
+        auto resMinted = tokenImpl->minted - amount;
+        if (resMinted < 0) {
+            return Res::Err("not enough tokens exist to subtract this amount");
+        }
 
-    tokenImpl->minted = resMinted;
+        tokenImpl->minted = resMinted;
+    }
 
     WriteBy<ID>(id, *tokenImpl);
     return Res::Ok();
