@@ -116,8 +116,173 @@ BOOST_AUTO_TEST_CASE(ToStringTest)
 //Tests whether the function GetDecimalString() returns the correct string value
 BOOST_AUTO_TEST_CASE(GetDecimaleString_Test)
 {
-    CAmount val = 1200;
-    BOOST_CHECK_EQUAL(GetDecimalString(val), "0.00001200");
+    BOOST_CHECK_EQUAL(GetDecimalString(0), "0.00000000");
+    BOOST_CHECK_EQUAL(GetDecimalString(1200), "0.00001200");
+    BOOST_CHECK_EQUAL(GetDecimalString(-1200), "-0.00001200");
+    BOOST_CHECK_EQUAL(GetDecimalString(std::numeric_limits<CAmount>::max()), "92233720368.54775807");
+    BOOST_CHECK_EQUAL(GetDecimalString(std::numeric_limits<CAmount>::min()), "-92233720368.54775808");
+}
+
+BOOST_AUTO_TEST_CASE(SafeMultiplyAmounts_Test)
+{
+    const auto maxAmount = std::numeric_limits<CAmount>::max();
+    const auto minAmount = std::numeric_limits<CAmount>::min();
+
+    // Normal and zero cases
+    auto res = SafeMultiplyAmounts(0, COIN);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, 0);
+
+    res = SafeMultiplyAmounts(2 * COIN, 3 * COIN);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, 6 * COIN);
+
+    // Exact INT64_MAX boundary
+    res = SafeMultiplyAmounts(maxAmount, COIN);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, maxAmount);
+
+    // Overflow by 1 above INT64_MAX (maxAmount * (COIN + 1) / COIN = maxAmount + floor(maxAmount / COIN))
+    res = SafeMultiplyAmounts(maxAmount, COIN + 1);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "overflow");
+
+    // 2^64 + delta wraparound: (4 * COIN * (2^62 + 100)) / COIN == 2^64 + 400
+    const CAmount wrapInput = static_cast<CAmount>((uint64_t{1} << 62) + 100);
+    BOOST_CHECK_EQUAL(MultiplyAmounts(4 * COIN, wrapInput), 400);
+    res = SafeMultiplyAmounts(4 * COIN, wrapInput);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "overflow");
+
+    // Negative inputs
+    for (const auto& pair : std::vector<std::pair<CAmount, CAmount>>{
+             {-1, COIN}, {COIN, -1}, {-1, -1}, {minAmount, COIN}, {COIN, minAmount}}) {
+        res = SafeMultiplyAmounts(pair.first, pair.second);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(!res.val.has_value());
+        BOOST_CHECK_EQUAL(res.msg, "negative amount");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(SafeDivideAmounts_Test)
+{
+    const auto maxAmount = std::numeric_limits<CAmount>::max();
+    const auto minAmount = std::numeric_limits<CAmount>::min();
+
+    // Normal and zero dividend cases
+    auto res = SafeDivideAmounts(0, 1);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, 0);
+
+    res = SafeDivideAmounts(2 * COIN, 4 * COIN);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, COIN / 2);
+
+    // Exact INT64_MAX boundary
+    res = SafeDivideAmounts(maxAmount, COIN);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, maxAmount);
+
+    // Overflow cases
+    res = SafeDivideAmounts(maxAmount, COIN - 1);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "overflow");
+
+    res = SafeDivideAmounts(maxAmount, 1);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "overflow");
+
+    // Division by zero
+    res = SafeDivideAmounts(1, 0);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "division by zero");
+
+    res = SafeDivideAmounts(0, 0);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "division by zero");
+
+    // Negative inputs
+    for (const auto& pair : std::vector<std::pair<CAmount, CAmount>>{
+             {-1, COIN}, {COIN, -1}, {-1, -1}, {minAmount, COIN}, {COIN, minAmount}}) {
+        res = SafeDivideAmounts(pair.first, pair.second);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(!res.val.has_value());
+        BOOST_CHECK_EQUAL(res.msg, "negative amount");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(SafeMultiplyDivideAmounts_Test)
+{
+    const auto maxAmount = std::numeric_limits<CAmount>::max();
+    const auto minAmount = std::numeric_limits<CAmount>::min();
+
+    // Normal case
+    auto res = SafeMultiplyDivideAmounts(3 * COIN, 4 * COIN, 2 * COIN);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, 6 * COIN);
+
+    // Intermediate product > INT64_MAX that divides back down <= INT64_MAX must succeed
+    res = SafeMultiplyDivideAmounts(maxAmount, 10, 10);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, maxAmount);
+
+    res = SafeMultiplyDivideAmounts(maxAmount, maxAmount, maxAmount);
+    BOOST_REQUIRE(res.ok);
+    BOOST_CHECK_EQUAL(*res, maxAmount);
+
+    // Overflow past INT64_MAX
+    res = SafeMultiplyDivideAmounts(maxAmount, 10, 9);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "overflow");
+
+    // 2^64 + delta wraparound
+    const CAmount wrapInput = static_cast<CAmount>((uint64_t{1} << 62) + 100);
+    res = SafeMultiplyDivideAmounts(4 * COIN, wrapInput, COIN);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "overflow");
+
+    // Division by zero
+    res = SafeMultiplyDivideAmounts(10, 20, 0);
+    BOOST_CHECK(!res.ok);
+    BOOST_CHECK(!res.val.has_value());
+    BOOST_CHECK_EQUAL(res.msg, "division by zero");
+
+    // Negative inputs in any position
+    BOOST_CHECK_EQUAL(SafeMultiplyDivideAmounts(-1, 1, 1).msg, "negative amount");
+    BOOST_CHECK_EQUAL(SafeMultiplyDivideAmounts(1, -1, 1).msg, "negative amount");
+    BOOST_CHECK_EQUAL(SafeMultiplyDivideAmounts(1, 1, -1).msg, "negative amount");
+    BOOST_CHECK_EQUAL(SafeMultiplyDivideAmounts(minAmount, 1, 1).msg, "negative amount");
+    BOOST_CHECK_EQUAL(SafeMultiplyDivideAmounts(1, minAmount, 1).msg, "negative amount");
+    BOOST_CHECK_EQUAL(SafeMultiplyDivideAmounts(1, 1, minAmount).msg, "negative amount");
+}
+
+BOOST_AUTO_TEST_CASE(CTokenAmount_SubWithRemainder_Test)
+{
+    CTokenAmount amount{DCT_ID{0}, 10};
+
+    // INT64_MIN must not trigger signed negation UB
+    BOOST_CHECK_EQUAL(amount.SubWithRemainder(std::numeric_limits<CAmount>::min()), 0);
+    BOOST_CHECK_EQUAL(amount.nValue, 10);
+
+    // Negative amount adds to balance and returns 0 remainder
+    BOOST_CHECK_EQUAL(amount.SubWithRemainder(-5), 0);
+    BOOST_CHECK_EQUAL(amount.nValue, 15);
+
+    // Positive amount smaller than balance
+    BOOST_CHECK_EQUAL(amount.SubWithRemainder(5), 0);
+    BOOST_CHECK_EQUAL(amount.nValue, 10);
+
+    // Positive amount larger than balance
+    BOOST_CHECK_EQUAL(amount.SubWithRemainder(15), 5);
+    BOOST_CHECK_EQUAL(amount.nValue, 0);
 }
 
 

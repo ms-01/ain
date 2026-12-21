@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <util/strencodings.h>
 
+#include <limits>
 #include <map>
 
 /** Amount in satoshis (Can be negative) */
@@ -85,10 +86,10 @@ static constexpr CAmount HIGH_PRECISION_SCALER = COIN * COIN;  // 1,0000,0000,00
 inline std::string GetDecimalString(CAmount nValue)
 {
     const bool sign = nValue < 0;
-    const int64_t n_abs = (sign ? -nValue : nValue);
-    const int64_t quotient = n_abs / COIN;
-    const int64_t remainder = n_abs % COIN;
-    return strprintf("%s%d.%08d", sign ? "-" : "", quotient, remainder);
+    const uint64_t n_abs = sign ? -static_cast<uint64_t>(nValue) : static_cast<uint64_t>(nValue);
+    const uint64_t quotient = n_abs / static_cast<uint64_t>(COIN);
+    const uint64_t remainder = n_abs % static_cast<uint64_t>(COIN);
+    return strprintf("%s%u.%08u", sign ? "-" : "", quotient, remainder);
 }
 
 typedef std::map<DCT_ID, CAmount> TAmounts;
@@ -110,6 +111,32 @@ inline ResVal<CAmount> SafeAdd(CAmount _a, CAmount _b) {
         return Res::Err("overflow");
     }
     return {(CAmount) sum, Res::Ok()};
+}
+
+inline ResVal<CAmount> SafeMultiplyDivideAmounts(CAmount a, CAmount b, CAmount c) {
+    if (a < 0 || b < 0 || c < 0) {
+        return Res::Err("negative amount");
+    }
+    if (c == 0) {
+        return Res::Err("division by zero");
+    }
+
+    // 0 <= a, b <= INT64_MAX < 2^63, so a * b < 2^126 and cannot overflow arith_uint256.
+    const arith_uint256 result = arith_uint256(static_cast<uint64_t>(a)) *
+                                 arith_uint256(static_cast<uint64_t>(b)) /
+                                 arith_uint256(static_cast<uint64_t>(c));
+    if (result > arith_uint256(static_cast<uint64_t>(std::numeric_limits<CAmount>::max()))) {
+        return Res::Err("overflow");
+    }
+    return {static_cast<CAmount>(result.GetLow64()), Res::Ok()};
+}
+
+inline ResVal<CAmount> SafeMultiplyAmounts(CAmount a, CAmount b) {
+    return SafeMultiplyDivideAmounts(a, b, COIN);
+}
+
+inline ResVal<CAmount> SafeDivideAmounts(CAmount a, CAmount b) {
+    return SafeMultiplyDivideAmounts(a, COIN, b);
 }
 
 inline CAmount MultiplyDivideAmounts(CAmount a, CAmount b, CAmount c) {
@@ -177,7 +204,10 @@ struct CTokenAmount { // simple std::pair is less informative
     CAmount SubWithRemainder(CAmount amount) {
         // safety checks
         if (amount < 0) {
-            Add(-amount);
+            if (amount == std::numeric_limits<CAmount>::min()) {
+                return 0;
+            }
+            static_cast<void>(Add(-amount));
             return 0;
         }
         if (this->nValue < amount) {
