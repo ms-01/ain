@@ -1240,12 +1240,13 @@ static void ProcessFutures(const CBlockIndex *pindex, CCustomCSView &cache, cons
 
     std::map<DCT_ID, CFuturesPrice> futuresPrices;
 
+    const bool useSafeMath = Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
     for (const auto &[id, loanToken] : loanTokens) {
         const auto useNextPrice{false}, requireLivePrice{true};
-        const auto discountPrice =
-            cache.GetAmountInCurrency(discount, loanToken.fixedIntervalPriceId, useNextPrice, requireLivePrice);
-        const auto premiumPrice =
-            cache.GetAmountInCurrency(premium, loanToken.fixedIntervalPriceId, useNextPrice, requireLivePrice);
+        const auto discountPrice = cache.GetAmountInCurrency(
+            discount, loanToken.fixedIntervalPriceId, useNextPrice, requireLivePrice, useSafeMath);
+        const auto premiumPrice = cache.GetAmountInCurrency(
+            premium, loanToken.fixedIntervalPriceId, useNextPrice, requireLivePrice, useSafeMath);
         if (!discountPrice || !premiumPrice) {
             continue;
         }
@@ -4132,7 +4133,9 @@ static void ProcessFuturesDUSD(const CBlockIndex *pindex, CCustomCSView &cache, 
     const auto discount{COIN - rewardPct};
 
     const auto useNextPrice{false}, requireLivePrice{true};
-    const auto discountPrice = cache.GetAmountInCurrency(discount, {"DFI", "USD"}, useNextPrice, requireLivePrice);
+    const bool useSafeMath = Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), Params().GetConsensus());
+    const auto discountPrice =
+        cache.GetAmountInCurrency(discount, {"DFI", "USD"}, useNextPrice, requireLivePrice, useSafeMath);
 
     CDataStructureV0 liveKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::DFIP2206FCurrent};
     auto balances = attributes->GetValue(liveKey, CBalances{});

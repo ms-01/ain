@@ -680,4 +680,229 @@ BOOST_AUTO_TEST_CASE(payback_with_collateral_paths) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(safe_amount_math_df25_get_amount_take_loan_and_payback_v2) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    const Consensus::Params consensus = MakeTestConsensus();  // DF25Height = 100
+    const CScript owner = MakeKeyScript(0x31);
+    const CTransaction ownerTx = MakeAuthTx(coins, owner, NextLoanTestTx());
+
+    // Create loan scheme and tokens
+    const CLoanSchemeMessage scheme = MakeSchemeMsg("MIN150", 150, 5 * COIN);
+    BOOST_REQUIRE(mnview.StoreLoanScheme(scheme).ok);
+
+    const DCT_ID dusdId = CreateBaseToken(mnview, consensus, "DUSD", true, true);
+    const DCT_ID tslaId = CreateBaseToken(mnview, consensus, "TSLA", true, true);
+    const DCT_ID bigId = CreateBaseToken(mnview, consensus, "BIG", true, true);
+    const DCT_ID big2Id = CreateBaseToken(mnview, consensus, "BIG2", true, true);
+
+    CLoanSetLoanTokenImplementation dusdLoan;
+    dusdLoan.symbol = "DUSD";
+    dusdLoan.fixedIntervalPriceId = {"DUSD", "USD"};
+    dusdLoan.interest = 0;
+    dusdLoan.mintable = true;
+    dusdLoan.creationTx = NextLoanTestTx();
+    BOOST_REQUIRE(mnview.SetLoanToken(dusdLoan, dusdId).ok);
+
+    CLoanSetLoanTokenImplementation tslaLoan;
+    tslaLoan.symbol = "TSLA";
+    tslaLoan.fixedIntervalPriceId = {"TSLA", "USD"};
+    tslaLoan.interest = 0;
+    tslaLoan.mintable = true;
+    tslaLoan.creationTx = NextLoanTestTx();
+    BOOST_REQUIRE(mnview.SetLoanToken(tslaLoan, tslaId).ok);
+
+    CLoanSetLoanTokenImplementation bigLoan;
+    bigLoan.symbol = "BIG";
+    bigLoan.fixedIntervalPriceId = {"BIG", "USD"};
+    bigLoan.interest = 0;
+    bigLoan.mintable = true;
+    bigLoan.creationTx = NextLoanTestTx();
+    BOOST_REQUIRE(mnview.SetLoanToken(bigLoan, bigId).ok);
+
+    CLoanSetLoanTokenImplementation big2Loan;
+    big2Loan.symbol = "BIG2";
+    big2Loan.fixedIntervalPriceId = {"BIG2", "USD"};
+    big2Loan.interest = 0;
+    big2Loan.mintable = true;
+    big2Loan.creationTx = NextLoanTestTx();
+    BOOST_REQUIRE(mnview.SetLoanToken(big2Loan, big2Id).ok);
+
+    const uint64_t ts = 1000;
+    const CAmount wrapPrice = 200000000LL * COIN;   // 2e16
+    const CAmount wrapAmount = 1000LL * COIN;       // 1e11; floor(p*a/COIN) = 2e19 = 2^64 + 1.553e18
+    const CAmount halfMaxPrice = COIN;
+    const CAmount halfMaxAmount = 50000000000LL * COIN;  // 5e18 <= INT64_MAX; sum of two = 1e19 > INT64_MAX
+
+    // Register DFI as collateral token and set live prices including DFI
+    CLoanSetCollateralTokenImplementation dfiCol;
+    dfiCol.idToken = DCT_ID{0};
+    dfiCol.factor = COIN;
+    dfiCol.fixedIntervalPriceId = {"DFI", "USD"};
+    dfiCol.creationTx = NextLoanTestTx();
+    BOOST_REQUIRE(mnview.CreateLoanCollateralToken(dfiCol).ok);
+
+    SetupOracleAndFixedPrices(mnview,
+                              {
+                                  {"DFI", COIN},
+                                  {"DUSD", COIN},
+                                  {"TSLA", wrapPrice},
+                                  {"BIG", halfMaxPrice},
+                                  {"BIG2", halfMaxPrice},
+                              },
+                              ts);
+
+    // 1. GetAmountInCurrency: pre-DF25 (useSafeMath=false) bypasses overflow check via 2^64 truncation;
+    //    post-DF25 (useSafeMath=true) rejects with AmountOverflowAsValuePrice.
+    {
+        const auto legacyRes = mnview.GetAmountInCurrency(wrapAmount, {"TSLA", "USD"}, false, true, false);
+        BOOST_REQUIRE_MESSAGE(legacyRes.ok, legacyRes.msg);
+        BOOST_CHECK_GE(*legacyRes.val, wrapAmount);  // Truncated delta >= amount bypassed legacy check
+
+        const auto safeRes = mnview.GetAmountInCurrency(wrapAmount, {"TSLA", "USD"}, false, true, true);
+        BOOST_CHECK(!safeRes.ok);
+        BOOST_CHECK_EQUAL(safeRes.msg, DeFiErrors::AmountOverflowAsValuePrice(wrapAmount, wrapPrice).msg);
+    }
+
+    // Create vault with DFI collateral
+    const CVaultId vaultId = NextLoanTestTx();
+    CVaultData vault;
+    vault.ownerAddress = owner;
+    vault.schemeId = "MIN150";
+    BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+    BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {DCT_ID{0}, 100000 * COIN}).ok);
+
+    auto runTakeLoan = [&](const CLoanTakeLoanMessage &msg, uint32_t height) {
+        CCustomCSView tmp(mnview);
+        BlockContext blockCtx{height, ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        return CLoansConsensus(blockCtx, txCtx)(msg);
+    };
+
+    // 2. TakeLoan: wraparound amount rejected post-DF25 with "Value/price too high"
+    {
+        CLoanTakeLoanMessage msg;
+        msg.vaultId = vaultId;
+        msg.amounts.balances[tslaId] = wrapAmount;
+
+        const auto postRes = runTakeLoan(msg, consensus.DF25Height);
+        BOOST_CHECK(!postRes.ok);
+        BOOST_CHECK(postRes.msg.find("Value/price too high") != std::string::npos);
+
+        // Pre-DF25 does NOT fail at the MultiplyAmounts overflow check (passes to vault valuation / truncation)
+        const auto preRes = runTakeLoan(msg, consensus.DF25Height - 1);
+        BOOST_CHECK(preRes.msg.find("Value/price too high") == std::string::npos);
+    }
+
+    // 3. TakeLoan: totalLoans accumulation overflow across two valid loan amounts rejected post-DF25
+    {
+        CLoanTakeLoanMessage msg;
+        msg.vaultId = vaultId;
+        msg.amounts.balances[bigId] = halfMaxAmount;
+        msg.amounts.balances[big2Id] = halfMaxAmount;
+
+        const auto postRes = runTakeLoan(msg, consensus.DF25Height);
+        BOOST_CHECK(!postRes.ok);
+        BOOST_CHECK_EQUAL(postRes.msg, "Exceed maximum loans");
+    }
+
+    // 4. PaybackLoanV2: enable DFI payback for DUSD and TSLA, give owner DFI balance and vault loans
+    BOOST_REQUIRE(mnview.AddBalance(owner, {DCT_ID{0}, wrapAmount * 2}).ok);
+    BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {tslaId, 100 * COIN}).ok);
+    BOOST_REQUIRE(mnview.IncreaseInterest(90, vaultId, "MIN150", dusdId, 0, 100 * COIN).ok);
+    BOOST_REQUIRE(mnview.IncreaseInterest(90, vaultId, "MIN150", tslaId, 0, 100 * COIN).ok);
+
+    // Enable PaybackDFI for DUSD and TSLA with 0% fee (penaltyPct = COIN)
+    auto attrs = mnview.GetAttributes();
+    BOOST_REQUIRE(attrs != nullptr);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::PaybackDFI}, true);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::PaybackDFIFeePCT}, CAmount{0});
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::PaybackDFI}, true);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, tslaId.v, TokenKeys::PaybackDFIFeePCT}, CAmount{0});
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+    // Set DFI price to wrapPrice so paybackUsdPrice * wrapAmount wraps 2^64
+    SetupOracleAndFixedPrices(mnview,
+                              {
+                                  {"DFI", wrapPrice},
+                                  {"DUSD", COIN},
+                                  {"TSLA", COIN},
+                              },
+                              ts);
+
+    auto runPaybackV2 = [&](const CLoanPaybackLoanV2Message &msg, uint32_t height) {
+        CCustomCSView tmp(mnview);
+        BlockContext blockCtx{height, ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        return CLoansConsensus(blockCtx, txCtx)(msg);
+    };
+
+    // 4a. DUSD branch wraparound rejected post-DF25
+    {
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[dusdId].balances[DCT_ID{0}] = wrapAmount;
+
+        const auto postRes = runPaybackV2(msg, consensus.DF25Height);
+        BOOST_CHECK(!postRes.ok);
+        BOOST_CHECK_EQUAL(postRes.msg, DeFiErrors::AmountOverflowAsValuePrice(wrapAmount, wrapPrice).msg);
+    }
+
+    // 4b. Non-DUSD branch wraparound rejected post-DF25
+    {
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[tslaId].balances[DCT_ID{0}] = wrapAmount;
+
+        const auto postRes = runPaybackV2(msg, consensus.DF25Height);
+        BOOST_CHECK(!postRes.ok);
+        BOOST_CHECK_EQUAL(postRes.msg, DeFiErrors::AmountOverflowAsValuePrice(wrapAmount, wrapPrice).msg);
+    }
+
+    // 4c. Invalid penaltyPct (fee > 100% -> negative penaltyPct) rejected post-DF25
+    {
+        CCustomCSView tmp(mnview);
+        auto tmpAttrs = tmp.GetAttributes();
+        tmpAttrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::PaybackDFIFeePCT}, 2 * COIN);
+        BOOST_REQUIRE(tmp.SetVariable(*tmpAttrs).ok);
+
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[dusdId].balances[DCT_ID{0}] = 1 * COIN;
+
+        BlockContext blockCtx{static_cast<uint32_t>(consensus.DF25Height), ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        const auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, "negative amount");
+    }
+
+    // 4d. loanUsdPrice == 0 rejected post-DF25 with "division by zero"
+    {
+        CCustomCSView tmp(mnview);
+        SetupOracleAndFixedPrices(tmp,
+                                  {
+                                      {"DFI", COIN},
+                                      {"TSLA", 0},
+                                  },
+                                  ts);
+
+        CLoanPaybackLoanV2Message msg;
+        msg.vaultId = vaultId;
+        msg.from = owner;
+        msg.loans[tslaId].balances[DCT_ID{0}] = 1 * COIN;
+
+        BlockContext blockCtx{static_cast<uint32_t>(consensus.DF25Height), ts, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        const auto res = CLoansConsensus(blockCtx, txCtx)(msg);
+        BOOST_CHECK(!res.ok);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
