@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
+#include <amount.h>
 #include <dfi/accounts.h>
 #include <dfi/consensus/vaults.h>
 #include <dfi/govvariables/attributes.h>
@@ -410,12 +411,29 @@ Res CVaultsConsensus::operator()(const CAuctionBidMessage &obj) const {
         return Res::Err("Bid token does not match auction one");
     }
 
+    const bool df25Active = Consensus::IsDF25Active(height, consensus);
+    if (df25Active && obj.amount.nValue <= 0) {
+        return Res::Err("Bid amount must be greater than zero");
+    }
+
     auto bid = mnview.GetAuctionBid({obj.vaultId, obj.index});
     if (!bid) {
-        auto amount = MultiplyAmounts(batch->loanAmount.nValue, COIN + data->liquidationPenalty);
-        if (amount > obj.amount.nValue) {
-            return Res::Err("First bid should include liquidation penalty of %d%%",
-                            data->liquidationPenalty * 100 / COIN);
+        if (df25Active) {
+            const auto multiplier = SafeAdd(COIN, data->liquidationPenalty);
+            if (!multiplier.ok) {
+                return Res::Err("First bid minimum amount overflow");
+            }
+            const auto required = SafeMultiplyAmounts(batch->loanAmount.nValue, *multiplier.val);
+            if (!required.ok || *required.val > obj.amount.nValue) {
+                return Res::Err("First bid should include liquidation penalty of %d%%",
+                                data->liquidationPenalty * 100 / COIN);
+            }
+        } else {
+            auto amount = MultiplyAmounts(batch->loanAmount.nValue, COIN + data->liquidationPenalty);
+            if (amount > obj.amount.nValue) {
+                return Res::Err("First bid should include liquidation penalty of %d%%",
+                                data->liquidationPenalty * 100 / COIN);
+            }
         }
 
         if (static_cast<int>(height) >= consensus.DF12FortCanningMuseumHeight && data->liquidationPenalty &&
@@ -423,9 +441,16 @@ Res CVaultsConsensus::operator()(const CAuctionBidMessage &obj) const {
             return Res::Err("First bid should be higher than batch one");
         }
     } else {
-        auto amount = MultiplyAmounts(bid->second.nValue, COIN + (COIN / 100));
-        if (amount > obj.amount.nValue) {
-            return Res::Err("Bid override should be at least 1%% higher than current one");
+        if (df25Active) {
+            const auto required = SafeMultiplyAmounts(bid->second.nValue, COIN + (COIN / 100));
+            if (!required.ok || *required.val > obj.amount.nValue) {
+                return Res::Err("Bid override should be at least 1%% higher than current one");
+            }
+        } else {
+            auto amount = MultiplyAmounts(bid->second.nValue, COIN + (COIN / 100));
+            if (amount > obj.amount.nValue) {
+                return Res::Err("Bid override should be at least 1%% higher than current one");
+            }
         }
 
         if (static_cast<int>(height) >= consensus.DF12FortCanningMuseumHeight &&
@@ -435,7 +460,7 @@ Res CVaultsConsensus::operator()(const CAuctionBidMessage &obj) const {
 
         // immediate refund previous bid
         CalculateOwnerRewards(bid->first);
-        if (auto res = mnview.AddBalance(bid->first, bid->second); !res && Consensus::IsDF25Active(height, consensus)) {
+        if (auto res = mnview.AddBalance(bid->first, bid->second); !res && df25Active) {
             return res;
         }
     }

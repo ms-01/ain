@@ -342,6 +342,116 @@ BOOST_AUTO_TEST_CASE(vault_auction_bid_paths) {
     BOOST_CHECK_EQUAL(winningBid->second.nValue, 11 * COIN);
 }
 
+BOOST_AUTO_TEST_CASE(vault_auction_bid_overflow_df25) {
+    LOCK(cs_main);
+    const Consensus::Params consensus = MakeVPConsensus();
+    const CScript vaultOwner = MakeVPKeyScript(0x31);
+    const CScript bidder1 = MakeVPKeyScript(0x32);
+    const CScript bidder2 = MakeVPKeyScript(0x33);
+    const CAmount highAmount = std::numeric_limits<CAmount>::max() - 10;
+
+    auto runAtHeight = [&](uint32_t h,
+                           CAmount loanAmount,
+                           CAmount penalty,
+                           std::optional<CAmount> existingBid,
+                           CAmount newBidAmount) -> std::tuple<Res, CAmount, CAmount, std::optional<std::pair<CScript, CTokenAmount>>> {
+        CCustomCSView mnview(*pcustomcsview);
+        CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+        const DCT_ID dusdId = CreateVPToken(mnview, consensus, "DUSD", true, false);
+        const CTransaction b2Tx = MakeVPAuthTx(coins, bidder2, NextVPTestTx());
+
+        const CVaultId vaultId = NextVPTestTx();
+        CVaultData vault;
+        vault.ownerAddress = vaultOwner;
+        vault.schemeId = "MIN150";
+        vault.isUnderLiquidation = true;
+        BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+
+        CAuctionData auction;
+        auction.batchCount = 1;
+        auction.liquidationHeight = h;
+        auction.liquidationPenalty = penalty;
+        BOOST_REQUIRE(mnview.StoreAuction(vaultId, auction).ok);
+
+        CAuctionBatch batch;
+        batch.collaterals = CBalances{{{DCT_ID{0}, 20 * COIN}}};
+        batch.loanAmount = CTokenAmount{dusdId, loanAmount};
+        BOOST_REQUIRE(mnview.StoreAuctionBatch({vaultId, 0}, batch).ok);
+
+        if (existingBid.has_value()) {
+            BOOST_REQUIRE(mnview.StoreAuctionBid({vaultId, 0}, {bidder1, {dusdId, *existingBid}}).ok);
+        }
+        BOOST_REQUIRE(mnview.AddBalance(bidder2, {dusdId, 10 * COIN}).ok);
+
+        BlockContext blockCtx{h, 1000, consensus, &mnview};
+        TransactionContext txCtx{coins, b2Tx, blockCtx};
+        CVaultsConsensus visitor{blockCtx, txCtx};
+        Res res = visitor(CAuctionBidMessage{vaultId, 0, bidder2, {dusdId, newBidAmount}});
+
+        return {res,
+                mnview.GetBalance(bidder1, dusdId).nValue,
+                mnview.GetBalance(bidder2, dusdId).nValue,
+                mnview.GetAuctionBid({vaultId, 0})};
+    };
+
+    // Override-bid overflow: existing bid * 1.01 > INT64_MAX
+    {
+        auto [preRes, preB1, preB2, preBid] =
+            runAtHeight(static_cast<uint32_t>(consensus.DF25Height - 1), 10 * COIN, 5 * COIN / 100, highAmount, 1);
+        BOOST_CHECK_MESSAGE(preRes.ok, preRes.msg);
+        BOOST_CHECK_EQUAL(preB1, highAmount);
+        BOOST_CHECK_EQUAL(preB2, 10 * COIN - 1);
+        BOOST_REQUIRE(preBid.has_value());
+        BOOST_CHECK_EQUAL(preBid->second.nValue, 1);
+
+        auto [postRes, postB1, postB2, postBid] =
+            runAtHeight(static_cast<uint32_t>(consensus.DF25Height), 10 * COIN, 5 * COIN / 100, highAmount, 1);
+        BOOST_CHECK(!postRes.ok);
+        BOOST_CHECK(postRes.msg.find("Bid override should be at least 1% higher than current one") !=
+                    std::string::npos);
+        BOOST_CHECK_EQUAL(postB1, 0);
+        BOOST_CHECK_EQUAL(postB2, 10 * COIN);
+        BOOST_REQUIRE(postBid.has_value());
+        BOOST_CHECK(postBid->first == bidder1);
+        BOOST_CHECK_EQUAL(postBid->second.nValue, highAmount);
+    }
+
+    // First-bid overflow: loanAmount * 1.05 > INT64_MAX
+    {
+        auto [preRes, preB1, preB2, preBid] =
+            runAtHeight(static_cast<uint32_t>(consensus.DF25Height - 1), highAmount, 5 * COIN / 100, std::nullopt, 1);
+        BOOST_CHECK_MESSAGE(preRes.ok, preRes.msg);
+        BOOST_CHECK_EQUAL(preB2, 10 * COIN - 1);
+        BOOST_REQUIRE(preBid.has_value());
+        BOOST_CHECK_EQUAL(preBid->second.nValue, 1);
+
+        auto [postRes, postB1, postB2, postBid] =
+            runAtHeight(static_cast<uint32_t>(consensus.DF25Height), highAmount, 5 * COIN / 100, std::nullopt, 1);
+        BOOST_CHECK(!postRes.ok);
+        BOOST_CHECK(postRes.msg.find("First bid should include liquidation penalty of 5%") != std::string::npos);
+        BOOST_CHECK_EQUAL(postB1, 0);
+        BOOST_CHECK_EQUAL(postB2, 10 * COIN);
+        BOOST_CHECK(!postBid.has_value());
+    }
+
+    // Non-positive bid rejection at DF25 (even when loanAmount == 0)
+    {
+        auto [zeroRes, zeroB1, zeroB2, zeroBid] =
+            runAtHeight(static_cast<uint32_t>(consensus.DF25Height), 0, 0, std::nullopt, 0);
+        BOOST_CHECK(!zeroRes.ok);
+        BOOST_CHECK(zeroRes.msg.find("Bid amount must be greater than zero") != std::string::npos);
+        BOOST_CHECK_EQUAL(zeroB2, 10 * COIN);
+        BOOST_CHECK(!zeroBid.has_value());
+
+        auto [negRes, negB1, negB2, negBid] =
+            runAtHeight(static_cast<uint32_t>(consensus.DF25Height), 0, 0, std::nullopt, -1);
+        BOOST_CHECK(!negRes.ok);
+        BOOST_CHECK(negRes.msg.find("Bid amount must be greater than zero") != std::string::npos);
+        BOOST_CHECK_EQUAL(negB2, 10 * COIN);
+        BOOST_CHECK(!negBid.has_value());
+    }
+}
+
 BOOST_AUTO_TEST_CASE(poolpair_create_update_liquidity_and_swap) {
     LOCK(cs_main);
     CCustomCSView mnview(*pcustomcsview);
