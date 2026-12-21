@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
+#include <boost/multiprecision/cpp_int.hpp>
 #include <consensus/params.h>
 #include <dfi/accounts.h>
 #include <dfi/consensus/loans.h>
@@ -10,6 +11,7 @@
 #include <dfi/loan.h>
 #include <dfi/masternodes.h>
 #include <dfi/mn_checks.h>
+#include <limits>
 
 static bool IsPaybackWithCollateral(CCustomCSView &view, const std::map<DCT_ID, CBalances> &loans) {
     auto tokenDUSD = view.GetToken("DUSD");
@@ -28,7 +30,8 @@ static Res PaybackWithCollateral(CCustomCSView &view,
                                  const CVaultData &vault,
                                  const CVaultId &vaultId,
                                  uint32_t height,
-                                 uint64_t time) {
+                                 uint64_t time,
+                                 const Consensus::Params &consensus) {
     const auto attributes = view.GetAttributes();
 
     const auto dUsdToken = view.GetToken("DUSD");
@@ -90,15 +93,37 @@ static Res PaybackWithCollateral(CCustomCSView &view,
 
         burnAmount = subCollateralAmount;
     } else {
-        // Postive interest: Loan + interest > collateral.
-        // Negative interest: Loan - abs(interest) > collateral.
-        if (loanDUSD + subInterest > collateralDUSD) {
-            subLoanAmount = collateralDUSD - subInterest;
-            subCollateralAmount = collateralDUSD;
+        if (Consensus::IsDF25Active(height, consensus)) {
+            using int128_t = boost::multiprecision::int128_t;
+            const int128_t loanPlusInterest = int128_t(loanDUSD) + int128_t(subInterest);
+            // Positive interest: Loan + interest > collateral.
+            // Negative interest: Loan - abs(interest) > collateral.
+            if (loanPlusInterest > int128_t(collateralDUSD)) {
+                const int128_t collateralMinusInterest = int128_t(collateralDUSD) - int128_t(subInterest);
+                if (collateralMinusInterest > int128_t(std::numeric_limits<CAmount>::max()) ||
+                    collateralMinusInterest < 0) {
+                    return Res::Err("Payback with collateral amount overflow");
+                }
+                subLoanAmount = static_cast<CAmount>(collateralMinusInterest);
+                subCollateralAmount = collateralDUSD;
+            } else {
+                // Common case: Collateral >= loan + interest.
+                subLoanAmount = loanDUSD;
+                if (loanPlusInterest > 0) {
+                    subCollateralAmount = static_cast<CAmount>(loanPlusInterest);
+                }
+            }
         } else {
-            // Common case: Collateral > loans.
-            subLoanAmount = loanDUSD;
-            subCollateralAmount = loanDUSD + subInterest;
+            // Postive interest: Loan + interest > collateral.
+            // Negative interest: Loan - abs(interest) > collateral.
+            if (loanDUSD + subInterest > collateralDUSD) {
+                subLoanAmount = collateralDUSD - subInterest;
+                subCollateralAmount = collateralDUSD;
+            } else {
+                // Common case: Collateral > loans.
+                subLoanAmount = loanDUSD;
+                subCollateralAmount = loanDUSD + subInterest;
+            }
         }
 
         if (subLoanAmount > 0) {
@@ -126,6 +151,9 @@ static Res PaybackWithCollateral(CCustomCSView &view,
             return res;
         }
     } else {
+        if (Consensus::IsDF25Active(height, consensus) && burnAmount == std::numeric_limits<CAmount>::min()) {
+            return Res::Err("Payback with collateral interest overflow");
+        }
         TrackNegativeInterest(view, {dUsdToken->first, std::abs(burnAmount)});
     }
 
@@ -138,21 +166,23 @@ static Res PaybackWithCollateral(CCustomCSView &view,
         }
     }
 
-    auto vaultAssets = view.GetVaultAssets(vaultId, *collaterals, height, time);
-    if (!vaultAssets) {
-        return std::move(vaultAssets);
-    }
+    if (loans || collaterals) {
+        auto vaultAssets = view.GetVaultAssets(vaultId, *collaterals, height, time);
+        if (!vaultAssets) {
+            return std::move(vaultAssets);
+        }
 
-    // The check is required to do a ratio check safe guard, or the vault of ratio is unreliable.
-    // This can later be removed, if all edge cases of price deviations and max collateral factor for DUSD (1.5
-    // currently) can be tested for economical stability. Taking the safer approach for now.
-    if (!IsVaultPriceValid(view, vaultId, height)) {
-        return DeFiErrors::VaultInvalidPrice();
-    }
+        // The check is required to do a ratio check safe guard, or the vault of ratio is unreliable.
+        // This can later be removed, if all edge cases of price deviations and max collateral factor for DUSD (1.5
+        // currently) can be tested for economical stability. Taking the safer approach for now.
+        if (!IsVaultPriceValid(view, vaultId, height)) {
+            return DeFiErrors::VaultInvalidPrice();
+        }
 
-    const auto scheme = view.GetLoanScheme(vault.schemeId);
-    if (vaultAssets.val->ratio() < scheme->ratio) {
-        return DeFiErrors::VaultInsufficientCollateralization(vaultAssets.val->ratio(), scheme->ratio);
+        const auto scheme = view.GetLoanScheme(vault.schemeId);
+        if (vaultAssets.val->ratio() < scheme->ratio) {
+            return DeFiErrors::VaultInsufficientCollateralization(vaultAssets.val->ratio(), scheme->ratio);
+        }
     }
 
     if (subCollateralAmount > 0) {
@@ -954,7 +984,7 @@ Res CLoansConsensus::operator()(const CLoanPaybackLoanV2Message &obj) const {
         if (Consensus::IsDF25Active(height, consensus) && !HasAuth(vault->ownerAddress)) {
             return DeFiErrors::TXMissingInput();
         }
-        return PaybackWithCollateral(mnview, *vault, obj.vaultId, height, time);
+        return PaybackWithCollateral(mnview, *vault, obj.vaultId, height, time, consensus);
     }
 
     auto shouldSetVariable = false;
@@ -1311,6 +1341,7 @@ Res CLoansConsensus::operator()(const CPaybackWithCollateralMessage &obj) const 
         return res;
     }
 
+    const auto &consensus = txCtx.GetConsensus();
     const auto height = txCtx.GetHeight();
     const auto time = txCtx.GetTime();
     auto &mnview = blockCtx.GetView();
@@ -1331,5 +1362,5 @@ Res CLoansConsensus::operator()(const CPaybackWithCollateralMessage &obj) const 
         return Res::Err("tx must have at least one input from token owner");
     }
 
-    return PaybackWithCollateral(mnview, *vault, obj.vaultId, height, time);
+    return PaybackWithCollateral(mnview, *vault, obj.vaultId, height, time, consensus);
 }

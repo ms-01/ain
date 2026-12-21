@@ -680,6 +680,157 @@ BOOST_AUTO_TEST_CASE(payback_with_collateral_paths) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(payback_with_collateral_null_optional_and_overflow_df25) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    const Consensus::Params consensus = MakeTestConsensus();  // DF25Height = 100
+    const CScript vaultOwner = MakeKeyScript(0x41);
+    const CTransaction ownerTx = MakeAuthTx(coins, vaultOwner, NextLoanTestTx());
+
+    const uint32_t h = 105;  // post-DF25
+    mnview.SetLastHeight(h - 1);
+    SetupOracleAndFixedPrices(mnview, {{"DFI", 2 * COIN}, {"DUSD", COIN}}, 1000);
+
+    auto scheme = MakeSchemeMsg("MIN150", 150, 2 * COIN);
+    BOOST_REQUIRE(mnview.StoreLoanScheme(scheme).ok);
+    BOOST_REQUIRE(mnview.StoreDefaultLoanScheme("MIN150").ok);
+
+    const DCT_ID dusdId = CreateBaseToken(mnview, consensus, "DUSD", true, true);
+
+    auto attrs = mnview.GetAttributes();
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralEnabled}, true);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralFactor}, COIN);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::FixedIntervalPriceId},
+                    CTokenCurrencyPair{"DFI", "USD"});
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanCollateralEnabled}, true);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanCollateralFactor}, COIN);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingEnabled}, true);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingInterest}, 5 * COIN);
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::FixedIntervalPriceId},
+                    CTokenCurrencyPair{"DUSD", "USD"});
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanPaybackCollateral}, true);
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+    auto runPWC = [&](const CVaultId &vaultId, uint32_t height, const Consensus::Params &cParams) -> Res {
+        BlockContext blockCtx{height, 1000, cParams, &mnview};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        return CLoansConsensus{blockCtx, txCtx}(CPaybackWithCollateralMessage{vaultId});
+    };
+
+    // 1. Exact full DUSD PaybackWithCollateral (only DUSD collateral and only DUSD loan):
+    //    both collaterals and loans become std::nullopt. Must not dereference *collaterals.
+    auto checkExactFullPayback = [&](const Consensus::Params &cParams) {
+        const CVaultId vaultId = NextLoanTestTx();
+        CVaultData vault;
+        vault.ownerAddress = vaultOwner;
+        vault.schemeId = "MIN150";
+        BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+        BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, 30 * COIN}).ok);
+        BOOST_REQUIRE(mnview.IncreaseInterest(h, vaultId, "MIN150", dusdId, 5 * COIN, 30 * COIN).ok);
+
+        const uint32_t payHeight = h + 10;
+        const auto rate = mnview.GetInterestRate(vaultId, dusdId, payHeight);
+        BOOST_REQUIRE(rate.has_value());
+        const CAmount expectedInterest = TotalInterest(*rate, payHeight);
+        BOOST_REQUIRE(expectedInterest > 0);
+        const CAmount exactCollateral = 30 * COIN + expectedInterest;
+        BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {dusdId, exactCollateral}).ok);
+        BOOST_REQUIRE(mnview.AddMintedTokens(dusdId, exactCollateral).ok);
+
+        const CAmount burnBefore = mnview.GetBalance(consensus.burnAddress, dusdId).nValue;
+        const CAmount mintedBefore = mnview.GetToken(dusdId)->minted;
+
+        const auto res = runPWC(vaultId, payHeight, cParams);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        BOOST_CHECK(!mnview.GetLoanTokens(vaultId).has_value());
+        BOOST_CHECK(!mnview.GetVaultCollaterals(vaultId).has_value());
+        BOOST_CHECK_EQUAL(mnview.GetBalance(consensus.burnAddress, dusdId).nValue - burnBefore, expectedInterest);
+        BOOST_CHECK_EQUAL(mintedBefore - mnview.GetToken(dusdId)->minted, exactCollateral);
+    };
+
+    // Post-DF25
+    checkExactFullPayback(consensus);
+    // Pre-DF25 (unconditional null-optional dereference guard prevents crash/UB)
+    Consensus::Params preDf25Consensus = consensus;
+    preDf25Consensus.DF25Height = 500;
+    checkExactFullPayback(preDf25Consensus);
+
+    const uint64_t interestScaler =
+        (h + 10) >= static_cast<uint32_t>(Params().GetConsensus().DF14FortCanningHillHeight)
+            ? static_cast<uint64_t>(HIGH_PRECISION_SCALER)
+            : 1;
+
+    // 2. Positive overflow: loanDUSD + subInterest > INT64_MAX under DF25.
+    //    Must take loanPlusInterest > collateralDUSD branch instead of wrapping negative.
+    {
+        const CVaultId vaultId = NextLoanTestTx();
+        CVaultData vault;
+        vault.ownerAddress = vaultOwner;
+        vault.schemeId = "MIN150";
+        const CAmount maxAmt = std::numeric_limits<CAmount>::max();
+        const CAmount collateralDUSD = maxAmt - 10;
+        const CAmount loanDUSD = maxAmt - 20;
+        const uint32_t payHeight = h + 10;
+
+        BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+        BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {DCT_ID{0}, 200 * COIN}).ok);
+        BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {dusdId, collateralDUSD}).ok);
+        BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, loanDUSD}).ok);
+
+        const CAmount curMinted = mnview.GetToken(dusdId)->minted;
+        if (curMinted < collateralDUSD) {
+            BOOST_REQUIRE(mnview.AddMintedTokens(dusdId, collateralDUSD - curMinted).ok);
+        }
+
+        CInterestRateV3 rate{};
+        rate.height = payHeight;
+        rate.interestPerBlock = {false, base_uint<128>(0)};
+        rate.interestToHeight = {false, base_uint<128>(100) * interestScaler};
+        mnview.WriteInterestRate(std::make_pair(vaultId, dusdId), rate, payHeight);
+        BOOST_REQUIRE_EQUAL(TotalInterest(*mnview.GetInterestRate(vaultId, dusdId, payHeight), payHeight), 100);
+
+        const auto res = runPWC(vaultId, payHeight, consensus);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+
+        const auto coll = mnview.GetVaultCollaterals(vaultId);
+        BOOST_REQUIRE(coll.has_value());
+        BOOST_CHECK_EQUAL(coll->balances.count(dusdId), 0u);  // DUSD collateral wiped
+        const auto loans = mnview.GetLoanTokens(vaultId);
+        BOOST_REQUIRE(loans.has_value());
+        BOOST_CHECK_EQUAL(loans->balances.at(dusdId), loanDUSD - (collateralDUSD - 100));
+    }
+
+    // 3. INT64_MIN burnAmount under DF25: rejected cleanly without std::abs(INT64_MIN) UB.
+    {
+        const CVaultId vaultId = NextLoanTestTx();
+        CVaultData vault;
+        vault.ownerAddress = vaultOwner;
+        vault.schemeId = "MIN150";
+        const uint32_t payHeight = h + 10;
+
+        BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+        BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {DCT_ID{0}, 200 * COIN}).ok);
+        BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {dusdId, 100 * COIN}).ok);
+        BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+
+        CInterestRateV3 rate{};
+        rate.height = payHeight;
+        rate.interestPerBlock = {false, base_uint<128>(0)};
+        const uint64_t absMin = static_cast<uint64_t>(std::numeric_limits<CAmount>::max()) + 1;
+        rate.interestToHeight = {true, base_uint<128>(absMin) * interestScaler};
+        mnview.WriteInterestRate(std::make_pair(vaultId, dusdId), rate, payHeight);
+        BOOST_REQUIRE_EQUAL(TotalInterest(*mnview.GetInterestRate(vaultId, dusdId, payHeight), payHeight),
+                            std::numeric_limits<CAmount>::min());
+
+        const auto res = runPWC(vaultId, payHeight, consensus);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.msg, "Payback with collateral interest overflow");
+    }
+}
+
 BOOST_AUTO_TEST_CASE(safe_amount_math_df25_get_amount_take_loan_and_payback_v2) {
     LOCK(cs_main);
     CCustomCSView mnview(*pcustomcsview);
