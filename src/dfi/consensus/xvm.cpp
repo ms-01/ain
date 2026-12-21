@@ -248,6 +248,26 @@ Res CXVMConsensus::operator()(const CTransferDomainMessage &obj) const {
     std::string evmTxHash;
     CrossBoundaryResult result;
 
+    struct EvmTemplateRollbackGuard {
+        const std::shared_ptr<CScopedTemplate> &evmTemplate;
+        const uint256 &txHash;
+        bool active{false};
+
+        ~EvmTemplateRollbackGuard() {
+            if (!active) {
+                return;
+            }
+            CrossBoundaryResult rollbackResult;
+            evm_try_unsafe_remove_txs_above_hash_in_template(
+                rollbackResult, evmTemplate->GetTemplate(), txHash.GetByteArray());
+            if (!rollbackResult.ok) {
+                LogPrintf("CXVMConsensus(CTransferDomainMessage): Unable to remove %s from queue. "
+                          "Will result in a block hash mismatch.\n",
+                          txHash.ToString());
+            }
+        }
+    } rollbackGuard{evmTemplate, tx.GetHash()};
+
     // Iterate over array of transfers
     auto idx = 0;
     for (const auto &[src, dst] : obj.transfers) {
@@ -313,12 +333,14 @@ Res CXVMConsensus::operator()(const CTransferDomainMessage &obj) const {
                 if (!result.ok) {
                     return Res::Err("Error bridging DFI: %s", result.reason);
                 }
+                rollbackGuard.active = true;
             } else {
                 evm_try_unsafe_bridge_dst20(
                     result, evmTemplate->GetTemplate(), evmTx, tx.GetHash().GetByteArray(), tokenId.v, true);
                 if (!result.ok) {
                     return Res::Err("Error bridging DST20: %s", result.reason);
                 }
+                rollbackGuard.active = true;
             }
             auto tokenAmount = CTokenAmount{tokenId, dst.amount.nValue};
             stats.evmIn.Add(tokenAmount);
@@ -373,12 +395,14 @@ Res CXVMConsensus::operator()(const CTransferDomainMessage &obj) const {
                 if (!result.ok) {
                     return Res::Err("Error bridging DFI: %s", result.reason);
                 }
+                rollbackGuard.active = true;
             } else {
                 evm_try_unsafe_bridge_dst20(
                     result, evmTemplate->GetTemplate(), evmTx, tx.GetHash().GetByteArray(), tokenId.v, false);
                 if (!result.ok) {
                     return Res::Err("Error bridging DST20: %s", result.reason);
                 }
+                rollbackGuard.active = true;
             }
             auto tokenAmount = CTokenAmount{tokenId, src.amount.nValue};
             stats.evmOut.Add(tokenAmount);
@@ -405,8 +429,6 @@ Res CXVMConsensus::operator()(const CTransferDomainMessage &obj) const {
             // Add balance to DFI address
             res = mnview.AddBalance(dst.address, destAmount);
             if (!res) {
-                evm_try_unsafe_remove_txs_above_hash_in_template(
-                    result, evmTemplate->GetTemplate(), tx.GetHash().GetByteArray());
                 return res;
             }
             stats.evmDvmTotal.Add(dst.amount);
@@ -432,10 +454,9 @@ Res CXVMConsensus::operator()(const CTransferDomainMessage &obj) const {
     attributes->SetValue(CTransferDomainStatsLive::Key, stats);
     res = mnview.SetVariable(*attributes);
     if (!res) {
-        evm_try_unsafe_remove_txs_above_hash_in_template(
-            result, evmTemplate->GetTemplate(), tx.GetHash().GetByteArray());
         return res;
     }
+    rollbackGuard.active = false;
     return Res::Ok();
 }
 

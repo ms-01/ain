@@ -113,7 +113,11 @@ impl BlockTemplate {
                 acc.checked_add(tx.gas_used)
                     .ok_or(BlockTemplateError::ValueOverflow)
             })?;
-            self.backend.reset_from_tx(index);
+            if index == 0 {
+                self.backend.clear_overlay();
+            } else {
+                self.backend.reset_from_tx(index - 1);
+            }
         }
 
         Ok(removed_txs)
