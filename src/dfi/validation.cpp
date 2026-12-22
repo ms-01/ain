@@ -802,7 +802,7 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
                     }
 
                     // Remove loan from the vault
-                    cache.SubLoanToken(vaultId, {tokenId, tokenValue});
+                    CheckOrLog(__func__, cache.SubLoanToken(vaultId, {tokenId, tokenValue}));
 
                     if (const auto token = cache.GetToken("DUSD"); token && token->first == tokenId) {
                         TrackDUSDSub(cache, {tokenId, tokenValue});
@@ -840,7 +840,7 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
                 for (const auto &col : collaterals.balances) {
                     auto tokenId = col.first;
                     auto tokenValue = col.second;
-                    cache.SubVaultCollateral(vaultId, {tokenId, tokenValue});
+                    CheckOrLog(__func__, cache.SubVaultCollateral(vaultId, {tokenId, tokenValue}));
                 }
 
                 auto batches = CollectAuctionBatches(vaultAssets, collaterals.balances, loanTokens->balances);
@@ -923,14 +923,28 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
                     auto amountToBurn = penaltyAmount - batch->loanAmount.nValue + batch->loanInterest;
                     if (amountToBurn > 0) {
                         CScript tmpAddress(vaultId.begin(), vaultId.end());
-                        view.AddBalance(tmpAddress, {bidTokenAmount.nTokenId, amountToBurn});
-                        SwapToDFIorDUSD(view,
-                                        bidTokenAmount.nTokenId,
-                                        amountToBurn,
-                                        tmpAddress,
-                                        consensus.burnAddress,
-                                        pindex->nHeight,
-                                        consensus);
+                        const auto df25Active =
+                            Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
+                        if (auto addRes = view.AddBalance(tmpAddress, {bidTokenAmount.nTokenId, amountToBurn}); !addRes) {
+                            CheckOrLog(__func__, addRes);
+                            if (!df25Active) {
+                                SwapToDFIorDUSD(view,
+                                                bidTokenAmount.nTokenId,
+                                                amountToBurn,
+                                                tmpAddress,
+                                                consensus.burnAddress,
+                                                pindex->nHeight,
+                                                consensus);
+                            }
+                        } else {
+                            SwapToDFIorDUSD(view,
+                                            bidTokenAmount.nTokenId,
+                                            amountToBurn,
+                                            tmpAddress,
+                                            consensus.burnAddress,
+                                            pindex->nHeight,
+                                            consensus);
+                        }
                     }
 
                     view.CalculateOwnerRewards(bidOwner, pindex->nHeight);
@@ -938,25 +952,50 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
                     for (const auto &col : batch->collaterals.balances) {
                         auto tokenId = col.first;
                         auto tokenAmount = col.second;
-                        view.AddBalance(bidOwner, {tokenId, tokenAmount});
+                        CheckOrLog(__func__, view.AddBalance(bidOwner, {tokenId, tokenAmount}));
                     }
 
                     auto amountToFill = bidTokenAmount.nValue - penaltyAmount;
                     if (amountToFill > 0) {
                         // return the rest as collateral to vault via DEX to DFI
                         CScript tmpAddress(vaultId.begin(), vaultId.end());
-                        view.AddBalance(tmpAddress, {bidTokenAmount.nTokenId, amountToFill});
-
-                        SwapToDFIorDUSD(view,
-                                        bidTokenAmount.nTokenId,
-                                        amountToFill,
-                                        tmpAddress,
-                                        tmpAddress,
-                                        pindex->nHeight,
-                                        consensus);
-                        auto amount = view.GetBalance(tmpAddress, DCT_ID{0});
-                        view.SubBalance(tmpAddress, amount);
-                        view.AddVaultCollateral(vaultId, amount);
+                        const auto df25Active =
+                            Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
+                        if (auto addRes = view.AddBalance(tmpAddress, {bidTokenAmount.nTokenId, amountToFill}); !addRes) {
+                            CheckOrLog(__func__, addRes);
+                            if (!df25Active) {
+                                SwapToDFIorDUSD(view,
+                                                bidTokenAmount.nTokenId,
+                                                amountToFill,
+                                                tmpAddress,
+                                                tmpAddress,
+                                                pindex->nHeight,
+                                                consensus);
+                                auto amount = view.GetBalance(tmpAddress, DCT_ID{0});
+                                CheckOrLog(__func__, view.SubBalance(tmpAddress, amount));
+                                CheckOrLog(__func__, view.AddVaultCollateral(vaultId, amount));
+                            }
+                        } else {
+                            SwapToDFIorDUSD(view,
+                                            bidTokenAmount.nTokenId,
+                                            amountToFill,
+                                            tmpAddress,
+                                            tmpAddress,
+                                            pindex->nHeight,
+                                            consensus);
+                            auto amount = view.GetBalance(tmpAddress, DCT_ID{0});
+                            if (auto subRes = view.SubBalance(tmpAddress, amount); !subRes) {
+                                CheckOrLog(__func__, subRes);
+                                if (!df25Active) {
+                                    CheckOrLog(__func__, view.AddVaultCollateral(vaultId, amount));
+                                }
+                            } else if (auto collRes = view.AddVaultCollateral(vaultId, amount); !collRes) {
+                                CheckOrLog(__func__, collRes);
+                                if (df25Active) {
+                                    CheckOrLog(__func__, view.AddBalance(tmpAddress, amount));
+                                }
+                            }
+                        }
                     }
 
                     auto res = view.SubMintedTokens(batch->loanAmount.nTokenId,
@@ -971,7 +1010,7 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
 
                 } else {
                     // we should return loan including interest
-                    view.AddLoanToken(vaultId, batch->loanAmount);
+                    CheckOrLog(__func__, view.AddLoanToken(vaultId, batch->loanAmount));
                     CheckOrLog(__func__, balances.Add({batch->loanAmount.nTokenId, batch->loanInterest}));
 
                     // When tracking loan amounts remove interest.
@@ -991,7 +1030,7 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
                     for (const auto &col : batch->collaterals.balances) {
                         auto tokenId = col.first;
                         auto tokenAmount = col.second;
-                        view.AddVaultCollateral(vaultId, {tokenId, tokenAmount});
+                        CheckOrLog(__func__, view.AddVaultCollateral(vaultId, {tokenId, tokenAmount}));
                     }
                 }
             }
@@ -1274,8 +1313,8 @@ static void ProcessFutures(const CBlockIndex *pindex, CCustomCSView &cache, cons
                                         pindex->GetBlockHash(),
                                         uint8_t(CustomTxType::FutureSwapExecution));
 
-            deletionPending.insert(key);
-
+            const bool df25Active =
+                Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
             const auto source = view.GetLoanTokenByID(futuresValues.source.nTokenId);
             assert(source);
 
@@ -1287,9 +1326,17 @@ static void ProcessFutures(const CBlockIndex *pindex, CCustomCSView &cache, cons
                     const auto &premiumPrice = futuresPrices.at(destId).premium;
                     if (premiumPrice > 0) {
                         const auto total = DivideAmounts(futuresValues.source.nValue, premiumPrice);
-                        view.AddMintedTokens(destId, total);
                         CTokenAmount destination{destId, total};
-                        view.AddBalance(key.owner, destination);
+                        auto mintRes = view.AddMintedTokens(destId, total);
+                        auto addRes = view.AddBalance(key.owner, destination);
+                        if (df25Active && (!mintRes || !addRes)) {
+                            CheckOrLog(__func__, mintRes);
+                            CheckOrLog(__func__, addRes);
+                            return true;
+                        }
+                        deletionPending.insert(key);
+                        CheckOrLog(__func__, mintRes);
+                        CheckOrLog(__func__, addRes);
                         CheckOrLog(__func__, burned.Add(futuresValues.source));
                         CheckOrLog(__func__, minted.Add(destination));
                         dUsdToTokenSwapsCounter++;
@@ -1298,8 +1345,13 @@ static void ProcessFutures(const CBlockIndex *pindex, CCustomCSView &cache, cons
                                  key.owner.GetHex(),
                                  futuresValues.source.ToString(),
                                  destination.ToString());
+                    } else {
+                        deletionPending.insert(key);
                     }
                 } catch (const std::out_of_range &) {
+                    if (!df25Active) {
+                        deletionPending.insert(key);
+                    }
                     unpaidContracts.emplace(key, futuresValues);
                 }
 
@@ -1310,9 +1362,17 @@ static void ProcessFutures(const CBlockIndex *pindex, CCustomCSView &cache, cons
                 try {
                     const auto &discountPrice = futuresPrices.at(futuresValues.source.nTokenId).discount;
                     const auto total = MultiplyAmounts(futuresValues.source.nValue, discountPrice);
-                    view.AddMintedTokens(tokenDUSD->first, total);
                     CTokenAmount destination{tokenDUSD->first, total};
-                    view.AddBalance(key.owner, destination);
+                    auto mintRes = view.AddMintedTokens(tokenDUSD->first, total);
+                    auto addRes = view.AddBalance(key.owner, destination);
+                    if (df25Active && (!mintRes || !addRes)) {
+                        CheckOrLog(__func__, mintRes);
+                        CheckOrLog(__func__, addRes);
+                        return true;
+                    }
+                    deletionPending.insert(key);
+                    CheckOrLog(__func__, mintRes);
+                    CheckOrLog(__func__, addRes);
                     CheckOrLog(__func__, burned.Add(futuresValues.source));
                     CheckOrLog(__func__, minted.Add(destination));
                     tokenTodUsdSwapsCounter++;
@@ -1322,6 +1382,9 @@ static void ProcessFutures(const CBlockIndex *pindex, CCustomCSView &cache, cons
                              futuresValues.source.ToString(),
                              destination.ToString());
                 } catch (const std::out_of_range &) {
+                    if (!df25Active) {
+                        deletionPending.insert(key);
+                    }
                     unpaidContracts.emplace(key, futuresValues);
                 }
             }
@@ -1342,22 +1405,37 @@ static void ProcessFutures(const CBlockIndex *pindex, CCustomCSView &cache, cons
     auto failedContractsCounter = unpaidContracts.size();
 
     // Refund unpaid contracts
+    const bool df25Active = Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
     for (const auto &[key, value] : unpaidContracts) {
         CAccountsHistoryWriter subView(cache,
                                        pindex->nHeight,
                                        GetNextAccPosition(),
                                        pindex->GetBlockHash(),
                                        uint8_t(CustomTxType::FutureSwapRefund));
-        subView.SubBalance(*contractAddressValue, value.source);
-        subView.Flush();
+        auto subRes = subView.SubBalance(*contractAddressValue, value.source);
+        if (!df25Active) {
+            CheckOrLog(__func__, subRes);
+            subView.Flush();
+        }
 
         CAccountsHistoryWriter addView(cache,
                                        pindex->nHeight,
                                        GetNextAccPosition(),
                                        pindex->GetBlockHash(),
                                        uint8_t(CustomTxType::FutureSwapRefund));
-        addView.AddBalance(key.owner, value.source);
-        addView.Flush();
+        auto addRes = addView.AddBalance(key.owner, value.source);
+        if (!df25Active) {
+            CheckOrLog(__func__, addRes);
+            addView.Flush();
+        } else if (!subRes || !addRes) {
+            CheckOrLog(__func__, subRes);
+            CheckOrLog(__func__, addRes);
+            continue;
+        } else {
+            deletionPending.insert(key);
+            subView.Flush();
+            addView.Flush();
+        }
 
         LogPrint(
             BCLog::FUTURESWAP, "%s: Refund Owner %s value %s\n", __func__, key.owner.GetHex(), value.source.ToString());
@@ -1879,26 +1957,44 @@ static Res PoolSplits(CCustomCSView &view,
                                                pindex->GetBlockHash(),
                                                uint8_t(CustomTxType::TokenSplit));
 
-                auto refundBalances = [&, owner = owner]() {
-                    addView.AddBalance(owner, {newPoolPair.idTokenA, amountA});
-                    addView.AddBalance(owner, {newPoolPair.idTokenB, amountB});
+                const bool df25Active =
+                    Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
+
+                auto refundBalances = [&, owner = owner]() -> Res {
+                    auto resA = addView.AddBalance(owner, {newPoolPair.idTokenA, amountA});
+                    if (!resA) {
+                        if (df25Active) {
+                            return resA;
+                        }
+                        CheckOrLog(__func__, resA);
+                    }
+                    auto resB = addView.AddBalance(owner, {newPoolPair.idTokenB, amountB});
+                    if (!resB) {
+                        if (df25Active) {
+                            return resB;
+                        }
+                        CheckOrLog(__func__, resB);
+                    }
                     addView.Flush();
+                    return Res::Ok();
                 };
 
                 if (amountA <= 0 || amountB <= 0 || owner == Params().GetConsensus().burnAddress) {
-                    refundBalances();
+                    if (auto refundRes = refundBalances(); !refundRes) {
+                        return refundRes;
+                    }
                     continue;
                 }
 
-                const bool df25Active =
-                    Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
                 CAmount liquidity{0};
                 if (df25Active) {
                     CAmount baseTotalLiquidity = newPoolPair.totalLiquidity;
                     if (baseTotalLiquidity == 0) {
                         liquidity = (arith_uint256(amountA) * amountB).sqrt().GetLow64();
                         if (liquidity <= CPoolPair::MINIMUM_LIQUIDITY) {
-                            refundBalances();
+                            if (auto refundRes = refundBalances(); !refundRes) {
+                                return refundRes;
+                            }
                             continue;
                         }
                         liquidity -= CPoolPair::MINIMUM_LIQUIDITY;
@@ -1911,7 +2007,9 @@ static Res PoolSplits(CCustomCSView &view,
                         liquidity = std::min(liqA, liqB);
 
                         if (liquidity == 0) {
-                            refundBalances();
+                            if (auto refundRes = refundBalances(); !refundRes) {
+                                return refundRes;
+                            }
                             continue;
                         }
                     }
@@ -1920,13 +2018,17 @@ static Res PoolSplits(CCustomCSView &view,
                     auto resA = SafeAdd(newPoolPair.reserveA, amountA);
                     auto resB = SafeAdd(newPoolPair.reserveB, amountB);
                     if (!resTotal || !resA || !resB) {
-                        refundBalances();
+                        if (auto refundRes = refundBalances(); !refundRes) {
+                            return refundRes;
+                        }
                         continue;
                     }
 
                     res = addView.AddBalance(owner, {newPoolId, liquidity});
                     if (!res) {
-                        refundBalances();
+                        if (auto refundRes = refundBalances(); !refundRes) {
+                            return refundRes;
+                        }
                         continue;
                     }
 
@@ -1946,14 +2048,18 @@ static Res PoolSplits(CCustomCSView &view,
                         liquidity = std::min(liqA, liqB);
 
                         if (liquidity == 0) {
-                            refundBalances();
+                            if (auto refundRes = refundBalances(); !refundRes) {
+                                return refundRes;
+                            }
                             continue;
                         }
                     }
 
                     auto resTotal = SafeAdd(newPoolPair.totalLiquidity, liquidity);
                     if (!resTotal) {
-                        refundBalances();
+                        if (auto refundRes = refundBalances(); !refundRes) {
+                            return refundRes;
+                        }
                         continue;
                     }
                     newPoolPair.totalLiquidity = *resTotal;
@@ -1964,13 +2070,17 @@ static Res PoolSplits(CCustomCSView &view,
                         newPoolPair.reserveA = *resA;
                         newPoolPair.reserveB = *resB;
                     } else {
-                        refundBalances();
+                        if (auto refundRes = refundBalances(); !refundRes) {
+                            return refundRes;
+                        }
                         continue;
                     }
 
                     res = addView.AddBalance(owner, {newPoolId, liquidity});
                     if (!res) {
-                        refundBalances();
+                        if (auto refundRes = refundBalances(); !refundRes) {
+                            return refundRes;
+                        }
                         continue;
                     }
                 }
@@ -3242,7 +3352,12 @@ static Res PaybackWithSwappedCollateral(const DCT_ID &collId,
                 data.usedCollateralAmount, estimatedCollPerDUSD.second, estimatedCollPerDUSD.first);
         }
         CTokenAmount moved = {collId, data.usedCollateralAmount};
-        cache.SubVaultCollateral(data.vaultId, moved);
+        if (auto res = cache.SubVaultCollateral(data.vaultId, moved); !res) {
+            if (Consensus::IsDF25Active(blockCtx.GetHeight(), blockCtx.GetConsensus())) {
+                return res;
+            }
+            CheckOrLog(__func__, res);
+        }
         if (auto res = cache.AddBalance(contractAddressValue, moved); !res) {
             if (Consensus::IsDF25Active(blockCtx.GetHeight(), blockCtx.GetConsensus())) {
                 return res;
@@ -3281,7 +3396,12 @@ static Res PaybackWithSwappedCollateral(const DCT_ID &collId,
     for (const auto &data : collToLoans) {
         CTokenAmount dusdResult = {
             dUsdToken.first, MultiplyDivideAmounts(availableDUSD.nValue, data.usedCollateralAmount, totalCollToSwap)};
-        cache.AddVaultCollateral(data.vaultId, dusdResult);
+        if (auto res = cache.AddVaultCollateral(data.vaultId, dusdResult); !res) {
+            if (Consensus::IsDF25Active(blockCtx.GetHeight(), blockCtx.GetConsensus())) {
+                return res;
+            }
+            CheckOrLog(__func__, res);
+        }
         if (auto res = cache.SubBalance(contractAddressValue, dusdResult); !res) {
             if (Consensus::IsDF25Active(blockCtx.GetHeight(), blockCtx.GetConsensus())) {
                 return res;
@@ -3335,7 +3455,12 @@ static Res PaybackWithSwappedCollateral(const DCT_ID &collId,
             auto excessDUSD = collAmounts->balances.at(dUsdToken.first);
             // burn excess DUSD from swap
             totalBurnedExcessDUSD += excessDUSD;
-            cache.SubVaultCollateral(data.vaultId, {dUsdToken.first, excessDUSD});
+            if (auto res = cache.SubVaultCollateral(data.vaultId, {dUsdToken.first, excessDUSD}); !res) {
+                if (Consensus::IsDF25Active(blockCtx.GetHeight(), blockCtx.GetConsensus())) {
+                    return res;
+                }
+                CheckOrLog(__func__, res);
+            }
             if (auto res = cache.AddBalance(blockCtx.GetConsensus().burnAddress, {dUsdToken.first, excessDUSD}); !res) {
                 if (Consensus::IsDF25Active(blockCtx.GetHeight(), blockCtx.GetConsensus())) {
                     return res;
@@ -3380,7 +3505,13 @@ static Res ForceCloseAllAuctions(const CBlockIndex *pindex, CCustomCSView &cache
                 }
                 // return loan and collateral either way
                 // we should return loan including interest
-                view.AddLoanToken(vaultId, batch->loanAmount);
+                if (auto loanRes = view.AddLoanToken(vaultId, batch->loanAmount); !loanRes) {
+                    if (Consensus::IsDF25Active(pindex->nHeight, Params().GetConsensus())) {
+                        res = loanRes;
+                        return false;
+                    }
+                    CheckOrLog(__func__, loanRes);
+                }
                 if (auto addRes = balances.Add({batch->loanAmount.nTokenId, batch->loanInterest}); !addRes) {
                     if (Consensus::IsDF25Active(pindex->nHeight, Params().GetConsensus())) {
                         res = addRes;
@@ -3405,7 +3536,13 @@ static Res ForceCloseAllAuctions(const CBlockIndex *pindex, CCustomCSView &cache
                 for (const auto &col : batch->collaterals.balances) {
                     auto tokenId = col.first;
                     auto tokenAmount = col.second;
-                    view.AddVaultCollateral(vaultId, {tokenId, tokenAmount});
+                    if (auto collRes = view.AddVaultCollateral(vaultId, {tokenId, tokenAmount}); !collRes) {
+                        if (Consensus::IsDF25Active(pindex->nHeight, Params().GetConsensus())) {
+                            res = collRes;
+                            return false;
+                        }
+                        CheckOrLog(__func__, collRes);
+                    }
                 }
             }
 
@@ -4199,9 +4336,8 @@ static void ProcessFuturesDUSD(const CBlockIndex *pindex, CCustomCSView &cache, 
             },
             {static_cast<uint32_t>(pindex->nHeight), {}, std::numeric_limits<uint32_t>::max()});
 
+        const bool df25Active = Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
         for (const auto &[key, amount] : refunds) {
-            cache.EraseFuturesDUSD(key);
-
             const CTokenAmount source{dfiID, amount};
 
             CAccountsHistoryWriter subView(cache,
@@ -4209,16 +4345,31 @@ static void ProcessFuturesDUSD(const CBlockIndex *pindex, CCustomCSView &cache, 
                                            GetNextAccPosition(),
                                            pindex->GetBlockHash(),
                                            uint8_t(CustomTxType::FutureSwapRefund));
-            subView.SubBalance(*contractAddressValue, source);
-            subView.Flush();
+            auto subRes = subView.SubBalance(*contractAddressValue, source);
+            if (!df25Active) {
+                cache.EraseFuturesDUSD(key);
+                CheckOrLog(__func__, subRes);
+                subView.Flush();
+            }
 
             CAccountsHistoryWriter addView(cache,
                                            pindex->nHeight,
                                            GetNextAccPosition(),
                                            pindex->GetBlockHash(),
                                            uint8_t(CustomTxType::FutureSwapRefund));
-            addView.AddBalance(key.owner, source);
-            addView.Flush();
+            auto addRes = addView.AddBalance(key.owner, source);
+            if (!df25Active) {
+                CheckOrLog(__func__, addRes);
+                addView.Flush();
+            } else if (!subRes || !addRes) {
+                CheckOrLog(__func__, subRes);
+                CheckOrLog(__func__, addRes);
+                continue;
+            } else {
+                cache.EraseFuturesDUSD(key);
+                subView.Flush();
+                addView.Flush();
+            }
 
             LogPrint(
                 BCLog::FUTURESWAP, "%s: Refund Owner %s value %s\n", __func__, key.owner.GetHex(), source.ToString());
@@ -4257,15 +4408,22 @@ static void ProcessFuturesDUSD(const CBlockIndex *pindex, CCustomCSView &cache, 
                                         pindex->GetBlockHash(),
                                         uint8_t(CustomTxType::FutureSwapExecution));
 
-            deletionPending.insert(key);
-
             const auto tokenDUSD = view.GetToken("DUSD");
             assert(tokenDUSD);
 
             const auto total = MultiplyAmounts(amount, *discountPrice);
-            view.AddMintedTokens(tokenDUSD->first, total);
             CTokenAmount destination{tokenDUSD->first, total};
-            view.AddBalance(key.owner, destination);
+            const bool df25Active = Consensus::IsDF25Active(static_cast<uint32_t>(pindex->nHeight), consensus);
+            auto mintRes = view.AddMintedTokens(tokenDUSD->first, total);
+            auto addRes = view.AddBalance(key.owner, destination);
+            if (df25Active && (!mintRes || !addRes)) {
+                CheckOrLog(__func__, mintRes);
+                CheckOrLog(__func__, addRes);
+                return true;
+            }
+            deletionPending.insert(key);
+            CheckOrLog(__func__, mintRes);
+            CheckOrLog(__func__, addRes);
             CheckOrLog(__func__, burned.Add({dfiID, amount}));
             CheckOrLog(__func__, minted.Add(destination));
             ++swapCounter;

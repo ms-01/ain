@@ -1358,6 +1358,150 @@ BOOST_AUTO_TEST_CASE(process_futures_liquidity_dusd_and_negative_interest) {
     BOOST_CHECK_EQUAL(mnview.GetBalance(user4, dfiId).nValue, 15 * COIN);
 }
 
+BOOST_AUTO_TEST_CASE(futures_refund_failure_df25_retains_contract_and_balances) {
+    LOCK(cs_main);
+    auto &mutableConsensus = const_cast<Consensus::Params &>(Params().GetConsensus());
+    struct RestoreConsensus {
+        Consensus::Params &target;
+        Consensus::Params saved;
+        ~RestoreConsensus() { target = saved; }
+    } restoreConsensus{mutableConsensus, mutableConsensus};
+    mutableConsensus.DF15FortCanningRoadHeight = 100;
+    mutableConsensus.DF17FortCanningSpringHeight = 100;
+    mutableConsensus.DF23Height = 200;
+
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+    const int64_t t0 = 1700060000;
+    const DCT_ID dfiId{0};
+    const uint32_t settleH = static_cast<uint32_t>(mutableConsensus.DF24Height) + 50;
+
+    const auto contract2206 = GetFutureSwapContractAddress(SMART_CONTRACT_DFIP2206F);
+    BOOST_REQUIRE(contract2206);
+
+    auto setup = [&](CCustomCSView &mnview, DCT_ID &dusdId, DCT_ID &noPriceId) {
+        dusdId = CreateValToken(mnview, "DUSD", /*isDAT=*/true, /*isLoan=*/true);
+        noPriceId = CreateValToken(mnview, "NOPRICE", /*isDAT=*/true, /*isLoan=*/true);
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DUSD", "USD"});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingInterest}, CAmount{0});
+
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, noPriceId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"NOPRICE", "USD"});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, noPriceId.v, TokenKeys::LoanMintingEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, noPriceId.v, TokenKeys::LoanMintingInterest},
+                        CAmount{0});
+
+        // DFIP2203
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2203, DFIPKeys::Active}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2203, DFIPKeys::BlockPeriod}, CAmount{10});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2203, DFIPKeys::RewardPct}, CAmount{5000000});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2203, DFIPKeys::StartBlock},
+                        CAmount{static_cast<CAmount>(settleH - 10)});
+        // DFIP2206F (no live DFI/USD price forces refund path)
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2206F, DFIPKeys::Active}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2206F, DFIPKeys::BlockPeriod}, CAmount{10});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2206F, DFIPKeys::RewardPct}, CAmount{5000000});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::DFIP2206F, DFIPKeys::StartBlock},
+                        CAmount{static_cast<CAmount>(settleH - 10)});
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+        BOOST_REQUIRE(mnview.GetLoanTokenByID(dusdId).has_value());
+        BOOST_REQUIRE(mnview.GetLoanTokenByID(noPriceId).has_value());
+    };
+
+    auto hasFutures2203 = [](CCustomCSView &mnview, const CFuturesUserKey &target) {
+        bool found = false;
+        mnview.ForEachFuturesUserValues(
+            [&](const CFuturesUserKey &k, const CFuturesUserValue &) {
+                if (k.height == target.height && k.owner == target.owner && k.txn == target.txn) {
+                    found = true;
+                    return false;
+                }
+                return true;
+            },
+            {target.height, {}, std::numeric_limits<uint32_t>::max()});
+        return found;
+    };
+    auto hasFutures2206 = [](CCustomCSView &mnview, const CFuturesUserKey &target) {
+        bool found = false;
+        mnview.ForEachFuturesDUSD(
+            [&](const CFuturesUserKey &k, const CAmount &) {
+                if (k.height == target.height && k.owner == target.owner && k.txn == target.txn) {
+                    found = true;
+                    return false;
+                }
+                return true;
+            },
+            {target.height, {}, std::numeric_limits<uint32_t>::max()});
+        return found;
+    };
+
+    // 1. Below DF25Height: failed refund still erases contracts (legacy behavior preserved)
+    {
+        CCustomCSView mnview(*pcustomcsview);
+        DCT_ID dusdId, noPriceId;
+        setup(mnview, dusdId, noPriceId);
+
+        mutableConsensus.DF25Height = static_cast<int>(settleH) + 1;
+        const CFuturesUserKey k2203Pre{settleH, MakeOwnerScript(0x81), 1};
+        const CFuturesUserKey k2206Pre{settleH, MakeOwnerScript(0x83), 2};
+        // Intentionally leave contract2203 and contract2206 empty so SubBalance fails.
+        BOOST_REQUIRE(mnview.StoreFuturesUserValues(k2203Pre, {{dusdId, 50 * COIN}, noPriceId.v}).ok);
+        BOOST_REQUIRE(mnview.StoreFuturesDUSD(k2206Pre, 10 * COIN).ok);
+
+        CBlock block;
+        CBlockIndex idx;
+        uint256 bhash = NextValTestTx();
+        idx.phashBlock = &bhash;
+        idx.nHeight = static_cast<int>(settleH);
+        idx.nTime = t0;
+        const CreationTxs creationTxs;
+        BlockContext blockCtx{settleH, static_cast<uint64_t>(idx.nTime), mutableConsensus, &mnview, /*enabled=*/false};
+        ProcessDeFiEvent(block, &idx, coins, creationTxs, blockCtx);
+
+        BOOST_CHECK(!hasFutures2203(mnview, k2203Pre));
+        BOOST_CHECK(!hasFutures2206(mnview, k2206Pre));
+    }
+
+    // 2. At/above DF25Height: failed refund retains contract and does NOT debit contract balance
+    {
+        CCustomCSView mnview(*pcustomcsview);
+        DCT_ID dusdId, noPriceId;
+        setup(mnview, dusdId, noPriceId);
+
+        mutableConsensus.DF25Height = static_cast<int>(settleH);
+        const CScript user2206Post = MakeOwnerScript(0x84);
+        const CFuturesUserKey k2203Post{settleH, MakeOwnerScript(0x82), 3};
+        const CFuturesUserKey k2206Post{settleH, user2206Post, 4};
+        // Empty contract2203 -> SubBalance fails in ProcessFutures refund loop
+        BOOST_REQUIRE(mnview.StoreFuturesUserValues(k2203Post, {{dusdId, 50 * COIN}, noPriceId.v}).ok);
+        // Funded contract2206 + user2206Post at INT64_MAX -> AddBalance fails with overflow in ProcessFuturesDUSD
+        const CAmount maxAmt = std::numeric_limits<CAmount>::max();
+        BOOST_REQUIRE(mnview.StoreFuturesDUSD(k2206Post, 10 * COIN).ok);
+        const CAmount contract2206Before = mnview.GetBalance(*contract2206, dfiId).nValue;
+        BOOST_REQUIRE(mnview.AddBalance(*contract2206, {dfiId, 10 * COIN}).ok);
+        mnview.WriteBy<CAccountsView::ByBalanceKey>(BalanceKey{user2206Post, dfiId}, maxAmt);
+        const CAmount contract2206Seeded = contract2206Before + 10 * COIN;
+
+        CBlock block;
+        CBlockIndex idx;
+        uint256 bhash = NextValTestTx();
+        idx.phashBlock = &bhash;
+        idx.nHeight = static_cast<int>(settleH);
+        idx.nTime = t0 + 10;
+        const CreationTxs creationTxs;
+        BlockContext blockCtx{settleH, static_cast<uint64_t>(idx.nTime), mutableConsensus, &mnview, /*enabled=*/false};
+        ProcessDeFiEvent(block, &idx, coins, creationTxs, blockCtx);
+
+        BOOST_CHECK(hasFutures2203(mnview, k2203Post));
+        BOOST_CHECK(hasFutures2206(mnview, k2206Post));
+        // contract2206 was NOT debited because addView.AddBalance failed
+        BOOST_CHECK_EQUAL(mnview.GetBalance(*contract2206, dfiId).nValue, contract2206Seeded);
+        BOOST_CHECK_EQUAL(mnview.GetBalance(user2206Post, dfiId).nValue, maxAmt);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(process_proposal_events_voting_quorum_fee_redistribution_and_cfp_payout) {
     LOCK(cs_main);
     CCustomCSView mnview(*pcustomcsview);
