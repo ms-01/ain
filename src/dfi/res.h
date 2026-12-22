@@ -23,7 +23,7 @@ enum CustomTxErrCodes : uint32_t {
     Fatal = uint32_t(1) << 31  // not allowed to fail
 };
 
-struct Res {
+struct [[nodiscard]] Res {
     bool ok{false};
     std::string msg;
     uint32_t code{0};
@@ -80,7 +80,7 @@ struct Res {
 };
 
 template <typename T>
-struct ResVal : public Res {
+struct [[nodiscard]] ResVal : public Res {
     std::optional<T> val{};
 
     ResVal() = delete;

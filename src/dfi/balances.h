@@ -6,6 +6,7 @@
 #define DEFI_DFI_BALANCES_H
 
 #include <amount.h>
+#include <logging.h>
 #include <script/script.h>
 #include <serialize.h>
 #include <cstdint>
@@ -75,7 +76,9 @@ struct CBalances {
             CTokenAmount remainder = SubWithRemainder(CTokenAmount{kv.first, kv.second});
             // if remainder token value is zero
             // this addition won't get any effect
-            remainderBalances.Add(remainder);
+            if (auto res = remainderBalances.Add(remainder); !res) {
+                LogPrintf("%s: failed to add remainder %s: %s\n", __func__, remainder.ToString(), res.msg);
+            }
         }
         return remainderBalances;
     }
