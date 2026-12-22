@@ -171,7 +171,8 @@ public:
     Res AddLiquidity(CAmount amountA,
                      CAmount amountB,
                      std::function<Res(CAmount)> onMint,
-                     bool slippageProtection = false);
+                     bool slippageProtection = false,
+                     int height = INT_MAX);
     Res RemoveLiquidity(CAmount liqAmount, std::function<Res(CAmount, CAmount)> onReclaim);
 
     Res Swap(CTokenAmount in,

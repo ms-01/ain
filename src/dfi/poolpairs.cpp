@@ -664,11 +664,15 @@ void CPoolPairView::CalculatePoolRewardsSegmented(
 Res CPoolPair::AddLiquidity(CAmount amountA,
                             CAmount amountB,
                             std::function<Res(CAmount)> onMint,
-                            bool slippageProtection) {
+                            bool slippageProtection,
+                            int height) {
     // instead of assertion due to tests
     if (amountA <= 0 || amountB <= 0) {
         return Res::Err("amounts should be positive");
     }
+
+    const bool df25Active =
+        Consensus::IsDF25Active(static_cast<uint32_t>(std::max(0, height)), Params().GetConsensus());
 
     CAmount liquidity{0};
     if (totalLiquidity == 0) {
@@ -682,8 +686,16 @@ Res CPoolPair::AddLiquidity(CAmount amountA,
         // MINIMUM_LIQUIDITY is a hack for non-zero division
         totalLiquidity = MINIMUM_LIQUIDITY;
     } else {
-        CAmount liqA = (arith_uint256(amountA) * arith_uint256(totalLiquidity) / reserveA).GetLow64();
-        CAmount liqB = (arith_uint256(amountB) * arith_uint256(totalLiquidity) / reserveB).GetLow64();
+        const arith_uint256 liqA256 = arith_uint256(amountA) * arith_uint256(totalLiquidity) / arith_uint256(reserveA);
+        const arith_uint256 liqB256 = arith_uint256(amountB) * arith_uint256(totalLiquidity) / arith_uint256(reserveB);
+        if (df25Active) {
+            const arith_uint256 maxCAmount(static_cast<uint64_t>(std::numeric_limits<CAmount>::max()));
+            if (liqA256 > maxCAmount || liqB256 > maxCAmount) {
+                return Res::Err("liquidity overflow");
+            }
+        }
+        const CAmount liqA = liqA256.GetLow64();
+        const CAmount liqB = liqB256.GetLow64();
         liquidity = std::min(liqA, liqB);
 
         if (liquidity <= 0) {
@@ -691,8 +703,16 @@ Res CPoolPair::AddLiquidity(CAmount amountA,
         }
 
         if (slippageProtection) {
-            if ((std::max(liqA, liqB) - liquidity) * 100 / liquidity >= 3) {
-                return Res::Err("Exceeds max ratio slippage protection of 3%%");
+            if (df25Active) {
+                const arith_uint256 maxLiq256 = liqA256 > liqB256 ? liqA256 : liqB256;
+                const arith_uint256 minLiq256(static_cast<uint64_t>(liquidity));
+                if ((maxLiq256 - minLiq256) * 100 / minLiq256 >= 3) {
+                    return Res::Err("Exceeds max ratio slippage protection of 3%%");
+                }
+            } else {
+                if ((std::max(liqA, liqB) - liquidity) * 100 / liquidity >= 3) {
+                    return Res::Err("Exceeds max ratio slippage protection of 3%%");
+                }
             }
         }
     }
@@ -774,12 +794,29 @@ Res CPoolPair::Swap(CTokenAmount in,
     }
     // claim trading fee
     if (commission) {
-        const CAmount tradeFee = MultiplyAmounts(in.nValue, commission);
-        in.nValue -= tradeFee;
-        if (forward) {
-            blockCommissionA += tradeFee;
+        const bool df25Active =
+            Consensus::IsDF25Active(static_cast<uint32_t>(std::max(0, height)), Params().GetConsensus());
+        if (df25Active) {
+            auto resTradeFee = SafeMultiplyAmounts(in.nValue, commission);
+            if (!resTradeFee) {
+                return Res::Err("invalid trade fee: %s", resTradeFee.msg);
+            }
+            const CAmount tradeFee = *resTradeFee;
+            auto &blockCommission = forward ? blockCommissionA : blockCommissionB;
+            auto resCommission = SafeAdd(blockCommission, tradeFee);
+            if (!resCommission) {
+                return Res::Err("overflow when adding trade fee to blockCommission: %s", resCommission.msg);
+            }
+            in.nValue -= tradeFee;
+            blockCommission = *resCommission;
         } else {
-            blockCommissionB += tradeFee;
+            const CAmount tradeFee = MultiplyAmounts(in.nValue, commission);
+            in.nValue -= tradeFee;
+            if (forward) {
+                blockCommissionA += tradeFee;
+            } else {
+                blockCommissionB += tradeFee;
+            }
         }
     }
 

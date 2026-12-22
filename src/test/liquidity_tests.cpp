@@ -939,4 +939,160 @@ BOOST_AUTO_TEST_CASE(legacy_pool_reward_math_df25)
     restore();
 }
 
+BOOST_AUTO_TEST_CASE(addliquidity_slippage_and_commission_overflow_df25)
+{
+    auto &consensus = const_cast<Consensus::Params &>(Params().GetConsensus());
+    const int oldDf25Height = consensus.DF25Height;
+    consensus.DF25Height = 100;
+    const int preHeight = consensus.DF25Height - 1;
+    const int postHeight = consensus.DF25Height;
+
+    auto restore = [&]() {
+        consensus.DF25Height = oldDf25Height;
+    };
+
+    try {
+        const auto failMint = [](CAmount) -> Res {
+            BOOST_FAIL("onMint must not be called on rejected AddLiquidity");
+            return Res::Err("unexpected onMint");
+        };
+        const auto failSwap = [](const CTokenAmount &, const CTokenAmount &) -> Res {
+            BOOST_FAIL("onTransfer must not be called on rejected Swap");
+            return Res::Err("unexpected onTransfer");
+        };
+        const std::pair<CFeeDir, CFeeDir> asymmetricFee{CFeeDir{FeeDirValues::Both}, CFeeDir{FeeDirValues::Both}};
+
+        // 1. AddLiquidity narrowing overflow (liqA256 > INT64_MAX)
+        {
+            CPoolPair pool;
+            pool.idTokenA = DCT_ID{1};
+            pool.idTokenB = DCT_ID{2};
+            pool.reserveA = 1000;
+            pool.reserveB = 1000;
+            pool.totalLiquidity = 1000000000000LL;
+
+            const CAmount origResA = pool.reserveA;
+            const CAmount origResB = pool.reserveB;
+            const CAmount origTotal = pool.totalLiquidity;
+
+            const auto resOverflow = pool.AddLiquidity(1000000000000LL, 1000, failMint, false, postHeight);
+            BOOST_CHECK(!resOverflow.ok);
+            BOOST_CHECK(resOverflow.msg.find("liquidity overflow") != std::string::npos);
+            BOOST_CHECK_EQUAL(pool.reserveA, origResA);
+            BOOST_CHECK_EQUAL(pool.reserveB, origResB);
+            BOOST_CHECK_EQUAL(pool.totalLiquidity, origTotal);
+
+            // Non-UB pre-DF25 regression: valid AddLiquidity still succeeds.
+            CAmount minted = 0;
+            const auto resPre = pool.AddLiquidity(
+                100,
+                100,
+                [&](CAmount liq) -> Res {
+                    minted = liq;
+                    return Res::Ok();
+                },
+                true,
+                preHeight);
+            BOOST_CHECK(resPre.ok);
+            BOOST_CHECK_EQUAL(minted, 100000000000LL);
+            BOOST_CHECK_EQUAL(pool.totalLiquidity, origTotal + minted);
+        }
+
+        // 2. AddLiquidity 3% slippage check with delta > INT64_MAX / 100
+        {
+            CPoolPair pool;
+            pool.idTokenA = DCT_ID{1};
+            pool.idTokenB = DCT_ID{2};
+            pool.reserveA = 1000;
+            pool.reserveB = 1000;
+            pool.totalLiquidity = 1000;
+
+            constexpr CAmount maxAmt = std::numeric_limits<CAmount>::max();
+            const auto resSlip = pool.AddLiquidity(maxAmt, maxAmt / 2, failMint, true, postHeight);
+            BOOST_CHECK(!resSlip.ok);
+            BOOST_CHECK(resSlip.msg.find("Exceeds max ratio slippage protection of 3%") != std::string::npos);
+            BOOST_CHECK_EQUAL(pool.reserveA, 1000);
+            BOOST_CHECK_EQUAL(pool.reserveB, 1000);
+            BOOST_CHECK_EQUAL(pool.totalLiquidity, 1000);
+
+            // Pre-DF25 non-UB regression: 3% slippage rejection still fires (before resOk mutates pool).
+            const auto resPreSlip = pool.AddLiquidity(1030, 1000, failMint, true, preHeight);
+            BOOST_CHECK(!resPreSlip.ok);
+            BOOST_CHECK(resPreSlip.msg.find("Exceeds max ratio slippage protection of 3%") != std::string::npos);
+
+            // Post-DF25: large ratio within 3% still succeeds.
+            CAmount minted = 0;
+            const auto resOk = pool.AddLiquidity(
+                102000000000000000LL,
+                100000000000000000LL,
+                [&](CAmount liq) -> Res {
+                    minted = liq;
+                    return Res::Ok();
+                },
+                true,
+                postHeight);
+            BOOST_CHECK(resOk.ok);
+            BOOST_CHECK_EQUAL(minted, 100000000000000000LL);
+        }
+
+        // 3. Swap blockCommissionA / blockCommissionB overflow & negative tradeFee
+        {
+            CPoolPair pool;
+            pool.idTokenA = DCT_ID{1};
+            pool.idTokenB = DCT_ID{2};
+            pool.status = true;
+            pool.commission = COIN / 100; // 1%
+            pool.reserveA = 10000 * COIN;
+            pool.reserveB = 10000 * COIN;
+            pool.totalLiquidity = 10000 * COIN;
+            pool.blockCommissionA = std::numeric_limits<CAmount>::max() - 5;
+            pool.blockCommissionB = std::numeric_limits<CAmount>::max() - 5;
+
+            const CAmount origCommA = pool.blockCommissionA;
+            const CAmount origCommB = pool.blockCommissionB;
+            const PoolPrice maxPrice{std::numeric_limits<CAmount>::max(), 0};
+
+            // Forward swap overflows blockCommissionA (tradeFee = 10).
+            const auto resCommA =
+                pool.Swap(CTokenAmount{pool.idTokenA, 1000}, 0, maxPrice, asymmetricFee, failSwap, postHeight);
+            BOOST_CHECK(!resCommA.ok);
+            BOOST_CHECK(resCommA.msg.find("overflow when adding trade fee to blockCommission") != std::string::npos);
+            BOOST_CHECK_EQUAL(pool.blockCommissionA, origCommA);
+            BOOST_CHECK_EQUAL(pool.reserveA, 10000 * COIN);
+
+            // Reverse swap overflows blockCommissionB (tradeFee = 10).
+            const auto resCommB =
+                pool.Swap(CTokenAmount{pool.idTokenB, 1000}, 0, maxPrice, asymmetricFee, failSwap, postHeight);
+            BOOST_CHECK(!resCommB.ok);
+            BOOST_CHECK(resCommB.msg.find("overflow when adding trade fee to blockCommission") != std::string::npos);
+            BOOST_CHECK_EQUAL(pool.blockCommissionB, origCommB);
+            BOOST_CHECK_EQUAL(pool.reserveB, 10000 * COIN);
+
+            // Negative input rejected post-DF25 by SafeMultiplyAmounts without mutating blockCommissionA.
+            pool.blockCommissionA = 100;
+            const auto resNegFee =
+                pool.Swap(CTokenAmount{pool.idTokenA, -1000}, 0, maxPrice, asymmetricFee, failSwap, postHeight);
+            BOOST_CHECK(!resNegFee.ok);
+            BOOST_CHECK(resNegFee.msg.find("invalid trade fee") != std::string::npos);
+            BOOST_CHECK_EQUAL(pool.blockCommissionA, 100);
+
+            // Pre-DF25 non-UB regression: valid commission accumulation still succeeds.
+            const auto resPreSwap = pool.Swap(
+                CTokenAmount{pool.idTokenA, 1000},
+                0,
+                maxPrice,
+                asymmetricFee,
+                [](const CTokenAmount &, const CTokenAmount &) -> Res { return Res::Ok(); },
+                preHeight);
+            BOOST_CHECK(resPreSwap.ok);
+            BOOST_CHECK_EQUAL(pool.blockCommissionA, 110);
+        }
+    } catch (...) {
+        restore();
+        throw;
+    }
+
+    restore();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

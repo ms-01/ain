@@ -242,7 +242,8 @@ Res CPoolPairsConsensus::operator()(const CLiquidityMessage &obj) const {
                 CBalances balance{TAmounts{{lpTokenID, liqAmount}}};
                 return AddBalanceSetShares(obj.shareAddress, balance);
             },
-            slippageProtection);
+            slippageProtection,
+            static_cast<int>(height));
         !res) {
         return res;
     }
