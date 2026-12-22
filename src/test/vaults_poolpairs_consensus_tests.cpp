@@ -636,4 +636,200 @@ BOOST_AUTO_TEST_CASE(poolpair_create_update_liquidity_and_swap) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(loan_interest_overflow_and_close_vault_df25) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    Consensus::Params consensus = MakeVPConsensus();
+    consensus.DF25Height = 10000100;
+    const uint32_t postH = static_cast<uint32_t>(consensus.DF25Height);
+    const uint32_t preH = postH - 1;
+    // PopulateLoansData checks Params().GetConsensus().DF25Height (1 in regtest).
+    // Use a height >= Params().GetConsensus().DF18FortCanningGreatWorldHeight so V3 interest rates are used.
+    const uint32_t df18H = static_cast<uint32_t>(Params().GetConsensus().DF18FortCanningGreatWorldHeight);
+    const uint32_t paramDf25H = std::max(static_cast<uint32_t>(Params().GetConsensus().DF25Height), df18H + 10);
+    BOOST_REQUIRE(Params().GetConsensus().DF25Height > 0);
+
+    const CScript owner = MakeVPKeyScript(0x31);
+    const CTransaction ownerTx = MakeVPAuthTx(coins, owner, NextVPTestTx());
+
+    mnview.SetLastHeight(postH - 1);
+    SetupVPPrices(mnview, {{"DFI", 2 * COIN}, {"DUSD", COIN}}, 1000);
+
+    const DCT_ID dusdId = CreateVPToken(mnview, consensus, "DUSD", true, true);
+    {
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::LoanCollateralFactor}, COIN);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, 0, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DFI", "USD"});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingInterest}, 5 * COIN);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DUSD", "USD"});
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+    }
+
+    BOOST_REQUIRE(mnview.StoreLoanScheme(MakeVPScheme("MIN150", 150, 2 * COIN)).ok);
+    BOOST_REQUIRE(mnview.StoreDefaultLoanScheme("MIN150").ok);
+
+    const CTransaction createTx = MakeVPAuthTx(coins, owner, NextVPTestTx(), consensus.vaultCreationFee);
+    {
+        CCustomCSView tmp(mnview);
+        BlockContext blockCtx{postH, 1000, consensus, &tmp};
+        TransactionContext txCtx{coins, createTx, blockCtx};
+        auto res = CVaultsConsensus(blockCtx, txCtx)(CVaultMessage{owner, "MIN150"});
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        tmp.Flush();
+    }
+    const CVaultId vaultId = createTx.GetHash();
+    BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {DCT_ID{0}, 100 * COIN}).ok);
+
+    auto setRate = [&](CCustomCSView &view, DCT_ID tokenId, bool negative, uint64_t absAmount, uint32_t height) {
+        CInterestRateV3 rate{};
+        rate.height = height;
+        rate.interestPerBlock = {negative, 0};
+        rate.interestToHeight = {negative, base_uint<128>(absAmount) * HIGH_PRECISION_SCALER};
+        view.WriteInterestRate(std::make_pair(vaultId, tokenId), rate, height);
+    };
+
+    const auto colls = mnview.GetVaultCollaterals(vaultId);
+    BOOST_REQUIRE(colls.has_value());
+
+    // 1. PopulateLoansData (via GetVaultAssets) post-DF25: positive overflow returns error instead of clamping debt to 0
+    {
+        CCustomCSView tmp(mnview);
+        BOOST_REQUIRE(tmp.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+        setRate(tmp, dusdId, false, static_cast<uint64_t>(std::numeric_limits<CAmount>::max()), paramDf25H);
+
+        auto res = tmp.GetVaultAssets(vaultId, *colls, paramDf25H, 1000, false, false);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("overflow") != std::string::npos);
+    }
+
+    // 2. PopulateLoansData (via GetVaultAssets) post-DF25: negative interest subtracts cleanly and clamps to 0 without UB
+    {
+        CCustomCSView tmp(mnview);
+        BOOST_REQUIRE(tmp.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+        setRate(tmp, dusdId, true, static_cast<uint64_t>(25 * COIN), paramDf25H);
+
+        auto res = tmp.GetVaultAssets(vaultId, *colls, paramDf25H, 1000, false, false);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        BOOST_CHECK_EQUAL(res.val->totalLoans, 75 * COIN);
+
+        // Extreme negative interest clamps debt to 0
+        setRate(tmp, dusdId, true, static_cast<uint64_t>(std::numeric_limits<CAmount>::max()), paramDf25H);
+        auto clamped = tmp.GetVaultAssets(vaultId, *colls, paramDf25H, 1000, false, false);
+        BOOST_REQUIRE_MESSAGE(clamped.ok, clamped.msg);
+        BOOST_CHECK_EQUAL(clamped.val->totalLoans, 0);
+    }
+
+    // 3. PopulateLoansData (via GetVaultAssets) pre-DF25: non-overflowing boundary checks (avoid deliberate UB under UBSan)
+    {
+        const uint32_t paramPreDf25H = static_cast<uint32_t>(Params().GetConsensus().DF25Height) - 1;
+        CCustomCSView tmp(mnview);
+        BOOST_REQUIRE(tmp.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+        setRate(tmp, dusdId, false, static_cast<uint64_t>(50 * COIN), paramPreDf25H);
+
+        auto res = tmp.GetVaultAssets(vaultId, *colls, paramPreDf25H, 1000, false, false);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        BOOST_CHECK_EQUAL(res.val->totalLoans, 150 * COIN);
+
+        setRate(tmp, dusdId, true, static_cast<uint64_t>(200 * COIN), paramPreDf25H);
+        auto clamped = tmp.GetVaultAssets(vaultId, *colls, paramPreDf25H, 1000, false, false);
+        BOOST_REQUIRE_MESSAGE(clamped.ok, clamped.msg);
+        BOOST_CHECK_EQUAL(clamped.val->totalLoans, 0);
+    }
+
+    // Temporarily enable -negativeinterest to verify TrackNegativeInterest in CCloseVaultMessage
+    const bool prevNegInt = gArgs.GetBoolArg("-negativeinterest", DEFAULT_NEGATIVE_INTEREST);
+    gArgs.ForceSetArg("-negativeinterest", "1");
+    struct RestoreNegInt {
+        bool prev;
+        ~RestoreNegInt() { gArgs.ForceSetArg("-negativeinterest", prev ? "1" : "0"); }
+    } restoreNegInt{prevNegInt};
+
+    auto runClose = [&](CCustomCSView &view, uint32_t height) -> Res {
+        CCustomCSView tmp(view);
+        BlockContext blockCtx{height, 1000, consensus, &tmp};
+        TransactionContext txCtx{coins, ownerTx, blockCtx};
+        auto res = CVaultsConsensus(blockCtx, txCtx)(CCloseVaultMessage{vaultId, owner});
+        if (res.ok) {
+            tmp.Flush();
+        }
+        return res;
+    };
+
+    // 4. CCloseVaultMessage post-DF25: positive overflow is rejected and vault/collateral remain intact
+    {
+        CCustomCSView tmp(mnview);
+        BOOST_REQUIRE(tmp.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+        setRate(tmp, dusdId, false, static_cast<uint64_t>(std::numeric_limits<CAmount>::max()), postH);
+
+        auto res = runClose(tmp, postH);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("overflow") != std::string::npos);
+        BOOST_CHECK(tmp.GetVault(vaultId).has_value());
+        BOOST_CHECK_EQUAL(tmp.GetVaultCollaterals(vaultId)->balances.at(DCT_ID{0}), 100 * COIN);
+    }
+
+    // 5. CCloseVaultMessage post-DF25: negative interest partial debt rejected; full offset closes & tracks
+    {
+        CCustomCSView tmp(mnview);
+        BOOST_REQUIRE(tmp.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+        setRate(tmp, dusdId, true, static_cast<uint64_t>(25 * COIN), postH);
+        auto res = runClose(tmp, postH);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("has loans") != std::string::npos);
+
+        setRate(tmp, dusdId, true, static_cast<uint64_t>(200 * COIN), postH);
+        res = runClose(tmp, postH);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        BOOST_CHECK(!tmp.GetVault(vaultId).has_value());
+        BOOST_CHECK_EQUAL(tmp.GetBalance(owner, DCT_ID{0}).nValue, 100 * COIN + consensus.vaultCreationFee / 2);
+        auto tmpAttrs = tmp.GetAttributes();
+        BOOST_REQUIRE(tmpAttrs != nullptr);
+        const CDataStructureV0 negKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::NegativeInt};
+        const auto negBalances = tmpAttrs->GetValue(negKey, CBalances{});
+        BOOST_CHECK_EQUAL(negBalances.balances.count(dusdId) ? negBalances.balances.at(dusdId) : 0, 100 * COIN);
+    }
+
+    // 6. CCloseVaultMessage post-DF25: extreme negative interest closes cleanly without UB
+    {
+        CCustomCSView tmp(mnview);
+        BOOST_REQUIRE(tmp.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+        setRate(tmp, dusdId, true, static_cast<uint64_t>(std::numeric_limits<CAmount>::max()), postH);
+        auto res = runClose(tmp, postH);
+        BOOST_REQUIRE_MESSAGE(res.ok, res.msg);
+        BOOST_CHECK(!tmp.GetVault(vaultId).has_value());
+    }
+
+    // 7. CCloseVaultMessage post-DF25: SubLoanToken failure aborts closure and preserves vault/collateral
+    {
+        CCustomCSView tmp(mnview);
+        BOOST_REQUIRE(tmp.AddLoanToken(vaultId, {dusdId, 50 * COIN}).ok);
+        setRate(tmp, dusdId, true, static_cast<uint64_t>(100 * COIN), postH);
+        // Disable loan token metadata (both legacy key and attributes fallback) so SubLoanToken returns an error
+        BOOST_REQUIRE(tmp.EraseLoanToken(dusdId).ok);
+        auto attrs = tmp.GetAttributes();
+        attrs->EraseKey(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingEnabled});
+        BOOST_REQUIRE(tmp.SetVariable(*attrs).ok);
+        auto res = runClose(tmp, postH);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(tmp.GetVault(vaultId).has_value());
+        BOOST_CHECK_EQUAL(tmp.GetVaultCollaterals(vaultId)->balances.at(DCT_ID{0}), 100 * COIN);
+    }
+
+    // 8. CCloseVaultMessage pre-DF25: non-overflowing boundary check keeps pre-DF25 path working
+    {
+        CCustomCSView tmp(mnview);
+        BOOST_REQUIRE(tmp.AddLoanToken(vaultId, {dusdId, 100 * COIN}).ok);
+        setRate(tmp, dusdId, false, static_cast<uint64_t>(50 * COIN), preH);
+        auto res = runClose(tmp, preH);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("has loans") != std::string::npos);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

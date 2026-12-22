@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
+#include <algorithm>
 #include <amount.h>
 #include <dfi/accounts.h>
 #include <dfi/consensus/vaults.h>
@@ -90,19 +91,50 @@ Res CVaultsConsensus::operator()(const CCloseVaultMessage &obj) const {
             }
 
             const auto totalInterest = TotalInterest(*rate, height);
+            const bool isDF25 = Consensus::IsDF25Active(height, consensus);
 
-            if (amount + totalInterest > 0) {
-                return Res::Err("Vault <%s> has loans", obj.vaultId.GetHex());
-            }
+            if (isDF25) {
+                if (totalInterest >= 0) {
+                    const auto totalDebt = SafeAdd(amount, totalInterest);
+                    if (!totalDebt) {
+                        return Res::Err("Vault <%s> has loans (amount/interest overflow)", obj.vaultId.GetHex());
+                    }
+                    if (*totalDebt > 0) {
+                        return Res::Err("Vault <%s> has loans", obj.vaultId.GetHex());
+                    }
+                } else {
+                    const uint64_t negInterest = static_cast<uint64_t>(-(totalInterest + 1)) + 1;
+                    if (amount > 0 && static_cast<uint64_t>(amount) > negInterest) {
+                        return Res::Err("Vault <%s> has loans", obj.vaultId.GetHex());
+                    }
+                }
 
-            // If there is an amount negated by interested remove it from loan tokens.
-            if (amount > 0) {
-                mnview.SubLoanToken(obj.vaultId, {tokenId, amount});
-            }
+                // If there is an amount negated by interest remove it from loan tokens.
+                if (amount > 0) {
+                    if (auto res = mnview.SubLoanToken(obj.vaultId, {tokenId, amount}); !res) {
+                        return res;
+                    }
+                    if (totalInterest < 0) {
+                        const uint64_t negInterest = static_cast<uint64_t>(-(totalInterest + 1)) + 1;
+                        TrackNegativeInterest(
+                            mnview,
+                            {tokenId, static_cast<CAmount>(std::min(static_cast<uint64_t>(amount), negInterest))});
+                    }
+                }
+            } else {
+                if (amount + totalInterest > 0) {
+                    return Res::Err("Vault <%s> has loans", obj.vaultId.GetHex());
+                }
 
-            if (totalInterest < 0) {
-                TrackNegativeInterest(mnview,
-                                      {tokenId, amount > std::abs(totalInterest) ? std::abs(totalInterest) : amount});
+                // If there is an amount negated by interested remove it from loan tokens.
+                if (amount > 0) {
+                    mnview.SubLoanToken(obj.vaultId, {tokenId, amount});
+                }
+
+                if (totalInterest < 0) {
+                    TrackNegativeInterest(mnview,
+                                          {tokenId, amount > std::abs(totalInterest) ? std::abs(totalInterest) : amount});
+                }
             }
         }
     }
