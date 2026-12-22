@@ -1342,4 +1342,456 @@ BOOST_AUTO_TEST_CASE(icx_consensus_close_order_and_close_offer) {
     BOOST_CHECK_EQUAL(mnview.GetICXOrderStatus({btcId, extOrderTx.GetHash()}), CICXOrder::STATUS_CLOSED);
 }
 
+BOOST_AUTO_TEST_CASE(icx_consensus_df25_missing_btc_token_and_pool_and_zero_reserves) {
+    LOCK(cs_main);
+    const Consensus::Params consensus = MakeICXConsensus();
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+    CCustomCSView mnview(*pcustomcsview);
+    SetICXEnabledAttribute(mnview, true);
+    BOOST_REQUIRE(mnview.ICXSetTakerFeePerBTC(COIN / 100).ok);
+
+    const CScript maker = MakeICXKeyScript(0x41);
+    const CScript taker = MakeICXKeyScript(0x42);
+    const CPubKey makerPub = MakeICXPubKey(0x41);
+    const CPubKey takerPub = MakeICXPubKey(0x42);
+    const uint32_t df25Height = static_cast<uint32_t>(consensus.DF25Height);
+
+    auto run = [&](uint32_t height, const auto &msg, const CTransaction &tx) -> Res {
+        BlockContext blockCtx{height, 100000, consensus, &mnview};
+        TransactionContext txCtx{coins, tx, blockCtx, 1};
+        return CICXOrdersConsensus{blockCtx, txCtx}(msg);
+    };
+
+    // Case 1: Missing BTC token -> DF25 returns error instead of assert(tokenBTC)
+    {
+        const DCT_ID otherTok = CreateICXToken(mnview, consensus, "OTH", "Other");
+        BOOST_REQUIRE(mnview.AddBalance(maker, {otherTok, 10 * COIN}).ok);
+        BOOST_REQUIRE(mnview.AddBalance(taker, {DCT_ID{0}, 10 * COIN}).ok);
+
+        CICXOrderView::CICXOrderImpl order;
+        order.orderType = CICXOrder::TYPE_INTERNAL;
+        order.idToken = otherTok;
+        order.ownerAddress = maker;
+        order.receivePubkey = makerPub;
+        order.amountFrom = 10 * COIN;
+        order.amountToFill = 10 * COIN;
+        order.orderPrice = COIN;
+        order.expiry = CICXOrder::DEFAULT_EXPIRY;
+        order.creationTx = NextICXTestTx();
+        order.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXCreateOrder(order).ok);
+
+        CICXMakeOfferMessage offerMsg;
+        offerMsg.orderTx = order.creationTx;
+        offerMsg.amount = 1 * COIN;
+        offerMsg.ownerAddress = taker;
+        offerMsg.expiry = CICXMakeOffer::EUNOSPAYA_DEFAULT_EXPIRY;
+
+        const Res resInternal = run(df25Height, offerMsg, MakeICXAuthTx(coins, taker, NextICXTestTx()));
+        BOOST_CHECK(!resInternal.ok);
+        BOOST_CHECK(resInternal.msg.find("BTC token not found") != std::string::npos);
+
+        // External order path also uses SafeCalculateTakerFee
+        CICXOrderView::CICXOrderImpl extOrder = order;
+        extOrder.orderType = CICXOrder::TYPE_EXTERNAL;
+        extOrder.creationTx = NextICXTestTx();
+        BOOST_REQUIRE(mnview.ICXCreateOrder(extOrder).ok);
+
+        offerMsg.orderTx = extOrder.creationTx;
+        offerMsg.receivePubkey = takerPub;
+        const Res resExternal = run(df25Height, offerMsg, MakeICXAuthTx(coins, taker, NextICXTestTx()));
+        BOOST_CHECK(!resExternal.ok);
+        BOOST_CHECK(resExternal.msg.find("BTC token not found") != std::string::npos);
+
+        // CICXClaimDFCHTLCMessage with missing BTC token returns error instead of assert(res.v != 0)
+        CICXOrderView::CICXMakeOfferImpl extOffer;
+        extOffer.orderTx = extOrder.creationTx;
+        extOffer.amount = 1 * COIN;
+        extOffer.takerFee = COIN / 10;
+        extOffer.ownerAddress = taker;
+        extOffer.receivePubkey = takerPub;
+        extOffer.expiry = CICXMakeOffer::EUNOSPAYA_DEFAULT_EXPIRY;
+        extOffer.creationTx = NextICXTestTx();
+        extOffer.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXMakeOffer(extOffer).ok);
+
+        CICXOrderView::CICXSubmitDFCHTLCImpl dfcHtlc;
+        dfcHtlc.offerTx = extOffer.creationTx;
+        dfcHtlc.amount = 1 * COIN;
+        dfcHtlc.hash = MakeHTLCHash({'m'});
+        dfcHtlc.timeout = CICXSubmitDFCHTLC::EUNOSPAYA_MINIMUM_TIMEOUT;
+        dfcHtlc.creationTx = NextICXTestTx();
+        dfcHtlc.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXSubmitDFCHTLC(dfcHtlc).ok);
+        const CScript htlcTxidAddr(dfcHtlc.creationTx.begin(), dfcHtlc.creationTx.end());
+        BOOST_REQUIRE(mnview.AddBalance(htlcTxidAddr, {extOrder.idToken, dfcHtlc.amount}).ok);
+
+        CICXClaimDFCHTLCMessage claimMsg;
+        claimMsg.dfchtlcTx = dfcHtlc.creationTx;
+        claimMsg.seed = {'m'};
+        const Res resClaim = run(df25Height, claimMsg, MakeICXAuthTx(coins, maker, NextICXTestTx()));
+        BOOST_CHECK(!resClaim.ok);
+        BOOST_CHECK(resClaim.msg.find("BTC token not found") != std::string::npos);
+    }
+
+    // Case 2: BTC token exists, BTC-DFI pool pair missing -> DF25 returns error instead of assert(pair)
+    const DCT_ID btcId = CreateICXToken(mnview, consensus, "BTC", "Bitcoin");
+    BOOST_REQUIRE(mnview.AddBalance(maker, {btcId, 10 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddBalance(taker, {DCT_ID{0}, 10 * COIN}).ok);
+
+    CICXOrderView::CICXOrderImpl btcOrder;
+    btcOrder.orderType = CICXOrder::TYPE_INTERNAL;
+    btcOrder.idToken = btcId;
+    btcOrder.ownerAddress = maker;
+    btcOrder.receivePubkey = makerPub;
+    btcOrder.amountFrom = 10 * COIN;
+    btcOrder.amountToFill = 10 * COIN;
+    btcOrder.orderPrice = COIN;
+    btcOrder.expiry = CICXOrder::DEFAULT_EXPIRY;
+    btcOrder.creationTx = NextICXTestTx();
+    btcOrder.creationHeight = df25Height;
+    BOOST_REQUIRE(mnview.ICXCreateOrder(btcOrder).ok);
+
+    CICXMakeOfferMessage offerMsg;
+    offerMsg.orderTx = btcOrder.creationTx;
+    offerMsg.amount = 1 * COIN;
+    offerMsg.ownerAddress = taker;
+    offerMsg.expiry = CICXMakeOffer::EUNOSPAYA_DEFAULT_EXPIRY;
+
+    const Res resNoPool = run(df25Height, offerMsg, MakeICXAuthTx(coins, taker, NextICXTestTx()));
+    BOOST_CHECK(!resNoPool.ok);
+    BOOST_CHECK(resNoPool.msg.find("BTC-DFI pool pair not found") != std::string::npos);
+
+    // Case 3: Pool pair exists with zero reserveB (and then zero reserveA) -> DF25 returns division by zero error
+    const DCT_ID poolTokenId = CreateICXToken(mnview, consensus, "BTC-DFI", "BTC-DFI LP");
+    CPoolPair pool;
+    pool.idTokenA = DCT_ID{0};
+    pool.idTokenB = btcId;
+    pool.commission = COIN / 500;
+    pool.ownerAddress = MakeICXKeyScript(0x01);
+    pool.status = true;
+    pool.totalLiquidity = COIN;
+    BOOST_REQUIRE(mnview.SetPoolPair(poolTokenId, 10, pool).ok);
+
+    pool.reserveA = 10000 * COIN;
+    pool.reserveB = 0;
+    BOOST_REQUIRE(mnview.SetPoolPair(poolTokenId, 10, pool).ok);
+    const Res resZeroB = run(df25Height, offerMsg, MakeICXAuthTx(coins, taker, NextICXTestTx()));
+    BOOST_CHECK(!resZeroB.ok);
+    BOOST_CHECK(resZeroB.msg.find("division by zero") != std::string::npos);
+
+    // Reversed pair ordering (idTokenA == BTC, idTokenB == DFI) with zero reserveA
+    {
+        CCustomCSView mnviewRev(*pcustomcsview);
+        SetICXEnabledAttribute(mnviewRev, true);
+        BOOST_REQUIRE(mnviewRev.ICXSetTakerFeePerBTC(COIN / 100).ok);
+        DCT_ID btcIdRev;
+        SetupBTCAndPool(mnviewRev, consensus, btcIdRev, /*dfiFirst=*/false, 10000 * COIN, /*btcReserve=*/0);
+        BOOST_REQUIRE(mnviewRev.AddBalance(maker, {btcIdRev, 10 * COIN}).ok);
+        BOOST_REQUIRE(mnviewRev.AddBalance(taker, {DCT_ID{0}, 10 * COIN}).ok);
+
+        CICXOrderView::CICXOrderImpl revOrder = btcOrder;
+        revOrder.idToken = btcIdRev;
+        revOrder.creationTx = NextICXTestTx();
+        BOOST_REQUIRE(mnviewRev.ICXCreateOrder(revOrder).ok);
+
+        CICXMakeOfferMessage revOfferMsg = offerMsg;
+        revOfferMsg.orderTx = revOrder.creationTx;
+
+        const CTransaction revOfferTx = MakeICXAuthTx(coins, taker, NextICXTestTx());
+        BlockContext blockCtx{df25Height, 100000, consensus, &mnviewRev};
+        TransactionContext txCtx{coins, revOfferTx, blockCtx, 1};
+        const Res resZeroA = CICXOrdersConsensus{blockCtx, txCtx}(revOfferMsg);
+        BOOST_CHECK(!resZeroA.ok);
+        BOOST_CHECK_MESSAGE(resZeroA.msg.find("division by zero") != std::string::npos, "resZeroA.msg=" + resZeroA.msg);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(icx_consensus_df25_overflow_dust_and_timeout_guards) {
+    LOCK(cs_main);
+    const Consensus::Params consensus = MakeICXConsensus();
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+    CCustomCSView mnview(*pcustomcsview);
+    SetICXEnabledAttribute(mnview, true);
+    BOOST_REQUIRE(mnview.ICXSetTakerFeePerBTC(COIN / 100).ok);
+
+    DCT_ID btcId;
+    SetupBTCAndPool(mnview, consensus, btcId);
+
+    const CScript maker = MakeICXKeyScript(0x51);
+    const CScript taker = MakeICXKeyScript(0x52);
+    const CPubKey makerPub = MakeICXPubKey(0x51);
+    const CPubKey takerPub = MakeICXPubKey(0x52);
+    const uint32_t preDf25Height = static_cast<uint32_t>(consensus.DF25Height - 1);
+    const uint32_t df25Height = static_cast<uint32_t>(consensus.DF25Height);
+
+    BOOST_REQUIRE(mnview.AddBalance(maker, {btcId, 100 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddBalance(maker, {DCT_ID{0}, 100 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddBalance(taker, {btcId, 100 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddBalance(taker, {DCT_ID{0}, 100 * COIN}).ok);
+
+    auto run = [&](uint32_t height, const auto &msg, const CTransaction &tx) -> Res {
+        BlockContext blockCtx{height, 100000, consensus, &mnview};
+        TransactionContext txCtx{coins, tx, blockCtx, 1};
+        return CICXOrdersConsensus{blockCtx, txCtx}(msg);
+    };
+
+    // 1. Dust BTCAmount == 0 in CICXSubmitEXTHTLCMessage (TYPE_EXTERNAL)
+    {
+        CICXOrderView::CICXOrderImpl extOrder;
+        extOrder.orderType = CICXOrder::TYPE_EXTERNAL;
+        extOrder.idToken = btcId;
+        extOrder.ownerAddress = maker;
+        extOrder.receivePubkey = makerPub;
+        extOrder.amountFrom = 10 * COIN;
+        extOrder.amountToFill = 10 * COIN;
+        extOrder.orderPrice = 10 * COIN;  // DivideAmounts(offer->amount=1, orderPrice=10*COIN) == 0
+        extOrder.expiry = CICXOrder::DEFAULT_EXPIRY;
+        extOrder.creationTx = NextICXTestTx();
+        extOrder.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXCreateOrder(extOrder).ok);
+
+        CICXOrderView::CICXMakeOfferImpl offer;
+        offer.orderTx = extOrder.creationTx;
+        offer.amount = 1;  // dust DFC amount -> BTCAmount == 0
+        offer.takerFee = COIN / 100;
+        offer.ownerAddress = taker;
+        offer.receivePubkey = takerPub;
+        offer.expiry = CICXMakeOffer::EUNOSPAYA_DEFAULT_EXPIRY;
+        offer.creationTx = NextICXTestTx();
+        offer.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXMakeOffer(offer).ok);
+
+        CICXSubmitEXTHTLCMessage extMsg;
+        extMsg.offerTx = offer.creationTx;
+        extMsg.amount = 0;  // calcAmount = MultiplyAmounts(0, orderPrice) = 0 < offer->amount (1)
+        extMsg.hash = MakeHTLCHash({'d'});
+        extMsg.htlcscriptAddress = "bc1qdust";
+        extMsg.ownerPubkey = makerPub;
+        extMsg.timeout = CICXSubmitEXTHTLC::EUNOSPAYA_MINIMUM_TIMEOUT;
+
+        const Res res = run(df25Height, extMsg, MakeICXAuthTx(coins, maker, NextICXTestTx()));
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK(res.msg.find("calculated BTC amount is zero") != std::string::npos);
+    }
+
+    // 2. MultiplyAmounts overflow in CICXSubmitDFCHTLCMessage (TYPE_INTERNAL) and CICXSubmitEXTHTLCMessage (TYPE_EXTERNAL)
+    {
+        CICXOrderView::CICXOrderImpl intOrder;
+        intOrder.orderType = CICXOrder::TYPE_INTERNAL;
+        intOrder.idToken = btcId;
+        intOrder.ownerAddress = maker;
+        intOrder.receivePubkey = makerPub;
+        intOrder.amountFrom = 10 * COIN;
+        intOrder.amountToFill = 10 * COIN;
+        intOrder.orderPrice = std::numeric_limits<CAmount>::max() / 2;
+        intOrder.expiry = CICXOrder::DEFAULT_EXPIRY;
+        intOrder.creationTx = NextICXTestTx();
+        intOrder.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXCreateOrder(intOrder).ok);
+
+        CICXOrderView::CICXMakeOfferImpl offer;
+        offer.orderTx = intOrder.creationTx;
+        offer.amount = 10 * COIN;
+        offer.takerFee = COIN / 100;
+        offer.ownerAddress = taker;
+        offer.receivePubkey = takerPub;
+        offer.expiry = CICXMakeOffer::EUNOSPAYA_DEFAULT_EXPIRY;
+        offer.creationTx = NextICXTestTx();
+        offer.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXMakeOffer(offer).ok);
+
+        CICXSubmitDFCHTLCMessage dfcMsg;
+        dfcMsg.offerTx = offer.creationTx;
+        dfcMsg.amount = 10 * COIN;  // amount * orderPrice overflows CAmount
+        dfcMsg.hash = MakeHTLCHash({'o'});
+        dfcMsg.timeout = CICXSubmitDFCHTLC::EUNOSPAYA_MINIMUM_TIMEOUT;
+
+        const Res resDfc = run(df25Height, dfcMsg, MakeICXAuthTx(coins, maker, NextICXTestTx()));
+        BOOST_CHECK(!resDfc.ok);
+        BOOST_CHECK(resDfc.msg.find("overflow") != std::string::npos);
+
+        CICXOrderView::CICXOrderImpl extOrder = intOrder;
+        extOrder.orderType = CICXOrder::TYPE_EXTERNAL;
+        extOrder.creationTx = NextICXTestTx();
+        BOOST_REQUIRE(mnview.ICXCreateOrder(extOrder).ok);
+
+        CICXOrderView::CICXMakeOfferImpl extOffer = offer;
+        extOffer.orderTx = extOrder.creationTx;
+        extOffer.creationTx = NextICXTestTx();
+        BOOST_REQUIRE(mnview.ICXMakeOffer(extOffer).ok);
+
+        CICXSubmitEXTHTLCMessage extMsg;
+        extMsg.offerTx = extOffer.creationTx;
+        extMsg.amount = 10 * COIN;  // amount * orderPrice overflows CAmount
+        extMsg.hash = MakeHTLCHash({'o'});
+        extMsg.htlcscriptAddress = "bc1qoverflow";
+        extMsg.ownerPubkey = makerPub;
+        extMsg.timeout = CICXSubmitEXTHTLC::EUNOSPAYA_MINIMUM_TIMEOUT;
+
+        const Res resExt = run(df25Height, extMsg, MakeICXAuthTx(coins, maker, NextICXTestTx()));
+        BOOST_CHECK(!resExt.ok);
+        BOOST_CHECK(resExt.msg.find("overflow") != std::string::npos);
+    }
+
+    // 3. uint32_t timeout overflow & underflow in CICXSubmitEXTHTLCMessage (TYPE_INTERNAL)
+    //    and CICXSubmitDFCHTLCMessage (TYPE_EXTERNAL)
+    {
+        CICXOrderView::CICXOrderImpl intOrder;
+        intOrder.orderType = CICXOrder::TYPE_INTERNAL;
+        intOrder.idToken = btcId;
+        intOrder.ownerAddress = maker;
+        intOrder.receivePubkey = makerPub;
+        intOrder.amountFrom = 10 * COIN;
+        intOrder.amountToFill = 10 * COIN;
+        intOrder.orderPrice = COIN;
+        intOrder.expiry = 100000000;
+        intOrder.creationTx = NextICXTestTx();
+        intOrder.creationHeight = preDf25Height;
+        BOOST_REQUIRE(mnview.ICXCreateOrder(intOrder).ok);
+
+        CICXOrderView::CICXMakeOfferImpl offer;
+        offer.orderTx = intOrder.creationTx;
+        offer.amount = 1 * COIN;
+        offer.takerFee = COIN / 100;
+        offer.ownerAddress = taker;
+        offer.receivePubkey = takerPub;
+        offer.expiry = CICXMakeOffer::EUNOSPAYA_DEFAULT_EXPIRY;
+        offer.creationTx = NextICXTestTx();
+        offer.creationHeight = preDf25Height;
+        BOOST_REQUIRE(mnview.ICXMakeOffer(offer).ok);
+
+        // DFCHTLC already expired at preDf25Height/df25Height (creationHeight=10, timeout=100 -> expiry=110 < 249)
+        CICXOrderView::CICXSubmitDFCHTLCImpl dfcHtlc;
+        dfcHtlc.offerTx = offer.creationTx;
+        dfcHtlc.amount = 1 * COIN;
+        dfcHtlc.hash = MakeHTLCHash({'t'});
+        dfcHtlc.timeout = 100;
+        dfcHtlc.creationTx = NextICXTestTx();
+        dfcHtlc.creationHeight = 10;
+        BOOST_REQUIRE(mnview.ICXSubmitDFCHTLC(dfcHtlc).ok);
+
+        CICXSubmitEXTHTLCMessage extMsg;
+        extMsg.offerTx = offer.creationTx;
+        extMsg.amount = 1 * COIN;
+        extMsg.hash = dfcHtlc.hash;
+        extMsg.htlcscriptAddress = "bc1qtimeout";
+        extMsg.ownerPubkey = takerPub;
+        extMsg.timeout = CICXSubmitEXTHTLC::EUNOSPAYA_MINIMUM_2ND_TIMEOUT;
+
+        // Below DF25Height: subtraction (110 - 249) underflows uint32_t and falsely passes
+        const Res resPreDf25 = run(preDf25Height, extMsg, MakeICXAuthTx(coins, taker, NextICXTestTx()));
+        BOOST_CHECK(resPreDf25.ok);
+
+        // At DF25Height: properly rejected without underflow (on a fresh offer)
+        CICXOrderView::CICXMakeOfferImpl offer2 = offer;
+        offer2.creationTx = NextICXTestTx();
+        offer2.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXMakeOffer(offer2).ok);
+        CICXOrderView::CICXSubmitDFCHTLCImpl dfcHtlc2 = dfcHtlc;
+        dfcHtlc2.offerTx = offer2.creationTx;
+        dfcHtlc2.creationTx = NextICXTestTx();
+        BOOST_REQUIRE(mnview.ICXSubmitDFCHTLC(dfcHtlc2).ok);
+        extMsg.offerTx = offer2.creationTx;
+        const Res resUnderflow = run(df25Height, extMsg, MakeICXAuthTx(coins, taker, NextICXTestTx()));
+        BOOST_CHECK(!resUnderflow.ok);
+        BOOST_CHECK(resUnderflow.msg.find("expiration period of 1st htlc") != std::string::npos);
+
+        // Timeout multiplication overflow: timeout * EUNOSPAYA_BTC_BLOCKS_IN_DFI_BLOCKS overflows uint32_t
+        CICXOrderView::CICXMakeOfferImpl offer3 = offer;
+        offer3.creationTx = NextICXTestTx();
+        offer3.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXMakeOffer(offer3).ok);
+        CICXOrderView::CICXSubmitDFCHTLCImpl dfcHtlc3 = dfcHtlc;
+        dfcHtlc3.offerTx = offer3.creationTx;
+        dfcHtlc3.creationTx = NextICXTestTx();
+        dfcHtlc3.creationHeight = df25Height;
+        dfcHtlc3.timeout = 2000;
+        BOOST_REQUIRE(mnview.ICXSubmitDFCHTLC(dfcHtlc3).ok);
+        extMsg.offerTx = offer3.creationTx;
+        extMsg.timeout = (std::numeric_limits<uint32_t>::max() / CICXSubmitEXTHTLC::EUNOSPAYA_BTC_BLOCKS_IN_DFI_BLOCKS) + 1;
+        const Res resMulOverflow = run(df25Height, extMsg, MakeICXAuthTx(coins, taker, NextICXTestTx()));
+        BOOST_CHECK(!resMulOverflow.ok);
+        BOOST_CHECK(resMulOverflow.msg.find("order will expire before ext htlc expires") != std::string::npos);
+
+        // CICXSubmitDFCHTLCMessage (TYPE_EXTERNAL) underflow when exthtlc is already expired
+        CICXOrderView::CICXOrderImpl extOrder = intOrder;
+        extOrder.orderType = CICXOrder::TYPE_EXTERNAL;
+        extOrder.creationTx = NextICXTestTx();
+        extOrder.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXCreateOrder(extOrder).ok);
+
+        CICXOrderView::CICXMakeOfferImpl extOffer = offer;
+        extOffer.orderTx = extOrder.creationTx;
+        extOffer.creationTx = NextICXTestTx();
+        extOffer.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXMakeOffer(extOffer).ok);
+
+        CICXOrderView::CICXSubmitEXTHTLCImpl extHtlc;
+        extHtlc.offerTx = extOffer.creationTx;
+        extHtlc.amount = 1 * COIN;
+        extHtlc.hash = MakeHTLCHash({'u'});
+        extHtlc.htlcscriptAddress = "bc1qextexpired";
+        extHtlc.ownerPubkey = makerPub;
+        extHtlc.timeout = 10;
+        extHtlc.creationTx = NextICXTestTx();
+        extHtlc.creationHeight = 10;  // expiry = 10 + 10*10 = 110 < df25Height (250)
+        BOOST_REQUIRE(mnview.ICXSubmitEXTHTLC(extHtlc).ok);
+
+        CICXSubmitDFCHTLCMessage dfcMsg;
+        dfcMsg.offerTx = extOffer.creationTx;
+        dfcMsg.amount = 1 * COIN;
+        dfcMsg.hash = extHtlc.hash;
+        dfcMsg.timeout = CICXSubmitDFCHTLC::EUNOSPAYA_MINIMUM_2ND_TIMEOUT;
+        const Res resExtUnderflow = run(df25Height, dfcMsg, MakeICXAuthTx(coins, taker, NextICXTestTx()));
+        BOOST_CHECK(!resExtUnderflow.ok);
+        BOOST_CHECK(resExtUnderflow.msg.find("expiration period of 1st htlc") != std::string::npos);
+    }
+
+    // 4. CICXClaimDFCHTLCMessage amountToFill underflow guard under DF25
+    {
+        CICXOrderView::CICXOrderImpl extOrder;
+        extOrder.orderType = CICXOrder::TYPE_EXTERNAL;
+        extOrder.idToken = btcId;
+        extOrder.ownerAddress = maker;
+        extOrder.receivePubkey = makerPub;
+        extOrder.amountFrom = 1 * COIN / 2;
+        extOrder.amountToFill = 1 * COIN / 2;  // smaller than filled amount (1 COIN)
+        extOrder.orderPrice = COIN;
+        extOrder.expiry = CICXOrder::DEFAULT_EXPIRY;
+        extOrder.creationTx = NextICXTestTx();
+        extOrder.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXCreateOrder(extOrder).ok);
+
+        CICXOrderView::CICXMakeOfferImpl offer;
+        offer.orderTx = extOrder.creationTx;
+        offer.amount = 1 * COIN;
+        offer.takerFee = COIN / 100;
+        offer.ownerAddress = taker;
+        offer.receivePubkey = takerPub;
+        offer.expiry = CICXMakeOffer::EUNOSPAYA_DEFAULT_EXPIRY;
+        offer.creationTx = NextICXTestTx();
+        offer.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXMakeOffer(offer).ok);
+
+        CICXOrderView::CICXSubmitDFCHTLCImpl dfcHtlc;
+        dfcHtlc.offerTx = offer.creationTx;
+        dfcHtlc.amount = 1 * COIN;
+        dfcHtlc.hash = MakeHTLCHash({'c'});
+        dfcHtlc.timeout = CICXSubmitDFCHTLC::EUNOSPAYA_MINIMUM_TIMEOUT;
+        dfcHtlc.creationTx = NextICXTestTx();
+        dfcHtlc.creationHeight = df25Height;
+        BOOST_REQUIRE(mnview.ICXSubmitDFCHTLC(dfcHtlc).ok);
+        const CScript htlcTxidAddr(dfcHtlc.creationTx.begin(), dfcHtlc.creationTx.end());
+        BOOST_REQUIRE(mnview.AddBalance(htlcTxidAddr, {btcId, dfcHtlc.amount}).ok);
+
+        CICXClaimDFCHTLCMessage claimMsg;
+        claimMsg.dfchtlcTx = dfcHtlc.creationTx;
+        claimMsg.seed = {'c'};
+        const Res resClaim = run(df25Height, claimMsg, MakeICXAuthTx(coins, maker, NextICXTestTx()));
+        BOOST_CHECK(!resClaim.ok);
+        BOOST_CHECK(resClaim.msg.find("filled amount exceeds order remaining amount") != std::string::npos);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

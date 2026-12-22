@@ -19,7 +19,11 @@ class CICXOrdersConsensus : public CCustomTxVisitor {
     [[nodiscard]] CAmount CalculateTakerFee(const CAmount amount,
                                             const std::string &txType,
                                             const std::string &txid) const;
+    [[nodiscard]] ResVal<CAmount> SafeCalculateTakerFee(const CAmount amount,
+                                                        const std::string &txType,
+                                                        const std::string &txid) const;
     [[nodiscard]] DCT_ID FindTokenByPartialSymbolName(const std::string &symbol) const;
+    [[nodiscard]] std::optional<DCT_ID> TryFindTokenByPartialSymbolName(const std::string &symbol) const;
 
 public:
     using CCustomTxVisitor::CCustomTxVisitor;
