@@ -712,7 +712,7 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
     if (pindex->nHeight % consensus.blocksCollateralizationRatioCalculation() == 0) {
         bool useNextPrice = false, requireLivePrice = true;
 
-        auto &pool = DfTxTaskPool->pool;
+        TaskPool *taskPool = DfTxTaskPool.get();
 
         struct VaultWithCollateralInfo {
             CVaultId vaultId;
@@ -733,43 +733,47 @@ static void ProcessLoanEvents(const CBlockIndex *pindex, CCustomCSView &cache, c
         const auto markCompleted = [&g] { g.RemoveTask(); };
 
         cache.ForEachVaultCollateral([&](const CVaultId &vaultId, const CBalances &collaterals) {
-            g.AddTask();
-
             CVaultId vaultIdCopy = vaultId;
             CBalances collateralsCopy = collaterals;
 
-            boost::asio::post(
-                pool,
-                [vaultIdCopy, collateralsCopy, &cache, pindex, useNextPrice, requireLivePrice, &lv, &markCompleted] {
-                    auto vaultId = vaultIdCopy;
-                    auto collaterals = collateralsCopy;
+            auto processVault = [vaultIdCopy, collateralsCopy, &cache, pindex, useNextPrice, requireLivePrice, &lv] {
+                auto vaultId = vaultIdCopy;
+                auto collaterals = collateralsCopy;
 
-                    auto vaultAssets = cache.GetVaultAssets(
-                        vaultId, collaterals, pindex->nHeight, pindex->nTime, useNextPrice, requireLivePrice);
+                auto vaultAssets = cache.GetVaultAssets(
+                    vaultId, collaterals, pindex->nHeight, pindex->nTime, useNextPrice, requireLivePrice);
 
-                    if (!vaultAssets) {
-                        markCompleted();
-                        return;
-                    }
+                if (!vaultAssets) {
+                    return;
+                }
 
-                    auto vault = cache.GetVault(vaultId);
-                    assert(vault);
+                auto vault = cache.GetVault(vaultId);
+                assert(vault);
 
-                    auto scheme = cache.GetLoanScheme(vault->schemeId);
-                    assert(scheme);
+                auto scheme = cache.GetLoanScheme(vault->schemeId);
+                assert(scheme);
 
-                    if (scheme->ratio <= vaultAssets.val->ratio()) {
-                        // All good, within ratio, nothing more to do.
-                        markCompleted();
-                        return;
-                    }
+                if (scheme->ratio <= vaultAssets.val->ratio()) {
+                    // All good, within ratio, nothing more to do.
+                    return;
+                }
 
-                    {
-                        std::unique_lock lock{lv.m};
-                        lv.vaults.push_back(VaultWithCollateralInfo{vaultId, collaterals, *vaultAssets, *vault});
-                    }
-                    markCompleted();
-                });
+                {
+                    std::unique_lock lock{lv.m};
+                    lv.vaults.push_back(VaultWithCollateralInfo{vaultId, collaterals, *vaultAssets, *vault});
+                }
+            };
+
+            if (taskPool) {
+                g.AddTask();
+                boost::asio::post(taskPool->pool,
+                                  [processVault = std::move(processVault), &markCompleted] {
+                                      processVault();
+                                      markCompleted();
+                                  });
+            } else {
+                processVault();
+            }
             return true;
         });
 

@@ -974,6 +974,92 @@ BOOST_AUTO_TEST_CASE(process_gov_events_and_token_to_govvar_migration) {
     BOOST_CHECK(mnview.GetUnsetStoredVariables(govHeight).empty());
 }
 
+BOOST_AUTO_TEST_CASE(process_loan_events_null_task_pool_with_collateral_vault) {
+    LOCK(cs_main);
+    BOOST_REQUIRE(!DfTxTaskPool);
+
+    CCustomCSView mnview(*pcustomcsview);
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF11FortCanningHeight = 100;
+    consensus.DF25Height = 1000;
+    mnview.SetLastHeight(consensus.DF24Height);
+
+    const DCT_ID dfiId{0};
+    const DCT_ID dusdId = CreateValToken(mnview, "DUSD", /*isDAT=*/true, /*isLoan=*/true);
+
+    const int64_t t0 = 1700050000;
+    CFixedIntervalPrice fipDfi;
+    fipDfi.priceFeedId = {"DFI", "USD"};
+    fipDfi.priceRecord[0] = COIN;
+    fipDfi.priceRecord[1] = COIN;
+    fipDfi.timestamp = t0;
+    BOOST_REQUIRE(mnview.SetFixedIntervalPrice(fipDfi).ok);
+
+    CFixedIntervalPrice fipDusd;
+    fipDusd.priceFeedId = {"DUSD", "USD"};
+    fipDusd.priceRecord[0] = COIN;
+    fipDusd.priceRecord[1] = COIN;
+    fipDusd.timestamp = t0;
+    BOOST_REQUIRE(mnview.SetFixedIntervalPrice(fipDusd).ok);
+
+    {
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dfiId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DFI", "USD"});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dfiId.v, TokenKeys::LoanCollateralEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dfiId.v, TokenKeys::LoanCollateralFactor}, COIN);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::FixedIntervalPriceId},
+                        CTokenCurrencyPair{"DUSD", "USD"});
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingEnabled}, true);
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, dusdId.v, TokenKeys::LoanMintingInterest}, COIN);
+        BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+    }
+
+    CLoanSchemeMessage defaultScheme;
+    defaultScheme.identifier = "MIN150";
+    defaultScheme.ratio = 150;
+    defaultScheme.rate = 5 * COIN;
+    defaultScheme.updateHeight = 0;
+    BOOST_REQUIRE(mnview.StoreLoanScheme(defaultScheme).ok);
+    BOOST_REQUIRE(mnview.StoreDefaultLoanScheme("MIN150").ok);
+
+    const uint32_t ratioStep = consensus.blocksCollateralizationRatioCalculation();
+    const uint32_t liqHeight = ((static_cast<uint32_t>(consensus.DF25Height) / ratioStep) + 1) * ratioStep;
+
+    // Undercollateralized vault: 100 DFI vs 90 DUSD -> 111% < 150%
+    const CVaultId vaultId = NextValTestTx();
+    CVaultData vault;
+    vault.ownerAddress = MakeOwnerScript(0x62);
+    vault.schemeId = "MIN150";
+    vault.isUnderLiquidation = false;
+    BOOST_REQUIRE(mnview.StoreVault(vaultId, vault).ok);
+    BOOST_REQUIRE(mnview.AddVaultCollateral(vaultId, {dfiId, 100 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddLoanToken(vaultId, {dusdId, 90 * COIN}).ok);
+    BOOST_REQUIRE(mnview.AddMintedTokens(dusdId, 90 * COIN).ok);
+    BOOST_REQUIRE(mnview.IncreaseInterest(liqHeight - 10, vaultId, "MIN150", dusdId, COIN, 90 * COIN).ok);
+
+    // Must complete synchronously without TaskGroup underflow, hang, or null DfTxTaskPool dereference
+    CBlock block;
+    CBlockIndex idx;
+    uint256 bhash = NextValTestTx();
+    idx.phashBlock = &bhash;
+    idx.nHeight = static_cast<int>(liqHeight);
+    idx.nTime = t0 + 10;
+    const CreationTxs creationTxs;
+    BlockContext blockCtx{liqHeight, static_cast<uint64_t>(idx.nTime), consensus, &mnview, /*enabled=*/false};
+    ProcessDeFiEvent(block, &idx, coins, creationTxs, blockCtx);
+
+    auto liqVault = mnview.GetVault(vaultId);
+    BOOST_REQUIRE(liqVault.has_value());
+    BOOST_CHECK(liqVault->isUnderLiquidation);
+
+    auto auction = mnview.GetAuction(vaultId, liqHeight);
+    BOOST_REQUIRE(auction.has_value());
+    BOOST_CHECK_GE(auction->batchCount, 1u);
+}
+
 BOOST_AUTO_TEST_CASE(process_loan_events_schemes_liquidation_and_auctions) {
     LOCK(cs_main);
     ScopedTaskPool taskPool;
