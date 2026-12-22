@@ -31,6 +31,58 @@ static CAmount GetDFIperBTC(const CPoolPair &BTCDFIPoolPair) {
     return DivideAmounts(BTCDFIPoolPair.reserveB, BTCDFIPoolPair.reserveA);
 }
 
+static ResVal<CAmount> SafeGetDFIperBTC(const CPoolPair &BTCDFIPoolPair) {
+    if (BTCDFIPoolPair.idTokenA == DCT_ID({0})) {
+        return SafeDivideAmounts(BTCDFIPoolPair.reserveA, BTCDFIPoolPair.reserveB);
+    }
+    return SafeDivideAmounts(BTCDFIPoolPair.reserveB, BTCDFIPoolPair.reserveA);
+}
+
+ResVal<CAmount> CICXOrdersConsensus::SafeCalculateTakerFee(const CAmount amount,
+                                                           const std::string &txType,
+                                                           const std::string &txid) const {
+    auto &mnview = blockCtx.GetView();
+    if (amount < 0) {
+        return Res::Err("taker fee base amount cannot be negative");
+    }
+    const auto feePerBTC = mnview.ICXGetTakerFeePerBTC();
+    if (feePerBTC < 0) {
+        return Res::Err("taker fee per BTC cannot be negative");
+    }
+    auto tokenBTC = mnview.GetToken(CICXOrder::TOKEN_BTC);
+    if (!tokenBTC) {
+        return Res::Err("BTC token not found");
+    }
+    auto pair = mnview.GetPoolPair(tokenBTC->first, DCT_ID{0});
+    if (!pair) {
+        return Res::Err("BTC-DFI pool pair not found");
+    }
+    auto dfiPerBTC = SafeGetDFIperBTC(pair->second);
+    if (!dfiPerBTC) {
+        return dfiPerBTC;
+    }
+    auto feeInBTC = SafeMultiplyAmounts(amount, feePerBTC);
+    if (!feeInBTC) {
+        return feeInBTC;
+    }
+    auto takerFee = SafeMultiplyAmounts(*feeInBTC.val, *dfiPerBTC.val);
+    if (!takerFee) {
+        return takerFee;
+    }
+    if (LogAcceptCategory(BCLog::ICXBUG)) {
+        UniValue result(UniValue::VOBJ);
+        result.pushKV("calc_type", txType);
+        result.pushKV("calc_tx", txid);
+        result.pushKV("calc_start_amount", GetDecimalString(amount));
+        result.pushKV("calc_fee_per_btc", GetDecimalString(feePerBTC));
+        result.pushKV("calc_pool_dfi_per_btc", GetDecimalString(*dfiPerBTC.val));
+        result.pushKV("calc_taker_fee_in_btc", GetDecimalString(*feeInBTC.val));
+        result.pushKV("calc_taker_fee_in_dfi", GetDecimalString(*takerFee.val));
+        LogPrint(BCLog::ICXBUG, "ICXCalc: %s\n", result.write(0));
+    }
+    return takerFee;
+}
+
 CAmount CICXOrdersConsensus::CalculateTakerFee(const CAmount amount,
                                                const std::string &txType,
                                                const std::string &txid) const {
@@ -69,6 +121,24 @@ DCT_ID CICXOrdersConsensus::FindTokenByPartialSymbolName(const std::string &symb
         },
         DCT_ID{1});
     assert(res.v != 0);
+    return res;
+}
+
+std::optional<DCT_ID> CICXOrdersConsensus::TryFindTokenByPartialSymbolName(const std::string &symbol) const {
+    DCT_ID res{0};
+    auto &mnview = blockCtx.GetView();
+    mnview.ForEachToken(
+        [&](DCT_ID id, CTokenImplementation token) {
+            if (token.symbol.find(symbol) == 0) {
+                res = id;
+                return false;
+            }
+            return true;
+        },
+        DCT_ID{1});
+    if (res.v == 0) {
+        return std::nullopt;
+    }
     return res;
 }
 
@@ -153,18 +223,39 @@ Res CICXOrdersConsensus::operator()(const CICXMakeOfferMessage &obj) const {
 
     CScript txidAddr(makeoffer.creationTx.begin(), makeoffer.creationTx.end());
 
+    const bool df25 = Consensus::IsDF25Active(height, consensus);
     if (order->orderType == CICXOrder::TYPE_INTERNAL) {
         // calculating takerFee
-        makeoffer.takerFee = CalculateTakerFee(makeoffer.amount, "CICXMakeOfferMessage", tx.GetHash().ToString());
+        if (df25) {
+            auto safeFee = SafeCalculateTakerFee(makeoffer.amount, "CICXMakeOfferMessage", tx.GetHash().ToString());
+            if (!safeFee) {
+                return safeFee;
+            }
+            makeoffer.takerFee = *safeFee.val;
+        } else {
+            makeoffer.takerFee = CalculateTakerFee(makeoffer.amount, "CICXMakeOfferMessage", tx.GetHash().ToString());
+        }
     } else if (order->orderType == CICXOrder::TYPE_EXTERNAL) {
         if (!makeoffer.receivePubkey.IsFullyValid()) {
             return Res::Err("receivePubkey must be valid pubkey");
         }
 
         // calculating takerFee
-        CAmount BTCAmount(static_cast<CAmount>(
-            (arith_uint256(makeoffer.amount) * arith_uint256(COIN) / arith_uint256(order->orderPrice)).GetLow64()));
-        makeoffer.takerFee = CalculateTakerFee(BTCAmount, "CICXMakeOfferMessage", tx.GetHash().ToString());
+        if (df25) {
+            auto safeBTCAmount = SafeDivideAmounts(makeoffer.amount, order->orderPrice);
+            if (!safeBTCAmount) {
+                return safeBTCAmount;
+            }
+            auto safeFee = SafeCalculateTakerFee(*safeBTCAmount.val, "CICXMakeOfferMessage", tx.GetHash().ToString());
+            if (!safeFee) {
+                return safeFee;
+            }
+            makeoffer.takerFee = *safeFee.val;
+        } else {
+            CAmount BTCAmount(static_cast<CAmount>(
+                (arith_uint256(makeoffer.amount) * arith_uint256(COIN) / arith_uint256(order->orderPrice)).GetLow64()));
+            makeoffer.takerFee = CalculateTakerFee(BTCAmount, "CICXMakeOfferMessage", tx.GetHash().ToString());
+        }
     }
 
     // locking takerFee in offer txidaddr
@@ -206,7 +297,13 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitDFCHTLCMessage &obj) const {
         return Res::Err("order with creation tx %s does not exists!", offer->orderTx.GetHex());
     }
 
-    if (order->creationHeight + order->expiry < height + submitdfchtlc.timeout) {
+    const bool df25 = Consensus::IsDF25Active(height, consensus);
+    if (df25) {
+        if (static_cast<uint64_t>(order->creationHeight) + order->expiry <
+            static_cast<uint64_t>(height) + submitdfchtlc.timeout) {
+            return Res::Err("order will expire before dfc htlc expires!");
+        }
+    } else if (order->creationHeight + order->expiry < height + submitdfchtlc.timeout) {
         return Res::Err("order will expire before dfc htlc expires!");
     }
     if (mnview.HasICXSubmitDFCHTLCOpen(submitdfchtlc.offerTx)) {
@@ -238,7 +335,16 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitDFCHTLCMessage &obj) const {
 
         CScript offerTxidAddr(offer->creationTx.begin(), offer->creationTx.end());
 
-        auto calcAmount = MultiplyAmounts(submitdfchtlc.amount, order->orderPrice);
+        CAmount calcAmount;
+        if (df25) {
+            auto safeCalcAmount = SafeMultiplyAmounts(submitdfchtlc.amount, order->orderPrice);
+            if (!safeCalcAmount) {
+                return safeCalcAmount;
+            }
+            calcAmount = *safeCalcAmount.val;
+        } else {
+            calcAmount = MultiplyAmounts(submitdfchtlc.amount, order->orderPrice);
+        }
         if (calcAmount > offer->amount) {
             return Res::Err("amount must be lower or equal the offer one");
         }
@@ -247,12 +353,29 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitDFCHTLCMessage &obj) const {
         // EunosPaya: calculating adjusted takerFee only if amount in htlc different than in offer
         if (static_cast<int>(height) >= consensus.DF10EunosPayaHeight) {
             if (calcAmount < offer->amount) {
-                auto BTCAmount = MultiplyAmounts(submitdfchtlc.amount, order->orderPrice);
-                takerFee = (arith_uint256(BTCAmount) * offer->takerFee / offer->amount).GetLow64();
+                if (df25) {
+                    auto safeTakerFee = SafeMultiplyDivideAmounts(calcAmount, offer->takerFee, offer->amount);
+                    if (!safeTakerFee) {
+                        return safeTakerFee;
+                    }
+                    takerFee = *safeTakerFee.val;
+                } else {
+                    auto BTCAmount = MultiplyAmounts(submitdfchtlc.amount, order->orderPrice);
+                    takerFee = (arith_uint256(BTCAmount) * offer->takerFee / offer->amount).GetLow64();
+                }
             }
         } else {
-            auto BTCAmount = MultiplyAmounts(submitdfchtlc.amount, order->orderPrice);
-            takerFee = CalculateTakerFee(BTCAmount, "CICXSubmitDFCHTLCMessage", tx.GetHash().ToString());
+            if (df25) {
+                auto safeFee =
+                    SafeCalculateTakerFee(calcAmount, "CICXSubmitDFCHTLCMessage", tx.GetHash().ToString());
+                if (!safeFee) {
+                    return safeFee;
+                }
+                takerFee = *safeFee.val;
+            } else {
+                auto BTCAmount = MultiplyAmounts(submitdfchtlc.amount, order->orderPrice);
+                takerFee = CalculateTakerFee(BTCAmount, "CICXSubmitDFCHTLCMessage", tx.GetHash().ToString());
+            }
         }
 
         // refund the rest of locked takerFee if there is difference
@@ -296,7 +419,16 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitDFCHTLCMessage &obj) const {
                             submitdfchtlc.offerTx.GetHex());
         }
 
-        auto calcAmount = MultiplyAmounts(exthtlc->amount, order->orderPrice);
+        CAmount calcAmount;
+        if (df25) {
+            auto safeCalcAmount = SafeMultiplyAmounts(exthtlc->amount, order->orderPrice);
+            if (!safeCalcAmount) {
+                return safeCalcAmount;
+            }
+            calcAmount = *safeCalcAmount.val;
+        } else {
+            calcAmount = MultiplyAmounts(exthtlc->amount, order->orderPrice);
+        }
         if (submitdfchtlc.amount != calcAmount) {
             return Res::Err("amount must be equal to calculated exthtlc amount");
         }
@@ -319,7 +451,13 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitDFCHTLCMessage &obj) const {
         if (submitdfchtlc.timeout < timeout) {
             return Res::Err("timeout must be greater than %d", timeout - 1);
         }
-        if (submitdfchtlc.timeout >= (exthtlc->creationHeight + (exthtlc->timeout * btcBlocksInDfi)) - height) {
+        if (df25) {
+            const uint64_t expiry = static_cast<uint64_t>(exthtlc->creationHeight) +
+                                    static_cast<uint64_t>(exthtlc->timeout) * btcBlocksInDfi;
+            if (expiry <= height || static_cast<uint64_t>(submitdfchtlc.timeout) >= expiry - height) {
+                return Res::Err("timeout must be less than expiration period of 1st htlc in DFI blocks");
+            }
+        } else if (submitdfchtlc.timeout >= (exthtlc->creationHeight + (exthtlc->timeout * btcBlocksInDfi)) - height) {
             return Res::Err("timeout must be less than expiration period of 1st htlc in DFI blocks");
         }
     }
@@ -363,8 +501,15 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitEXTHTLCMessage &obj) const {
         return Res::Err("order with creation tx %s does not exists!", offer->orderTx.GetHex());
     }
 
-    if (order->creationHeight + order->expiry <
-        height + (submitexthtlc.timeout * CICXSubmitEXTHTLC::BTC_BLOCKS_IN_DFI_BLOCKS)) {
+    const bool df25 = Consensus::IsDF25Active(height, consensus);
+    if (df25) {
+        if (static_cast<uint64_t>(order->creationHeight) + order->expiry <
+            static_cast<uint64_t>(height) +
+                static_cast<uint64_t>(submitexthtlc.timeout) * CICXSubmitEXTHTLC::BTC_BLOCKS_IN_DFI_BLOCKS) {
+            return Res::Err("order will expire before ext htlc expires!");
+        }
+    } else if (order->creationHeight + order->expiry <
+               height + (submitexthtlc.timeout * CICXSubmitEXTHTLC::BTC_BLOCKS_IN_DFI_BLOCKS)) {
         return Res::Err("order will expire before ext htlc expires!");
     }
 
@@ -383,7 +528,16 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitEXTHTLCMessage &obj) const {
                             submitexthtlc.offerTx.GetHex());
         }
 
-        auto calcAmount = MultiplyAmounts(dfchtlc->amount, order->orderPrice);
+        CAmount calcAmount;
+        if (df25) {
+            auto safeCalcAmount = SafeMultiplyAmounts(dfchtlc->amount, order->orderPrice);
+            if (!safeCalcAmount) {
+                return safeCalcAmount;
+            }
+            calcAmount = *safeCalcAmount.val;
+        } else {
+            calcAmount = MultiplyAmounts(dfchtlc->amount, order->orderPrice);
+        }
         if (submitexthtlc.amount != calcAmount) {
             return Res::Err("amount must be equal to calculated dfchtlc amount");
         }
@@ -403,7 +557,12 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitEXTHTLCMessage &obj) const {
         if (submitexthtlc.timeout < timeout) {
             return Res::Err("timeout must be greater than %d", timeout - 1);
         }
-        if (submitexthtlc.timeout * btcBlocksInDfi >= (dfchtlc->creationHeight + dfchtlc->timeout) - height) {
+        if (df25) {
+            const uint64_t expiry = static_cast<uint64_t>(dfchtlc->creationHeight) + dfchtlc->timeout;
+            if (expiry <= height || static_cast<uint64_t>(submitexthtlc.timeout) * btcBlocksInDfi >= expiry - height) {
+                return Res::Err("timeout must be less than expiration period of 1st htlc in DFC blocks");
+            }
+        } else if (submitexthtlc.timeout * btcBlocksInDfi >= (dfchtlc->creationHeight + dfchtlc->timeout) - height) {
             return Res::Err("timeout must be less than expiration period of 1st htlc in DFC blocks");
         }
 
@@ -428,7 +587,16 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitEXTHTLCMessage &obj) const {
 
         CScript offerTxidAddr(offer->creationTx.begin(), offer->creationTx.end());
 
-        auto calcAmount = MultiplyAmounts(submitexthtlc.amount, order->orderPrice);
+        CAmount calcAmount;
+        if (df25) {
+            auto safeCalcAmount = SafeMultiplyAmounts(submitexthtlc.amount, order->orderPrice);
+            if (!safeCalcAmount) {
+                return safeCalcAmount;
+            }
+            calcAmount = *safeCalcAmount.val;
+        } else {
+            calcAmount = MultiplyAmounts(submitexthtlc.amount, order->orderPrice);
+        }
         if (calcAmount > offer->amount) {
             return Res::Err("amount must be lower or equal the offer one");
         }
@@ -437,11 +605,36 @@ Res CICXOrdersConsensus::operator()(const CICXSubmitEXTHTLCMessage &obj) const {
         // EunosPaya: calculating adjusted takerFee only if amount in htlc different than in offer
         if (static_cast<int>(height) >= consensus.DF10EunosPayaHeight) {
             if (calcAmount < offer->amount) {
-                auto BTCAmount = DivideAmounts(offer->amount, order->orderPrice);
-                takerFee = (arith_uint256(submitexthtlc.amount) * offer->takerFee / BTCAmount).GetLow64();
+                if (df25) {
+                    auto safeBTCAmount = SafeDivideAmounts(offer->amount, order->orderPrice);
+                    if (!safeBTCAmount) {
+                        return safeBTCAmount;
+                    }
+                    if (*safeBTCAmount.val == 0) {
+                        return Res::Err("calculated BTC amount is zero");
+                    }
+                    auto safeTakerFee =
+                        SafeMultiplyDivideAmounts(submitexthtlc.amount, offer->takerFee, *safeBTCAmount.val);
+                    if (!safeTakerFee) {
+                        return safeTakerFee;
+                    }
+                    takerFee = *safeTakerFee.val;
+                } else {
+                    auto BTCAmount = DivideAmounts(offer->amount, order->orderPrice);
+                    takerFee = (arith_uint256(submitexthtlc.amount) * offer->takerFee / BTCAmount).GetLow64();
+                }
             }
         } else {
-            takerFee = CalculateTakerFee(submitexthtlc.amount, "CICXSubmitEXTHTLCMessage", tx.GetHash().ToString());
+            if (df25) {
+                auto safeFee =
+                    SafeCalculateTakerFee(submitexthtlc.amount, "CICXSubmitEXTHTLCMessage", tx.GetHash().ToString());
+                if (!safeFee) {
+                    return safeFee;
+                }
+                takerFee = *safeFee.val;
+            } else {
+                takerFee = CalculateTakerFee(submitexthtlc.amount, "CICXSubmitEXTHTLCMessage", tx.GetHash().ToString());
+            }
         }
 
         // refund the rest of locked takerFee if there is difference
@@ -556,7 +749,17 @@ Res CICXOrdersConsensus::operator()(const CICXClaimDFCHTLCMessage &obj) const {
     }
 
     // maker bonus only on fair dBTC/BTC (1:1) trades for now
-    DCT_ID BTC = FindTokenByPartialSymbolName(CICXOrder::TOKEN_BTC);
+    const bool df25 = Consensus::IsDF25Active(height, consensus);
+    DCT_ID BTC;
+    if (df25) {
+        auto maybeBTC = TryFindTokenByPartialSymbolName(CICXOrder::TOKEN_BTC);
+        if (!maybeBTC) {
+            return Res::Err("BTC token not found");
+        }
+        BTC = *maybeBTC;
+    } else {
+        BTC = FindTokenByPartialSymbolName(CICXOrder::TOKEN_BTC);
+    }
     if (order->idToken == BTC && order->orderPrice == COIN) {
         // Check if ICX should work with bug for makerBonus to maintain complatibility with past netwrok behavior
         auto ICXBugPath = [&](uint32_t height) {
@@ -609,7 +812,18 @@ Res CICXOrdersConsensus::operator()(const CICXClaimDFCHTLCMessage &obj) const {
     if (order->orderType == CICXOrder::TYPE_INTERNAL) {
         order->amountToFill -= dfchtlc->amount;
     } else if (order->orderType == CICXOrder::TYPE_EXTERNAL) {
-        order->amountToFill -= DivideAmounts(dfchtlc->amount, order->orderPrice);
+        if (df25) {
+            auto safeFilled = SafeDivideAmounts(dfchtlc->amount, order->orderPrice);
+            if (!safeFilled) {
+                return safeFilled;
+            }
+            if (*safeFilled.val > order->amountToFill) {
+                return Res::Err("filled amount exceeds order remaining amount");
+            }
+            order->amountToFill -= *safeFilled.val;
+        } else {
+            order->amountToFill -= DivideAmounts(dfchtlc->amount, order->orderPrice);
+        }
     }
 
     // Order fulfilled, close order.
