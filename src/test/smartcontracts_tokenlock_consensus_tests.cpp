@@ -276,6 +276,33 @@ BOOST_AUTO_TEST_CASE(tokenlock_release_validation_partial_full_and_df25) {
         auto res = CTokenLockConsensus{blockCtx, txCtx}(msg);
         BOOST_CHECK(!res.ok);
     }
+
+    // 8. DF25 guard: negative releasePart rejected at DF25Height without mutating ratio/balances; allowed pre-DF25
+    {
+        auto attrs = mnview.GetAttributes();
+        attrs->SetValue(ratioKey, COIN);
+        mnview.SetVariable(*attrs);
+
+        for (const CAmount negRelease : {CAmount{-1}, CAmount{-COIN / 4}}) {
+            BlockContext postBlockCtx{static_cast<uint32_t>(consensus.DF25Height), 10000, consensus, &mnview};
+            TransactionContext postTxCtx{coins, fndTx, postBlockCtx, 3};
+            CReleaseLockMessage msg{negRelease};
+            auto res = CTokenLockConsensus{postBlockCtx, postTxCtx}(msg);
+            BOOST_CHECK(!res.ok);
+            BOOST_CHECK(res.msg.find("release ratio cannot be negative") != std::string::npos);
+            BOOST_CHECK_EQUAL(mnview.GetAttributes()->GetValue(ratioKey, CAmount{}), COIN);
+        }
+
+        // Pre-DF25 (DF25Height - 1): negative releasePart is not rejected by the new DF25 check.
+        {
+            CCustomCSView preView(mnview);
+            BlockContext preBlockCtx{static_cast<uint32_t>(consensus.DF25Height - 1), 10000, consensus, &preView};
+            TransactionContext preTxCtx{coins, fndTx, preBlockCtx, 3};
+            CReleaseLockMessage msg{-COIN / 4};
+            auto res = CTokenLockConsensus{preBlockCtx, preTxCtx}(msg);
+            BOOST_CHECK(res.msg.find("release ratio cannot be negative") == std::string::npos);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
