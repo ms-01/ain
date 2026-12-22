@@ -1291,11 +1291,30 @@ Res CCustomCSView::PopulateLoansData(CVaultAssets &result,
             return Res::Err("Trying to read loans in the past");
         }
 
-        auto totalAmount = loanTokenAmount + TotalInterest(*rate, height);
-        if (totalAmount < 0) {
-            totalAmount = 0;
-        }
+        const auto totalInterest = TotalInterest(*rate, height);
         const bool useSafeMath = Consensus::IsDF25Active(height, Params().GetConsensus());
+        CAmount totalAmount = 0;
+        if (useSafeMath) {
+            if (totalInterest >= 0) {
+                const auto sumRes = SafeAdd(loanTokenAmount, totalInterest);
+                if (!sumRes) {
+                    return Res::Err("Loan amount and interest overflow for token (%s): %s", token->symbol, sumRes.msg);
+                }
+                totalAmount = *sumRes;
+            } else {
+                const uint64_t negInterest = static_cast<uint64_t>(-(totalInterest + 1)) + 1;
+                if (loanTokenAmount <= 0 || static_cast<uint64_t>(loanTokenAmount) <= negInterest) {
+                    totalAmount = 0;
+                } else {
+                    totalAmount = static_cast<CAmount>(static_cast<uint64_t>(loanTokenAmount) - negInterest);
+                }
+            }
+        } else {
+            totalAmount = loanTokenAmount + totalInterest;
+            if (totalAmount < 0) {
+                totalAmount = 0;
+            }
+        }
         const auto amountInCurrency =
             GetAmountInCurrency(totalAmount, token->fixedIntervalPriceId, useNextPrice, requireLivePrice, useSafeMath);
         if (!amountInCurrency) {
