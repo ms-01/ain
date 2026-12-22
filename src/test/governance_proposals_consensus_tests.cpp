@@ -852,6 +852,35 @@ BOOST_AUTO_TEST_CASE(proposals_create_validation_and_success_paths) {
         BOOST_CHECK_MESSAGE(resEmg.ok, resEmg.msg);
         BOOST_CHECK(mnview.GetProposal(emgId).has_value());
     }
+
+    // 8. DF25 guard: negative CFP amount rejected at/above DF25Height before fee check; legacy behavior pre-DF25
+    {
+        auto df25Consensus = consensus;
+        df25Consensus.DF25Height = static_cast<int>(height);
+
+        for (const CAmount negAmount : {CAmount{-1}, CAmount{-100 * COIN}}) {
+            auto msg = makeValidCFP();
+            msg.nAmount = negAmount;
+
+            // Even with a matching legacy fee tx, post-DF25 must reject before CheckProposalTx/MultiplyAmounts.
+            const CAmount legacyFee = GetProposalCreationFee(height, mnview, msg);
+            auto postTx = MakeGPAuthTx(coins, proposer, NextGPTestTx(), legacyFee);
+            BlockContext postBlockCtx{height, 10000, df25Consensus, &mnview};
+            TransactionContext postTxCtx{coins, postTx, postBlockCtx, 1};
+            auto postRes = CProposalsConsensus{postBlockCtx, postTxCtx}(msg);
+            BOOST_CHECK(!postRes.ok);
+            BOOST_CHECK(postRes.msg.find("proposal amount cannot be negative") != std::string::npos);
+            BOOST_CHECK(!mnview.GetProposal(postTx.GetHash()).has_value());
+
+            // Pre-DF25 (DF25Height - 1): negative amount is not rejected by the new DF25 check.
+            auto preTx = MakeGPAuthTx(coins, proposer, NextGPTestTx(), legacyFee);
+            BlockContext preBlockCtx{height - 1, 10000, df25Consensus, &mnview};
+            TransactionContext preTxCtx{coins, preTx, preBlockCtx, 1};
+            auto preRes = CProposalsConsensus{preBlockCtx, preTxCtx}(msg);
+            BOOST_CHECK_MESSAGE(preRes.ok, preRes.msg);
+            BOOST_CHECK(mnview.GetProposal(preTx.GetHash()).has_value());
+        }
+    }
 }
 
 // =============================================================================

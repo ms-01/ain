@@ -14,8 +14,12 @@ Res CTokenLockConsensus::operator()(const CReleaseLockMessage &obj) const {
     if (!HasFoundationAuth()) {
         return Res::Err("tx not from foundation member");
     }
+    const bool isDF25 = Consensus::IsDF25Active(blockCtx.GetHeight(), blockCtx.GetConsensus());
     if (obj.releasePart == 0) {
         return Res::Err("release ratio can not be 0");
+    }
+    if (isDF25 && obj.releasePart < 0) {
+        return Res::Err("release ratio cannot be negative");
     }
     const auto &tx = txCtx.GetTransaction();
     auto &mnview = blockCtx.GetView();
@@ -51,7 +55,6 @@ Res CTokenLockConsensus::operator()(const CReleaseLockMessage &obj) const {
     const auto contractAddressValue = blockCtx.GetConsensus().smartContracts.at(SMART_CONTRACT_TOKENLOCK);
     std::vector<CTokenLockUserKey> todelete{};
 
-    const bool isDF25 = Consensus::IsDF25Active(blockCtx.GetHeight(), blockCtx.GetConsensus());
     Res loopRes = Res::Ok();
     CBalances totalReleasedFunds;
     mnview.ForEachTokenLockUserValues([&](const auto &key, const auto &value) {

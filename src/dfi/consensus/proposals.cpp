@@ -63,6 +63,10 @@ Res CProposalsConsensus::operator()(const CCreateProposalMessage &obj) const {
             return Res::Err("unsupported proposal type");
     }
 
+    if (Consensus::IsDF25Active(txCtx.GetHeight(), blockCtx.GetConsensus()) && obj.nAmount < 0) {
+        return Res::Err("proposal amount cannot be negative");
+    }
+
     res = CheckProposalTx(obj);
     if (!res) {
         return res;
