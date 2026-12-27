@@ -33,6 +33,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -356,6 +357,123 @@ BOOST_AUTO_TEST_CASE(collect_auction_batches_splits_proportionally) {
         BOOST_CHECK_EQUAL(sumDfi, 7500 * COIN);
         BOOST_CHECK_EQUAL(sumUsdt, 10000 * COIN);
         BOOST_CHECK_EQUAL(sumLoan, 15000 * COIN);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(collect_auction_batches_remainder_distribution) {
+    const DCT_ID dfi{0};
+    const DCT_ID usdt{1};
+    const DCT_ID dusd{2};
+    const DCT_ID tsla{3};
+
+    // Case 1: rem < eligible.size() (3 equal loans, remainder = 2 -> +1 to first 2 batches)
+    {
+        CVaultAssets assets;
+        assets.totalCollaterals = 3000 * COIN;
+        assets.collaterals = {{dfi, 3000 * COIN}};
+        assets.totalLoans = 3000 * COIN;
+        assets.loans = {{dusd, 1000 * COIN}, {usdt, 1000 * COIN}, {tsla, 1000 * COIN}};
+
+        const TAmounts coll{{dfi, 500}};
+        const TAmounts loan{{dusd, 1000 * COIN}, {usdt, 1000 * COIN}, {tsla, 1000 * COIN}};
+        auto batches = CollectAuctionBatches(assets, coll, loan);
+        BOOST_REQUIRE_EQUAL(batches.size(), 3u);
+        BOOST_CHECK_EQUAL(batches[0].collaterals.balances.at(dfi), 167);
+        BOOST_CHECK_EQUAL(batches[1].collaterals.balances.at(dfi), 167);
+        BOOST_CHECK_EQUAL(batches[2].collaterals.balances.at(dfi), 166);
+    }
+
+    // Case 2: rem >= eligible.size() (3 equal loans, remainder = 3005 -> +1002, +1002, +1001)
+    {
+        CVaultAssets assets;
+        assets.totalCollaterals = 3000 * COIN;
+        assets.collaterals = {{dfi, 3000 * COIN}};
+        assets.totalLoans = 3000 * COIN;
+        assets.loans = {{dusd, 1000 * COIN}, {usdt, 1000 * COIN}, {tsla, 1000 * COIN}};
+
+        const CAmount totalColl = 3000 * COIN + 5;
+        const TAmounts coll{{dfi, totalColl}};
+        const TAmounts loan{{dusd, 1000 * COIN}, {usdt, 1000 * COIN}, {tsla, 1000 * COIN}};
+        auto batches = CollectAuctionBatches(assets, coll, loan);
+        BOOST_REQUIRE_EQUAL(batches.size(), 3u);
+        BOOST_CHECK_EQUAL(batches[0].collaterals.balances.at(dfi), 1000 * COIN + 2);
+        BOOST_CHECK_EQUAL(batches[1].collaterals.balances.at(dfi), 1000 * COIN + 2);
+        BOOST_CHECK_EQUAL(batches[2].collaterals.balances.at(dfi), 1000 * COIN + 1);
+    }
+
+    // Case 3: eligible.empty() (all initial collValues truncate to 0 -> full remainder to batches[0])
+    {
+        CVaultAssets assets;
+        assets.totalCollaterals = 3000 * COIN;
+        assets.collaterals = {{dfi, 3000 * COIN}};
+        assets.totalLoans = 3000 * COIN;
+        assets.loans = {{dusd, 1000 * COIN}, {usdt, 1000 * COIN}, {tsla, 1000 * COIN}};
+
+        const TAmounts coll{{dfi, 2}};
+        const TAmounts loan{{dusd, 1000 * COIN}, {usdt, 1000 * COIN}, {tsla, 1000 * COIN}};
+        auto batches = CollectAuctionBatches(assets, coll, loan);
+        BOOST_REQUIRE_EQUAL(batches.size(), 3u);
+        BOOST_CHECK_EQUAL(batches[0].collaterals.balances.at(dfi), 2);
+        BOOST_CHECK_EQUAL(batches[1].collaterals.balances.count(dfi), 0u);
+        BOOST_CHECK_EQUAL(batches[2].collaterals.balances.count(dfi), 0u);
+    }
+
+    // Case 4: Mixed eligible and non-eligible batches (remainder goes only to eligible batches)
+    {
+        CVaultAssets assets;
+        assets.totalCollaterals = 3000 * COIN;
+        assets.collaterals = {{usdt, 3000 * COIN}};
+        assets.totalLoans = 3000 * COIN;
+        assets.loans = {{dusd, 1 * COIN}, {tsla, 2999 * COIN}};
+
+        const TAmounts coll{{usdt, 1000}};
+        const TAmounts loan{{dusd, 1 * COIN}, {tsla, 2999 * COIN}};
+        auto batches = CollectAuctionBatches(assets, coll, loan);
+        BOOST_REQUIRE_EQUAL(batches.size(), 2u);
+        BOOST_CHECK_EQUAL(batches[0].collaterals.balances.count(usdt), 0u);
+        BOOST_CHECK_EQUAL(batches[1].collaterals.balances.at(usdt), 1000);
+    }
+
+    // Case 5: Empty loans (batches.empty() defensive guard)
+    {
+        CVaultAssets assets;
+        assets.totalCollaterals = 1000 * COIN;
+        assets.collaterals = {{dfi, 1000 * COIN}};
+        assets.totalLoans = 0;
+        assets.loans = {};
+
+        const TAmounts coll{{dfi, 1000}};
+        const TAmounts loan{};
+        auto batches = CollectAuctionBatches(assets, coll, loan);
+        BOOST_CHECK(batches.empty());
+    }
+
+    // Case 6: Large multi-loan collateral (7,500,000 DFI, 3 equal loans -> 12 batches, 30,000,000 sat remainder)
+    // Must conserve exactly, distribute uniformly, and finish well under 10 ms.
+    {
+        CVaultAssets assets;
+        assets.totalCollaterals = 120000 * COIN;
+        assets.collaterals = {{dfi, 120000 * COIN}};
+        assets.totalLoans = 120000 * COIN;
+        assets.loans = {{dusd, 40000 * COIN}, {usdt, 40000 * COIN}, {tsla, 40000 * COIN}};
+
+        const CAmount totalColl = 7500000 * COIN;
+        const TAmounts coll{{dfi, totalColl}};
+        const TAmounts loan{{dusd, 40000 * COIN}, {usdt, 40000 * COIN}, {tsla, 40000 * COIN}};
+
+        const auto start = std::chrono::steady_clock::now();
+        auto batches = CollectAuctionBatches(assets, coll, loan);
+        const auto elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+        BOOST_REQUIRE_EQUAL(batches.size(), 12u);
+        CAmount sumDfi = 0;
+        for (const auto &batch : batches) {
+            BOOST_CHECK_EQUAL(batch.collaterals.balances.at(dfi), totalColl / 12);
+            sumDfi += batch.collaterals.balances.at(dfi);
+        }
+        BOOST_CHECK_EQUAL(sumDfi, totalColl);
+        BOOST_CHECK_LT(elapsedMs, 10);
     }
 }
 
