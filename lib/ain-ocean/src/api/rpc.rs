@@ -38,6 +38,7 @@ fn method_whitelist(method: &str) -> Result<()> {
         "listgovproposalvotes",
         "vmmap",
         "gettxout",
+        "getsigninginfo",
     ];
 
     if !methods.contains(&method) {
@@ -64,4 +65,22 @@ async fn rpc(
 
 pub fn router(ctx: Arc<AppContext>) -> Router {
     Router::new().route("/", post(rpc)).layer(Extension(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_whitelist_allows_getsigninginfo() {
+        assert!(method_whitelist("getsigninginfo").is_ok());
+    }
+
+    #[test]
+    fn method_whitelist_rejects_non_whitelisted_method() {
+        match method_whitelist("dumpprivkey") {
+            Err(Error::Forbidden { method }) => assert_eq!(method, "dumpprivkey"),
+            other => panic!("expected Error::Forbidden for dumpprivkey, got {other:?}"),
+        }
+    }
 }
