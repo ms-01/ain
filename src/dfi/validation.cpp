@@ -621,26 +621,36 @@ std::vector<CAuctionBatch> CollectAuctionBatches(const CVaultAssets &vaultAssets
         maxCollateralsValue -= collateralChunkValue;
     }
     // return precision loss balanced
+    std::vector<CAuctionBatch *> eligible;
+    eligible.reserve(batches.size());
     for (auto &collateral : maxCollBalances) {
-        auto it = batches.begin();
-        auto lastValue = collateral.second;
-        while (collateral.second > 0) {
-            if (it == batches.end()) {
-                it = batches.begin();
-                if (lastValue == collateral.second) {
-                    // we fail to update any batch
-                    // extreme small collateral going to first batch
-                    CheckOrLog(__func__, it->collaterals.Add({collateral.first, collateral.second}));
-                    break;
-                }
-                lastValue = collateral.second;
-            }
-            if (it->collaterals.balances.count(collateral.first) > 0) {
-                CheckOrLog(__func__, it->collaterals.Add({collateral.first, 1}));
-                --collateral.second;
-            }
-            ++it;
+        if (collateral.second <= 0 || batches.empty()) {
+            continue;
         }
+        eligible.clear();
+        for (auto &batch : batches) {
+            if (batch.collaterals.balances.count(collateral.first) > 0) {
+                eligible.push_back(&batch);
+            }
+        }
+        if (eligible.empty()) {
+            // we fail to update any batch
+            // extreme small collateral going to first batch
+            CheckOrLog(__func__, batches.front().collaterals.Add({collateral.first, collateral.second}));
+            collateral.second = 0;
+            continue;
+        }
+        const auto rem = collateral.second;
+        const auto count = static_cast<CAmount>(eligible.size());
+        const auto quotient = rem / count;
+        const auto remainder = rem % count;
+        for (size_t i = 0; i < eligible.size(); ++i) {
+            const CAmount share = quotient + (static_cast<CAmount>(i) < remainder ? 1 : 0);
+            if (share > 0) {
+                CheckOrLog(__func__, eligible[i]->collaterals.Add({collateral.first, share}));
+            }
+        }
+        collateral.second = 0;
     }
     return batches;
 }
