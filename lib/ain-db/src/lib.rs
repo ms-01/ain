@@ -9,9 +9,10 @@ use std::{
 pub mod version;
 use anyhow::format_err;
 use log::debug;
+pub use rocksdb::WriteBatch;
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamily, ColumnFamilyDescriptor, DBCompressionType, DBIterator,
-    Direction, IteratorMode, Options, WriteBatch, DB,
+    Direction, IteratorMode, Options, DB,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
@@ -106,6 +107,10 @@ impl Rocks {
     pub fn write(&self, batch: WriteBatch) -> Result<()> {
         self.0.write(batch)?;
         Ok(())
+    }
+
+    pub fn write_batch(&self, batch: WriteBatch) -> Result<()> {
+        self.write(batch)
     }
 
     pub fn iterator_cf<C>(&self, cf: &ColumnFamily, iterator_mode: IteratorMode) -> DBIterator
@@ -249,6 +254,21 @@ where
         self.backend.put_cf(self.handle()?, &C::key(key)?, value)
     }
 
+    pub fn put_bytes_batch(
+        &self,
+        batch: &mut WriteBatch,
+        key: &C::Index,
+        value: &[u8],
+    ) -> Result<()> {
+        batch.put_cf(self.handle()?, C::key(key)?, value);
+        Ok(())
+    }
+
+    pub fn delete_batch(&self, batch: &mut WriteBatch, key: &C::Index) -> Result<()> {
+        batch.delete_cf(self.handle()?, C::key(key)?);
+        Ok(())
+    }
+
     pub fn handle(&self) -> Result<&ColumnFamily> {
         self.backend.cf_handle(C::NAME)
     }
@@ -278,13 +298,7 @@ where
 
     pub fn put_batch(&self, batch: &mut WriteBatch, key: &C::Index, value: &C::Type) -> Result<()> {
         let serialized_value = bincode::serialize(value)?;
-        batch.put_cf(self.handle()?, C::key(key)?, serialized_value);
-        Ok(())
-    }
-
-    pub fn delete_batch(&self, batch: &mut WriteBatch, key: &C::Index) -> Result<()> {
-        batch.delete_cf(self.handle()?, C::key(key)?);
-        Ok(())
+        self.put_bytes_batch(batch, key, &serialized_value)
     }
 
     pub fn iter(
@@ -416,6 +430,14 @@ mod tests {
     }
     impl TypedColumn for ItemsCol {
         type Type = TestValue;
+    }
+
+    struct RawBlobsCol;
+    impl ColumnName for RawBlobsCol {
+        const NAME: &'static str = "raw_blobs";
+    }
+    impl Column for RawBlobsCol {
+        type Index = String;
     }
 
     struct MissingCol;
@@ -653,5 +675,135 @@ mod tests {
         assert_eq!(col.get(&1).unwrap(), None);
         assert_eq!(col.get(&2).unwrap(), Some(v3.clone()));
         assert_eq!(col.get(&3).unwrap(), Some(v3));
+    }
+
+    #[test]
+    fn write_batch_multi_cf_persists_across_reopen() {
+        let dir = TempDbDir::new("write_batch_reopen");
+        let open_multi_cf = || {
+            Arc::new(
+                Rocks::open(
+                    dir.path(),
+                    vec![(ItemsCol::NAME, None), (RawBlobsCol::NAME, None)],
+                    None,
+                )
+                .expect("failed to open multi-CF RocksDB"),
+            )
+        };
+
+        let v1 = TestValue {
+            label: "initial".to_string(),
+            amount: 10,
+        };
+        let v2 = TestValue {
+            label: "updated".to_string(),
+            amount: 20,
+        };
+        let v3 = TestValue {
+            label: "inserted".to_string(),
+            amount: 30,
+        };
+
+        {
+            let db = open_multi_cf();
+            let items = LedgerColumn::<ItemsCol> {
+                backend: Arc::clone(&db),
+                column: PhantomData,
+            };
+            let blobs = LedgerColumn::<RawBlobsCol> {
+                backend: Arc::clone(&db),
+                column: PhantomData,
+            };
+
+            // Seed initial values via single-key helpers to confirm wire-format parity
+            items.put(&1, &v1).unwrap();
+            items.put(&2, &v1).unwrap();
+            blobs.put_bytes(&"old".to_string(), b"stale-bytes").unwrap();
+            blobs
+                .put_bytes(&"keep".to_string(), b"before-overwrite")
+                .unwrap();
+
+            let mut batch = WriteBatch::default();
+            items.delete_batch(&mut batch, &1).unwrap();
+            items.put_batch(&mut batch, &2, &v2).unwrap();
+            items.put_batch(&mut batch, &3, &v3).unwrap();
+            blobs.delete_batch(&mut batch, &"old".to_string()).unwrap();
+            blobs
+                .put_bytes_batch(&mut batch, &"keep".to_string(), b"after-overwrite")
+                .unwrap();
+            blobs
+                .put_bytes_batch(&mut batch, &"new".to_string(), &[0xde, 0xad, 0xbe, 0xef])
+                .unwrap();
+
+            // Uncommitted batch must not be visible yet
+            assert_eq!(items.get(&1).unwrap(), Some(v1.clone()));
+            assert_eq!(items.get(&2).unwrap(), Some(v1));
+            assert_eq!(items.get(&3).unwrap(), None);
+            assert_eq!(
+                blobs.get_bytes(&"old".to_string()).unwrap(),
+                Some(b"stale-bytes".to_vec())
+            );
+            assert_eq!(blobs.get_bytes(&"new".to_string()).unwrap(), None);
+
+            db.write_batch(batch).unwrap();
+        }
+
+        // Reopen DB from disk (WAL recovery) and verify all multi-CF changes persisted
+        let reopened = open_multi_cf();
+        let items = LedgerColumn::<ItemsCol> {
+            backend: Arc::clone(&reopened),
+            column: PhantomData,
+        };
+        let blobs = LedgerColumn::<RawBlobsCol> {
+            backend: Arc::clone(&reopened),
+            column: PhantomData,
+        };
+
+        assert_eq!(items.get(&1).unwrap(), None);
+        assert_eq!(items.get(&2).unwrap(), Some(v2));
+        assert_eq!(items.get(&3).unwrap(), Some(v3));
+        assert_eq!(blobs.get_bytes(&"old".to_string()).unwrap(), None);
+        assert_eq!(
+            blobs.get_bytes(&"keep".to_string()).unwrap(),
+            Some(b"after-overwrite".to_vec())
+        );
+        assert_eq!(
+            blobs.get_bytes(&"new".to_string()).unwrap(),
+            Some(vec![0xde, 0xad, 0xbe, 0xef])
+        );
+    }
+
+    #[test]
+    fn write_batch_unknown_cf_returns_error_without_mutating_batch() {
+        let dir = TempDbDir::new("write_batch_unknown_cf");
+        let db = open_test_db(&dir);
+        let missing = LedgerColumn::<MissingCol> {
+            backend: Arc::clone(&db),
+            column: PhantomData,
+        };
+
+        let val = TestValue {
+            label: "ghost".to_string(),
+            amount: 7,
+        };
+        let mut batch = WriteBatch::default();
+
+        assert!(matches!(
+            missing.put_bytes_batch(&mut batch, &1, b"raw"),
+            Err(DBError::Custom(_))
+        ));
+        assert!(batch.is_empty());
+
+        assert!(matches!(
+            missing.put_batch(&mut batch, &1, &val),
+            Err(DBError::Custom(_))
+        ));
+        assert!(batch.is_empty());
+
+        assert!(matches!(
+            missing.delete_batch(&mut batch, &1),
+            Err(DBError::Custom(_))
+        ));
+        assert!(batch.is_empty());
     }
 }
