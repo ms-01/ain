@@ -787,8 +787,10 @@ CCustomCSView::CCustomCSView() {
 }
 
 CCustomCSView::CCustomCSView(CStorageKV &st)
-    : CStorageView(new CFlushableStorageKV(st)) {
+    : CStorageView(new CFlushableStorageKV(st)),
+      shareIndexEnabled(true) {
     CheckPrefixes();
+    BuildShareIndex();
 }
 
 CCustomCSView::CCustomCSView(std::unique_ptr<CStorageLevelDB> &st, MapKV &changed)
@@ -799,6 +801,8 @@ CCustomCSView::CCustomCSView(std::unique_ptr<CStorageLevelDB> &st, MapKV &change
 // cache-upon-a-cache (not a copy!) constructor
 CCustomCSView::CCustomCSView(CCustomCSView &other)
     : CStorageView(new CFlushableStorageKV(other.DB())),
+      parentView(&other),
+      shareIndexEnabled(other.shareIndexEnabled),
       writers(other.GetHistoryWriters()) {
     CheckPrefixes();
 }
@@ -808,8 +812,241 @@ CCustomCSView::CCustomCSView(CCustomCSView &other,
                              CBurnHistoryStorage *burnView,
                              CVaultHistoryStorage *vaultView)
     : CStorageView(new CFlushableStorageKV(other.DB())),
+      parentView(&other),
+      shareIndexEnabled(other.shareIndexEnabled),
       writers(historyView, burnView, vaultView) {
     CheckPrefixes();
+}
+
+void CCustomCSView::BuildShareIndex() {
+    if (!shareIndexEnabled || parentView != nullptr) {
+        return;
+    }
+    const auto startUs = GetTimeMicros();
+    baseShareIndex.clear();
+    size_t totalEntries = 0;
+    ForEachPoolShare([&](DCT_ID const &poolId, const CScript &owner, uint32_t height) {
+        auto &entries = baseShareIndex[owner];
+        if (entries.empty() || entries.back().first < poolId) {
+            entries.emplace_back(poolId, height);
+        } else {
+            auto pos = std::lower_bound(
+                entries.begin(), entries.end(), poolId,
+                [](const ShareHeightEntry &entry, const DCT_ID &id) { return entry.first < id; });
+            if (pos != entries.end() && pos->first == poolId) {
+                pos->second = height;
+            } else {
+                entries.emplace(pos, poolId, height);
+            }
+        }
+        ++totalEntries;
+        return true;
+    });
+    if (totalEntries > 0) {
+        const auto elapsedMs = (GetTimeMicros() - startUs) / 1000.0;
+        LogPrintf("LP share index backfill: %zu owners, %zu shares, %.2f KiB in %.2f ms\n",
+                  baseShareIndex.size(),
+                  totalEntries,
+                  GetShareIndexMemoryUsage() / 1024.0,
+                  elapsedMs);
+    }
+}
+
+void CCustomCSView::OnShareSet(DCT_ID const &poolId, const CScript &provider, uint32_t height) {
+    if (!shareIndexEnabled) {
+        return;
+    }
+    if (parentView != nullptr) {
+        auto &deltas = shareDelta[provider];
+        auto pos = std::lower_bound(
+            deltas.begin(), deltas.end(), poolId,
+            [](const ShareDeltaEntry &entry, const DCT_ID &id) { return entry.first < id; });
+        if (pos != deltas.end() && pos->first == poolId) {
+            pos->second = height;
+        } else {
+            deltas.emplace(pos, poolId, height);
+        }
+        return;
+    }
+    auto &entries = baseShareIndex[provider];
+    auto pos = std::lower_bound(
+        entries.begin(), entries.end(), poolId,
+        [](const ShareHeightEntry &entry, const DCT_ID &id) { return entry.first < id; });
+    if (pos != entries.end() && pos->first == poolId) {
+        pos->second = height;
+    } else {
+        entries.emplace(pos, poolId, height);
+    }
+}
+
+void CCustomCSView::OnShareDel(DCT_ID const &poolId, const CScript &provider) {
+    if (!shareIndexEnabled) {
+        return;
+    }
+    if (parentView != nullptr) {
+        auto &deltas = shareDelta[provider];
+        auto pos = std::lower_bound(
+            deltas.begin(), deltas.end(), poolId,
+            [](const ShareDeltaEntry &entry, const DCT_ID &id) { return entry.first < id; });
+        if (pos != deltas.end() && pos->first == poolId) {
+            pos->second = std::nullopt;
+        } else {
+            deltas.emplace(pos, poolId, std::nullopt);
+        }
+        return;
+    }
+    auto it = baseShareIndex.find(provider);
+    if (it == baseShareIndex.end()) {
+        return;
+    }
+    auto &entries = it->second;
+    auto pos = std::lower_bound(
+        entries.begin(), entries.end(), poolId,
+        [](const ShareHeightEntry &entry, const DCT_ID &id) { return entry.first < id; });
+    if (pos != entries.end() && pos->first == poolId) {
+        entries.erase(pos);
+        if (entries.empty()) {
+            baseShareIndex.erase(it);
+        }
+    }
+}
+
+bool CCustomCSView::Flush() {
+    if (!CStorageView::Flush()) {
+        return false;
+    }
+    if (parentView != nullptr && shareIndexEnabled && !shareDelta.empty()) {
+        for (const auto &[owner, deltas] : shareDelta) {
+            for (const auto &[poolId, optHeight] : deltas) {
+                if (optHeight.has_value()) {
+                    parentView->OnShareSet(poolId, owner, *optHeight);
+                } else {
+                    parentView->OnShareDel(poolId, owner);
+                }
+            }
+        }
+        shareDelta.clear();
+    }
+    return true;
+}
+
+void CCustomCSView::ApplyUndoToShareIndex(const CUndo &undo) {
+    if (!shareIndexEnabled) {
+        return;
+    }
+    for (const auto &[rawKey, rawVal] : undo.before) {
+        if (rawKey.empty() || rawKey[0] != CPoolPairView::ByShare::prefix()) {
+            continue;
+        }
+        std::pair<uint8_t, PoolShareKey> decodedKey;
+        if (!BytesToDbType(rawKey, decodedKey) || decodedKey.first != CPoolPairView::ByShare::prefix()) {
+            assert(false && "Failed to deserialize ByShare key during undo");
+            continue;
+        }
+        if (rawVal.has_value()) {
+            uint32_t shareHeight{};
+            if (BytesToDbType(*rawVal, shareHeight)) {
+                OnShareSet(decodedKey.second.poolID, decodedKey.second.owner, shareHeight);
+            } else {
+                assert(false && "Failed to deserialize ByShare value during undo");
+            }
+        } else {
+            OnShareDel(decodedKey.second.poolID, decodedKey.second.owner);
+        }
+    }
+}
+
+bool CCustomCSView::GetOwnerShares(const CScript &owner, std::vector<ShareHeightEntry> &shares) const {
+    shares.clear();
+    if (!shareIndexEnabled) {
+        return false;
+    }
+    std::vector<const CCustomCSView *> chain;
+    const CCustomCSView *root = this;
+    while (root->parentView != nullptr) {
+        chain.push_back(root);
+        root = root->parentView;
+    }
+    if (!root->shareIndexEnabled) {
+        return false;
+    }
+
+    const auto baseIt = root->baseShareIndex.find(owner);
+    if (baseIt == root->baseShareIndex.end()) {
+        bool hasDelta = false;
+        for (const auto *view : chain) {
+            if (!view->shareDelta.empty() && view->shareDelta.find(owner) != view->shareDelta.end()) {
+                hasDelta = true;
+                break;
+            }
+        }
+        if (!hasDelta) {
+            return true;
+        }
+    } else {
+        shares = baseIt->second;
+    }
+
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        const auto &deltaMap = (*it)->shareDelta;
+        if (deltaMap.empty()) {
+            continue;
+        }
+        const auto ownerIt = deltaMap.find(owner);
+        if (ownerIt == deltaMap.end()) {
+            continue;
+        }
+        for (const auto &[poolId, optHeight] : ownerIt->second) {
+            auto pos = std::lower_bound(
+                shares.begin(), shares.end(), poolId,
+                [](const ShareHeightEntry &entry, const DCT_ID &id) { return entry.first < id; });
+            if (optHeight.has_value()) {
+                if (pos != shares.end() && pos->first == poolId) {
+                    pos->second = *optHeight;
+                } else {
+                    shares.emplace(pos, poolId, *optHeight);
+                }
+            } else {
+                if (pos != shares.end() && pos->first == poolId) {
+                    shares.erase(pos);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+size_t CCustomCSView::GetShareIndexOwnerCount() const {
+    const CCustomCSView *root = this;
+    while (root->parentView != nullptr) {
+        root = root->parentView;
+    }
+    return root->baseShareIndex.size();
+}
+
+size_t CCustomCSView::GetShareIndexEntryCount() const {
+    const CCustomCSView *root = this;
+    while (root->parentView != nullptr) {
+        root = root->parentView;
+    }
+    size_t count = 0;
+    for (const auto &[_, entries] : root->baseShareIndex) {
+        count += entries.size();
+    }
+    return count;
+}
+
+size_t CCustomCSView::GetShareIndexMemoryUsage() const {
+    const CCustomCSView *root = this;
+    while (root->parentView != nullptr) {
+        root = root->parentView;
+    }
+    size_t bytes = memusage::DynamicUsage(root->baseShareIndex);
+    for (const auto &[owner, entries] : root->baseShareIndex) {
+        bytes += memusage::DynamicUsage(owner);
+        bytes += memusage::DynamicUsage(entries);
+    }
+    return bytes;
 }
 
 int CCustomCSView::GetDbVersion() const {
@@ -943,6 +1180,7 @@ void CCustomCSView::OnUndoTx(const uint256 &txid, uint32_t height) {
         return;  // not custom tx, or no changes done
     }
     CUndo::Revert(GetStorage(), *undo);  // revert the changes of this tx
+    ApplyUndoToShareIndex(*undo);
     DelUndo(UndoKey{height, txid});      // erase undo data, it served its purpose
 }
 
@@ -981,12 +1219,11 @@ bool CCustomCSView::CalculateOwnerRewards(const CScript &owner, const uint32_t t
         targetHeight >= Params().GetConsensus().DF24Height ? Params().GetConsensus().DF24Height : targetHeight;
     bool perBlockUpdated{};
 
-    ForEachPoolId([&](DCT_ID const &poolId) {
-        const auto height = GetShare(poolId, owner);
-        if (!height || *height >= targetHeight) {
-            return true;  // no share or target height is before a pool share' one
+    auto processPool = [&](DCT_ID const &poolId, const uint32_t shareHeight) {
+        if (shareHeight >= targetHeight) {
+            return;  // target height is before a pool share's height
         }
-        const auto beginHeight = std::max(*height, balanceHeight);
+        const auto beginHeight = std::max(shareHeight, balanceHeight);
 
         // The pool rewards are credited in memory and are written back to the
         // storage once the pool is done. This keeps the number of storage
@@ -1143,9 +1380,23 @@ bool CCustomCSView::CalculateOwnerRewards(const CScript &owner, const uint32_t t
                                             : beginHeight - 1;
             CalculateStaticPoolRewards(onLiquidity, onReward, poolId.v, beginNewHeight, targetHeight);
         }
+    };
 
-        return true;
-    });
+    std::vector<ShareHeightEntry> activeShares;
+    if (GetOwnerShares(owner, activeShares)) {
+        for (const auto &[poolId, shareHeight] : activeShares) {
+            processPool(poolId, shareHeight);
+        }
+    } else {
+        ForEachPoolId([&](DCT_ID const &poolId) {
+            const auto height = GetShare(poolId, owner);
+            if (!height) {
+                return true;
+            }
+            processPool(poolId, *height);
+            return true;
+        });
+    }
 
     // If no per-block update to occured then do not update the height.
     if (skipStatic && !perBlockUpdated) {

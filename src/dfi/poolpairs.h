@@ -497,6 +497,10 @@ public:
     struct ByTotalCommissionPerShare {
         static constexpr uint8_t prefix() { return 0x7B; }
     };
+
+protected:
+    virtual void OnShareSet(DCT_ID const &poolId, const CScript &provider, uint32_t height) {}
+    virtual void OnShareDel(DCT_ID const &poolId, const CScript &provider) {}
 };
 
 template <typename By, typename ReturnType>

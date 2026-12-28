@@ -1095,4 +1095,198 @@ BOOST_AUTO_TEST_CASE(addliquidity_slippage_and_commission_overflow_df25)
     restore();
 }
 
+BOOST_AUTO_TEST_CASE(lp_share_index_views_and_undo)
+{
+    CStorageLevelDB db(fs::path{}, 1 << 20, /*fMemory=*/true, /*fWipe=*/true);
+    CCustomCSView root(db);
+    BOOST_REQUIRE(root.IsShareIndexEnabled());
+    BOOST_CHECK_EQUAL(root.GetShareIndexOwnerCount(), 0U);
+    BOOST_CHECK_EQUAL(root.GetShareIndexEntryCount(), 0U);
+
+    const auto makeOwner = [](uint32_t id) {
+        CScript s;
+        s << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, static_cast<unsigned char>(id & 0xFF))
+          << static_cast<int64_t>(id) << OP_EQUALVERIFY << OP_CHECKSIG;
+        return s;
+    };
+
+    const CScript zeroOwner = makeOwner(1);
+    const CScript lpOwner = makeOwner(2);
+
+    // Create two pools on root and flush to DB.
+    const auto [idA1, idB1, poolA] = CreatePoolNTokens(root, "IA1", "IB1");
+    const auto [idA2, idB2, poolB] = CreatePoolNTokens(root, "IA2", "IB2");
+    const auto [idA3, idB3, poolC] = CreatePoolNTokens(root, "IA3", "IB3");
+    (void)idA1;
+    (void)idB1;
+    (void)idA2;
+    (void)idB2;
+    (void)idA3;
+    (void)idB3;
+
+    // 1. Zero-share account: skips pool scan while preserving UpdateBalancesHeight and undo records.
+    {
+        CCustomCSView zeroView(root);
+        BOOST_CHECK(zeroView.CalculateOwnerRewards(zeroOwner, 50, /*skipStatic=*/true));
+        BOOST_CHECK_EQUAL(zeroView.GetBalancesHeight(zeroOwner), 0U);
+        BOOST_CHECK(zeroView.GetStorage().GetRaw().empty());
+
+        BOOST_CHECK(zeroView.CalculateOwnerRewards(zeroOwner, 50, /*skipStatic=*/false));
+        BOOST_CHECK_EQUAL(zeroView.GetBalancesHeight(zeroOwner), 50U);
+        auto undo = CUndo::Construct(root.GetStorage(), zeroView.GetStorage().GetRaw());
+        BOOST_CHECK(!undo.before.empty());
+        // Same-height repeat call is a no-op.
+        BOOST_CHECK(!zeroView.CalculateOwnerRewards(zeroOwner, 50, /*skipStatic=*/false));
+        BOOST_REQUIRE(zeroView.Flush());
+        BOOST_CHECK_EQUAL(root.GetBalancesHeight(zeroOwner), 50U);
+    }
+
+    // 2. Height-0 shares and multi-pool active LP owner across nested sub-views.
+    BOOST_REQUIRE(root.SetShare(poolA, lpOwner, 0).ok);
+    BOOST_REQUIRE(root.SetShare(poolB, lpOwner, 10).ok);
+
+    std::vector<CCustomCSView::ShareHeightEntry> shares;
+    BOOST_REQUIRE(root.GetOwnerShares(lpOwner, shares));
+    BOOST_REQUIRE_EQUAL(shares.size(), 2U);
+    BOOST_CHECK(shares[0].first == poolA && shares[0].second == 0U);
+    BOOST_CHECK(shares[1].first == poolB && shares[1].second == 10U);
+
+    {
+        CCustomCSView child(root);
+        BOOST_REQUIRE(child.SetShare(poolC, lpOwner, 20).ok);
+        BOOST_REQUIRE(child.DelShare(poolA, lpOwner).ok);
+
+        // Grandchild sees uncommitted child mutations; root does not.
+        CCustomCSView grandchild(child);
+        BOOST_REQUIRE(grandchild.GetOwnerShares(lpOwner, shares));
+        BOOST_REQUIRE_EQUAL(shares.size(), 2U);
+        BOOST_CHECK(shares[0].first == poolB && shares[0].second == 10U);
+        BOOST_CHECK(shares[1].first == poolC && shares[1].second == 20U);
+
+        BOOST_REQUIRE(root.GetOwnerShares(lpOwner, shares));
+        BOOST_REQUIRE_EQUAL(shares.size(), 2U);
+        BOOST_CHECK(shares[0].first == poolA && shares[0].second == 0U);
+        BOOST_CHECK(shares[1].first == poolB && shares[1].second == 10U);
+
+        // Discarded speculative sub-view must not pollute parent or root.
+        {
+            CCustomCSView speculative(child);
+            BOOST_REQUIRE(speculative.SetShare(poolA, zeroOwner, 5).ok);
+            BOOST_REQUIRE(speculative.GetOwnerShares(zeroOwner, shares));
+            BOOST_CHECK_EQUAL(shares.size(), 1U);
+        }
+        BOOST_REQUIRE(child.GetOwnerShares(zeroOwner, shares));
+        BOOST_CHECK(shares.empty());
+        BOOST_REQUIRE(root.GetOwnerShares(zeroOwner, shares));
+        BOOST_CHECK(shares.empty());
+
+        // Flush child -> root reflects mutations.
+        BOOST_REQUIRE(child.Flush());
+        BOOST_REQUIRE(root.GetOwnerShares(lpOwner, shares));
+        BOOST_REQUIRE_EQUAL(shares.size(), 2U);
+        BOOST_CHECK(shares[0].first == poolB && shares[0].second == 10U);
+        BOOST_CHECK(shares[1].first == poolC && shares[1].second == 20U);
+
+        // Reuse child after flush to delete remaining shares -> empty owner bucket erased on root.
+        BOOST_REQUIRE(child.DelShare(poolB, lpOwner).ok);
+        BOOST_REQUIRE(child.DelShare(poolC, lpOwner).ok);
+        BOOST_REQUIRE(child.Flush());
+        BOOST_REQUIRE(root.GetOwnerShares(lpOwner, shares));
+        BOOST_CHECK(shares.empty());
+        BOOST_CHECK_EQUAL(root.GetShareIndexOwnerCount(), 0U);
+        BOOST_CHECK_EQUAL(root.GetShareIndexEntryCount(), 0U);
+    }
+
+    // 3. OnUndoTx / CUndo::Revert synchronization (including height-0 restoration and child-view flush).
+    const uint256 tx1 = uint256S("0x01");
+    const uint256 tx2 = uint256S("0x02");
+    const uint256 tx3 = uint256S("0x03");
+
+    {
+        CCustomCSView txView(root);
+        BOOST_REQUIRE(txView.SetShare(poolA, lpOwner, 0).ok);
+        auto undo = CUndo::Construct(root.GetStorage(), txView.GetStorage().GetRaw());
+        BOOST_REQUIRE(txView.Flush());
+        root.SetUndo(UndoKey{1, tx1}, undo);
+    }
+    {
+        CCustomCSView txView(root);
+        BOOST_REQUIRE(txView.SetShare(poolA, lpOwner, 42).ok);
+        BOOST_REQUIRE(txView.SetShare(poolB, lpOwner, 42).ok);
+        auto undo = CUndo::Construct(root.GetStorage(), txView.GetStorage().GetRaw());
+        BOOST_REQUIRE(txView.Flush());
+        root.SetUndo(UndoKey{42, tx2}, undo);
+    }
+    {
+        CCustomCSView txView(root);
+        BOOST_REQUIRE(txView.DelShare(poolA, lpOwner).ok);
+        auto undo = CUndo::Construct(root.GetStorage(), txView.GetStorage().GetRaw());
+        BOOST_REQUIRE(txView.Flush());
+        root.SetUndo(UndoKey{43, tx3}, undo);
+    }
+
+    // Simulate DisconnectBlock: undo tx3 and tx2 inside a child view, then flush.
+    {
+        CCustomCSView undoView(root);
+        undoView.OnUndoTx(tx3, 43);
+        BOOST_REQUIRE(undoView.GetOwnerShares(lpOwner, shares));
+        BOOST_REQUIRE_EQUAL(shares.size(), 2U);
+        BOOST_CHECK(shares[0].first == poolA && shares[0].second == 42U);
+        BOOST_CHECK(shares[1].first == poolB && shares[1].second == 42U);
+
+        undoView.OnUndoTx(tx2, 42);
+        BOOST_REQUIRE(undoView.GetOwnerShares(lpOwner, shares));
+        BOOST_REQUIRE_EQUAL(shares.size(), 1U);
+        BOOST_CHECK(shares[0].first == poolA && shares[0].second == 0U);
+
+        // Root unchanged until undoView flushes.
+        BOOST_REQUIRE(root.GetOwnerShares(lpOwner, shares));
+        BOOST_REQUIRE_EQUAL(shares.size(), 1U);
+        BOOST_CHECK(shares[0].first == poolB && shares[0].second == 42U);
+
+        BOOST_REQUIRE(undoView.Flush());
+    }
+
+    BOOST_REQUIRE(root.GetOwnerShares(lpOwner, shares));
+    BOOST_REQUIRE_EQUAL(shares.size(), 1U);
+    BOOST_CHECK(shares[0].first == poolA && shares[0].second == 0U);
+    BOOST_CHECK_EQUAL(root.GetShare(poolA, lpOwner).value_or(999U), 0U);
+    BOOST_CHECK(!root.GetShare(poolB, lpOwner).has_value());
+
+    // Direct undo of tx1 on root removes final share and cleans owner bucket.
+    root.OnUndoTx(tx1, 1);
+    BOOST_REQUIRE(root.GetOwnerShares(lpOwner, shares));
+    BOOST_CHECK(shares.empty());
+    BOOST_CHECK_EQUAL(root.GetShareIndexOwnerCount(), 0U);
+
+    // 4. Startup backfill parity and scale measurement (20,000 owners x 2 pools = 40,000 shares).
+    constexpr uint32_t kNumOwners = 20000;
+    for (uint32_t i = 0; i < kNumOwners; ++i) {
+        const CScript owner = makeOwner(1000 + i);
+        BOOST_REQUIRE(root.SetShare(poolA, owner, i == 0 ? 0U : i).ok);
+        BOOST_REQUIRE(root.SetShare(poolB, owner, i + 100U).ok);
+    }
+    BOOST_REQUIRE(root.Flush());
+    BOOST_REQUIRE(db.Flush());
+
+    const int64_t t0 = GetTimeMicros();
+    CCustomCSView reloaded(db);
+    const double backfillMs = (GetTimeMicros() - t0) / 1000.0;
+
+    BOOST_CHECK_EQUAL(reloaded.GetShareIndexOwnerCount(), kNumOwners);
+    BOOST_CHECK_EQUAL(reloaded.GetShareIndexEntryCount(), kNumOwners * 2U);
+    const size_t ramBytes = reloaded.GetShareIndexMemoryUsage();
+    BOOST_CHECK_GT(ramBytes, 0U);
+
+    // Spot-check height-0 and mid-range owners after backfill.
+    BOOST_REQUIRE(reloaded.GetOwnerShares(makeOwner(1000), shares));
+    BOOST_REQUIRE_EQUAL(shares.size(), 2U);
+    BOOST_CHECK(shares[0].first == poolA && shares[0].second == 0U);
+    BOOST_CHECK(shares[1].first == poolB && shares[1].second == 100U);
+
+    BOOST_TEST_MESSAGE("LP share index backfill benchmark: " << kNumOwners << " owners, " << (kNumOwners * 2U)
+                       << " shares -> " << backfillMs << " ms, " << (ramBytes / 1024.0) << " KiB ("
+                       << (static_cast<double>(ramBytes) / kNumOwners) << " B/owner)");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

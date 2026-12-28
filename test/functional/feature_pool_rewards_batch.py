@@ -151,6 +151,69 @@ class PoolRewardsBatchTest(DefiTestFramework):
                 if token in ("0", "DFI"):
                     assert Decimal(value) == reward_per_height
 
+        # Verify LP-share index consistency across zero-share accounts, same-block
+        # repeat touches, liquidity removal/re-add, and multi-block reorgs
+        # (invalidateblock / reconsiderblock exercising OnUndoTx / CUndo::Revert).
+        zero_share_addr = node.getnewaddress("", "legacy")
+        # Two transfers to zero_share_addr in the same block exercise both the
+        # O(1) zero-share path and the CCustomTxVisitor balanceHeight >= height early exit.
+        node.accounttoaccount(sender, {zero_share_addr: "0.00000001@DFI"})
+        node.accounttoaccount(sender, {zero_share_addr: "0.00000002@DFI"})
+        node.generate(1)
+        assert_equal(dfi_balance(zero_share_addr), Decimal("0.00000003"))
+
+        touch(provider)
+        reorg_base_height = node.getblockcount()
+        reorg_base_balance = dfi_balance(provider)
+        reorg_base_shares = node.listpoolshares()
+
+        # Generate rewards, remove all liquidity (DelShare), settle, then re-add (SetShare).
+        node.generate(5)
+        reorg_start_hash = node.getblockhash(reorg_base_height + 1)
+        lp_amount = [
+            entry
+            for entry in node.getaccount(provider)
+            if entry.endswith("@SILVGOLD")
+        ][0]
+        node.removepoolliquidity(provider, lp_amount)
+        node.generate(1)
+        touch(provider)
+        assert_equal(node.listpoolshares(), {})
+
+        # Re-add liquidity and accrue more rewards.
+        node.addpoolliquidity({"*": ["500@" + token_a, "500@" + token_b]}, provider)
+        node.generate(4)
+        touch(provider)
+
+        tip_height = node.getblockcount()
+        tip_hash = node.getbestblockhash()
+        tip_provider_account = sorted(node.getaccount(provider))
+        tip_zero_account = sorted(node.getaccount(zero_share_addr))
+        tip_shares = node.listpoolshares()
+
+        # Invalidate back to reorg_base_height (reverts SetShare, DelShare, and rewards via OnUndoTx).
+        node.invalidateblock(reorg_start_hash)
+        assert_equal(node.getblockcount(), reorg_base_height)
+        assert_equal(dfi_balance(provider), reorg_base_balance)
+        assert_equal(node.listpoolshares(), reorg_base_shares)
+
+        # Reconsider original chain and verify 100% identical state after re-applying.
+        node.reconsiderblock(tip_hash)
+        assert_equal(node.getblockcount(), tip_height)
+        assert_equal(sorted(node.getaccount(provider)), tip_provider_account)
+        assert_equal(sorted(node.getaccount(zero_share_addr)), tip_zero_account)
+        assert_equal(node.listpoolshares(), tip_shares)
+
+        # Restart node to verify startup LP-share index backfill from LevelDB ByShare.
+        self.restart_node(0)
+        post_restart_balance = dfi_balance(provider)
+        node.generate(5)
+        touch(provider)
+        assert_equal(
+            dfi_balance(provider) - post_restart_balance,
+            reward_per_height * 6 + Decimal("0.00000001"),
+        )
+
 
 if __name__ == "__main__":
     PoolRewardsBatchTest().main()
