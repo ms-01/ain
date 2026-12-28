@@ -443,4 +443,157 @@ BOOST_AUTO_TEST_CASE(LowerBoundTest)
     }
 }
 
+namespace {
+
+size_t ComputeExpectedDynamicUsage(const MapKV& raw)
+{
+    size_t total = 0;
+    for (const auto& [key, value] : raw) {
+        total += memusage::IncrementalDynamicUsage(raw) + memusage::DynamicUsage(key);
+        if (value) {
+            total += memusage::DynamicUsage(*value);
+        }
+    }
+    return total;
+}
+
+class FailingMockStorageKV : public CStorageKV {
+public:
+    explicit FailingMockStorageKV(size_t failOnCall_) : failOnCall(failOnCall_) {}
+
+    bool Exists(const TBytes& key) const override { return data.count(key) > 0; }
+    bool Write(const TBytes& key, const TBytes& value) override
+    {
+        if (++calls == failOnCall) {
+            return false;
+        }
+        data[key] = value;
+        return true;
+    }
+    bool Erase(const TBytes& key) override
+    {
+        if (++calls == failOnCall) {
+            return false;
+        }
+        data.erase(key);
+        return true;
+    }
+    bool Read(const TBytes& key, TBytes& value) const override
+    {
+        auto it = data.find(key);
+        if (it == data.end()) {
+            return false;
+        }
+        value = it->second;
+        return true;
+    }
+    std::unique_ptr<CStorageKVIterator> NewIterator() override { return std::make_unique<CStorageKVEmptyIterator>(); }
+    size_t SizeEstimate() const override { return 0; }
+    bool Flush() override { return true; }
+
+    size_t calls{0};
+    size_t failOnCall{0};
+    std::map<TBytes, TBytes> data;
+};
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(FlushableStorageSizeEstimateAndStreamingFlush)
+{
+    FailingMockStorageKV backing(/*failOnCall_=*/0);
+    CFlushableStorageKV storage(backing);
+
+    // GetRaw() must return a const reference so external code cannot mutate changed without updating dynamicUsage.
+    static_assert(std::is_same_v<decltype(storage.GetRaw()), const MapKV&>,
+                  "CFlushableStorageKV::GetRaw() must return const MapKV&");
+
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), 0U);
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), ComputeExpectedDynamicUsage(storage.GetRaw()));
+
+    // Insert with a caller key/value carrying spare capacity to verify stored capacity is accounted accurately.
+    TBytes key1 = ToBytes("undo_key_1");
+    key1.reserve(4096);
+    TBytes largeVal(512 * 1024, 0xAB);
+    BOOST_CHECK(storage.Write(key1, largeVal));
+    BOOST_CHECK_GT(storage.SizeEstimate(), 512U * 1024U);
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), ComputeExpectedDynamicUsage(storage.GetRaw()));
+
+    // Overwrite with an even larger value (1 MiB CUndo-like blob).
+    TBytes largerVal(1024 * 1024, 0xCD);
+    BOOST_CHECK(storage.Write(key1, largerVal));
+    BOOST_CHECK_GT(storage.SizeEstimate(), 1024U * 1024U);
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), ComputeExpectedDynamicUsage(storage.GetRaw()));
+
+    // Overwrite with a much smaller value: verify oversized buffer is released and SizeEstimate drops.
+    const size_t beforeShrink = storage.SizeEstimate();
+    TBytes smallVal(32, 0xEF);
+    BOOST_CHECK(storage.Write(key1, smallVal));
+    BOOST_CHECK_LT(storage.SizeEstimate(), beforeShrink / 100);
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), ComputeExpectedDynamicUsage(storage.GetRaw()));
+
+    // Erase existing value (replaces value with tombstone).
+    const size_t beforeErase = storage.SizeEstimate();
+    BOOST_CHECK(storage.Erase(key1));
+    BOOST_CHECK_LT(storage.SizeEstimate(), beforeErase);
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), ComputeExpectedDynamicUsage(storage.GetRaw()));
+
+    // Repeat erase on existing tombstone is a no-op.
+    const size_t afterFirstErase = storage.SizeEstimate();
+    BOOST_CHECK(storage.Erase(key1));
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), afterFirstErase);
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), ComputeExpectedDynamicUsage(storage.GetRaw()));
+
+    // Overwrite tombstone with a new value.
+    TBytes restoredVal(256 * 1024, 0x42);
+    BOOST_CHECK(storage.Write(key1, restoredVal));
+    BOOST_CHECK_GT(storage.SizeEstimate(), 256U * 1024U);
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), ComputeExpectedDynamicUsage(storage.GetRaw()));
+
+    // Erase a missing key (inserts tombstone).
+    TBytes key2 = ToBytes("missing_key_2");
+    BOOST_CHECK(storage.Erase(key2));
+    BOOST_CHECK_EQUAL(storage.GetRaw().size(), 2U);
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), ComputeExpectedDynamicUsage(storage.GetRaw()));
+
+    // Snapshot constructor must initialize SizeEstimate() from the moved MapKV.
+    {
+        auto snapDb = std::make_unique<CStorageLevelDB>(GetDataDir() / "test_snap_size_est", 1 << 20, /*fMemory=*/true);
+        MapKV snapMap = storage.GetRaw();
+        const size_t expectedSnapSize = ComputeExpectedDynamicUsage(snapMap);
+        CFlushableStorageKV snapStorage(snapDb, std::move(snapMap));
+        BOOST_CHECK_EQUAL(snapStorage.SizeEstimate(), expectedSnapSize);
+        BOOST_CHECK_EQUAL(snapStorage.SizeEstimate(), ComputeExpectedDynamicUsage(snapStorage.GetRaw()));
+    }
+
+    // Full flush clears changed and resets SizeEstimate() to 0.
+    BOOST_CHECK(storage.Flush());
+    BOOST_CHECK(storage.GetRaw().empty());
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), 0U);
+    TBytes readBack;
+    BOOST_CHECK(backing.Read(key1, readBack));
+    BOOST_CHECK(readBack == restoredVal);
+    BOOST_CHECK(!backing.Exists(key2));
+
+    // Streaming flush partial-failure consistency: entries written before failure are reclaimed,
+    // remaining entries stay in changed, and SizeEstimate() matches remaining entries exactly.
+    FailingMockStorageKV partialBacking(/*failOnCall_=*/2);
+    CFlushableStorageKV partialStorage(partialBacking);
+    BOOST_CHECK(partialStorage.Write(ToBytes("a_key"), TBytes(64 * 1024, 0x11)));
+    BOOST_CHECK(partialStorage.Write(ToBytes("b_key"), TBytes(128 * 1024, 0x22)));
+    BOOST_CHECK(partialStorage.Write(ToBytes("c_key"), TBytes(256 * 1024, 0x33)));
+    BOOST_CHECK_EQUAL(partialStorage.SizeEstimate(), ComputeExpectedDynamicUsage(partialStorage.GetRaw()));
+
+    BOOST_CHECK(!partialStorage.Flush());
+    BOOST_CHECK_EQUAL(partialBacking.data.size(), 1U);
+    BOOST_CHECK_EQUAL(partialStorage.GetRaw().size(), 2U);
+    BOOST_CHECK_EQUAL(partialStorage.SizeEstimate(), ComputeExpectedDynamicUsage(partialStorage.GetRaw()));
+
+    // Retry succeeds after clearing the failure trigger and drains the remaining entries.
+    partialBacking.failOnCall = 0;
+    BOOST_CHECK(partialStorage.Flush());
+    BOOST_CHECK_EQUAL(partialBacking.data.size(), 3U);
+    BOOST_CHECK(partialStorage.GetRaw().empty());
+    BOOST_CHECK_EQUAL(partialStorage.SizeEstimate(), 0U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

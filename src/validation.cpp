@@ -3014,6 +3014,10 @@ bool CChainState::FlushStateToDisk(const CChainParams &chainparams,
                 cacheSize > std::max((9 * nTotalSpace) / 10, nTotalSpace - MAX_BLOCK_COINSDB_USAGE * 1024 * 1024);
             // The cache is over the limit, we have to write now.
             bool fCacheCritical = mode == FlushStateMode::IF_NEEDED && cacheSize > nTotalSpace;
+            // Use a bit more custom-state memory in normal usage.
+            const size_t memoryCacheSizeMax = IsInitialBlockDownload() ? nCustomMemUsage : (nCustomMemUsage << 1);
+            bool fCustomCacheCritical =
+                mode == FlushStateMode::IF_NEEDED && pcustomcsview && pcustomcsview->SizeEstimate() > memoryCacheSizeMax;
             // It's been a while since we wrote the block index to disk. Do this frequently, so we don't need to
             // redownload after a crash.
             bool fPeriodicWrite =
@@ -3022,8 +3026,8 @@ bool CChainState::FlushStateToDisk(const CChainParams &chainparams,
             bool fPeriodicFlush =
                 mode == FlushStateMode::PERIODIC && nNow > nLastFlush + (int64_t)DATABASE_FLUSH_INTERVAL * 1000000;
             // Combine all conditions that result in a full cache flush.
-            fDoFullFlush =
-                (mode == FlushStateMode::ALWAYS) || fCacheLarge || fCacheCritical || fPeriodicFlush || fFlushForPrune;
+            fDoFullFlush = (mode == FlushStateMode::ALWAYS) || fCacheLarge || fCacheCritical || fCustomCacheCritical ||
+                           fPeriodicFlush || fFlushForPrune;
             // Write blocks and block index to disk.
             if (fDoFullFlush || fPeriodicWrite) {
                 // Depend on nMinDiskSpace to ensure we can write block index
@@ -3060,13 +3064,9 @@ bool CChainState::FlushStateToDisk(const CChainParams &chainparams,
                 }
                 nLastWrite = nNow;
             }
-            // use a bit more memory in normal usage
-            const size_t memoryCacheSizeMax = IsInitialBlockDownload() ? nCustomMemUsage : (nCustomMemUsage << 1);
             const size_t historyBatchSize = GetHistoryDBSizeEstimate();
-            bool fMemoryCacheLarge = fDoFullFlush || (mode == FlushStateMode::IF_NEEDED &&
-                                                      pcustomcsview->SizeEstimate() > memoryCacheSizeMax);
             // Flush best chain related state. This can only be done if the blocks / block index write was also done.
-            if (fMemoryCacheLarge && !CoinsTip().GetBestBlock().IsNull()) {
+            if (fDoFullFlush && !CoinsTip().GetBestBlock().IsNull()) {
                 // Flush view first to estimate size on disk later
                 if (!pcustomcsview->Flush()) {
                     return AbortNode(state, "Failed to write db batch");
