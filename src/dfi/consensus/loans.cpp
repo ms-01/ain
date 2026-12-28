@@ -32,7 +32,7 @@ static Res PaybackWithCollateral(CCustomCSView &view,
                                  uint32_t height,
                                  uint64_t time,
                                  const Consensus::Params &consensus) {
-    const auto attributes = view.GetAttributes();
+    const auto attributes = view.GetAttributesConst();
 
     const auto dUsdToken = view.GetToken("DUSD");
     if (!dUsdToken) {

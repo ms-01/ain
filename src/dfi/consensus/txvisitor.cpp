@@ -440,7 +440,7 @@ Res CCustomTxVisitor::CollateralPctCheck(const bool hasDUSDLoans,
 
     if (isPostNext) {
         const CDataStructureV0 enabledKey{AttributeTypes::Vaults, VaultIDs::DUSDVault, VaultKeys::DUSDVaultEnabled};
-        auto attributes = mnview.GetAttributes();
+        const auto attributes = mnview.GetAttributesConst();
 
         auto DUSDVaultsAllowed = attributes->GetValue(enabledKey, false);
         if (DUSDVaultsAllowed && hasDUSDColl && !hasOtherColl) {

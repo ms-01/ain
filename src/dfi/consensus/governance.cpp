@@ -142,7 +142,7 @@ Res CGovernanceConsensus::operator()(const CGovernanceUnsetHeightMessage &obj) c
 
     const auto height = txCtx.GetHeight();
     auto &mnview = blockCtx.GetView();
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
 
     CDataStructureV0 key{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::GovUnset};
     if (!attributes->GetValue(key, false)) {
@@ -190,7 +190,7 @@ Res CGovernanceConsensus::operator()(const CGovernanceUnsetMessage &obj) const {
 
     const auto height = txCtx.GetHeight();
     auto &mnview = blockCtx.GetView();
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
 
     CDataStructureV0 key{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::GovUnset};
     if (!attributes->GetValue(key, false)) {
@@ -225,7 +225,7 @@ Res CGovernanceConsensus::operator()(const CGovernanceHeightMessage &obj) const 
     const auto &consensus = txCtx.GetConsensus();
     const auto height = txCtx.GetHeight();
     auto &mnview = blockCtx.GetView();
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
 
     if (obj.startHeight <= height) {
         return Res::Err("startHeight must be above the current block height");

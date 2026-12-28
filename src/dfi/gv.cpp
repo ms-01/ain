@@ -23,14 +23,14 @@ Res CGovView::SetVariable(const GovVariable &var) {
         }
         return Res::Ok();
     };
-    if (var.GetName() != "ATTRIBUTES") {
+    if (var.GetName() != ATTRIBUTES::TypeName()) {
         return WriteOrEraseVar(var);
     }
-    auto attributes = GetAttributes();
     auto &current = dynamic_cast<const ATTRIBUTES &>(var);
     if (current.changed.empty()) {
         return Res::Ok();
     }
+    auto attributes = GetAttributes();
     for (auto &key : current.changed) {
         auto it = current.attributes.find(key);
         if (it == current.attributes.end()) {
@@ -39,10 +39,21 @@ Res CGovView::SetVariable(const GovVariable &var) {
             attributes->attributes[key] = it->second;
         }
     }
-    return WriteOrEraseVar(*attributes);
+    auto res = WriteOrEraseVar(*attributes);
+    if (res) {
+        std::lock_guard<std::mutex> lock(attributesCacheMutex);
+        cachedAttributes = std::move(attributes);
+        attributesLocallyModified.store(true, std::memory_order_release);
+    } else {
+        InvalidateAttributesCache(/*locallyModified=*/true);
+    }
+    return res;
 }
 
 std::shared_ptr<GovVariable> CGovView::GetVariable(const std::string &name) const {
+    if (name == ATTRIBUTES::TypeName()) {
+        return GetAttributes();
+    }
     if (const auto var = GovVariable::Create(name)) {
         ReadBy<ByName>(var->GetName(), *var);
         return var;
@@ -158,10 +169,62 @@ void CGovView::EraseUnsetStoredVariables(const uint32_t height) {
     }
 }
 
-std::shared_ptr<ATTRIBUTES> CGovView::GetAttributes() const {
-    const auto var = GetVariable("ATTRIBUTES");
-    assert(var);
-    auto attributes = std::dynamic_pointer_cast<ATTRIBUTES>(var);
-    assert(attributes);
+const TBytes &CGovView::GetAttributesStorageKey() {
+    static const TBytes key = DbTypeToBytes(std::make_pair(ByName::prefix(), std::string(ATTRIBUTES::TypeName())));
+    return key;
+}
+
+std::shared_ptr<const ATTRIBUTES> CGovView::LoadAttributesUncached() const {
+    auto attributes = std::make_shared<ATTRIBUTES>();
+    ReadBy<ByName>(attributes->GetName(), *attributes);
     return attributes;
+}
+
+void CGovView::InvalidateAttributesCache(bool locallyModified) {
+    std::lock_guard<std::mutex> lock(attributesCacheMutex);
+    cachedAttributes.reset();
+    if (locallyModified) {
+        attributesLocallyModified.store(true, std::memory_order_release);
+    }
+}
+
+void CGovView::PropagateAttributesToParent(CGovView &parent) {
+    if (!attributesLocallyModified.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_ptr<const ATTRIBUTES> flushed;
+    {
+        std::lock_guard<std::mutex> lock(attributesCacheMutex);
+        flushed = std::move(cachedAttributes);
+        attributesLocallyModified.store(false, std::memory_order_release);
+    }
+    parent.OnAttributesFlushed(std::move(flushed));
+}
+
+void CGovView::OnAttributesFlushed(std::shared_ptr<const ATTRIBUTES> flushedAttributes) {
+    std::lock_guard<std::mutex> lock(attributesCacheMutex);
+    cachedAttributes = std::move(flushedAttributes);
+    if (GetParentGovView() != nullptr) {
+        attributesLocallyModified.store(true, std::memory_order_release);
+    }
+}
+
+std::shared_ptr<const ATTRIBUTES> CGovView::GetAttributesConst() const {
+    const CGovView *target = this;
+    while (!target->attributesLocallyModified.load(std::memory_order_acquire)) {
+        const CGovView *parent = target->GetParentGovView();
+        if (parent == nullptr) {
+            break;
+        }
+        target = parent;
+    }
+    std::lock_guard<std::mutex> lock(target->attributesCacheMutex);
+    if (!target->cachedAttributes) {
+        target->cachedAttributes = target->LoadAttributesUncached();
+    }
+    return target->cachedAttributes;
+}
+
+std::shared_ptr<ATTRIBUTES> CGovView::GetAttributes() const {
+    return GetAttributesConst()->Clone();
 }

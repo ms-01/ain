@@ -77,7 +77,7 @@ CAmount GetTokenCreationFee(int) {
 CAmount GetProposalCreationFee(int, const CCustomCSView &view, const CCreateProposalMessage &msg) {
     auto type = static_cast<CProposalType>(msg.type);
     auto options = static_cast<CProposalOption>(msg.options);
-    auto attributes = view.GetAttributes();
+    const auto attributes = view.GetAttributesConst();
 
     CDataStructureV0 CFPKey{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::CFPFee};
     CDataStructureV0 VOCKey{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::VOCFee};
@@ -927,6 +927,9 @@ bool CCustomCSView::Flush() {
         }
         shareDelta.clear();
     }
+    if (parentView != nullptr) {
+        PropagateAttributesToParent(*parentView);
+    }
     return true;
 }
 
@@ -1181,6 +1184,9 @@ void CCustomCSView::OnUndoTx(const uint256 &txid, uint32_t height) {
     }
     CUndo::Revert(GetStorage(), *undo);  // revert the changes of this tx
     ApplyUndoToShareIndex(*undo);
+    if (undo->before.find(GetAttributesStorageKey()) != undo->before.end()) {
+        InvalidateAttributesCache(/*locallyModified=*/true);
+    }
     DelUndo(UndoKey{height, txid});      // erase undo data, it served its purpose
 }
 
@@ -1656,7 +1662,7 @@ uint256 CCustomCSView::MerkleRoot() {
 
 // FIXME: this returns true if *any* of the tokenIds is locked. feels wrong.
 bool CCustomCSView::AreTokensLocked(const std::set<uint32_t> &tokenIds) const {
-    const auto attributes = GetAttributes();
+    const auto attributes = GetAttributesConst();
 
     for (const auto &tokenId : tokenIds) {
         CDataStructureV0 lockKey{AttributeTypes::Locks, ParamIDs::TokenID, tokenId};
@@ -1735,7 +1741,7 @@ std::map<CKeyID, CKey> AmISignerNow(int height, const CAnchorData::CTeam &team) 
 }
 
 std::optional<CLoanView::CLoanSetLoanTokenImpl> CCustomCSView::GetLoanTokenFromAttributes(const DCT_ID &id) const {
-    const auto attributes = GetAttributes();
+    const auto attributes = GetAttributesConst();
     CDataStructureV0 pairKey{AttributeTypes::Token, id.v, TokenKeys::FixedIntervalPriceId};
     CDataStructureV0 interestKey{AttributeTypes::Token, id.v, TokenKeys::LoanMintingInterest};
     CDataStructureV0 mintableKey{AttributeTypes::Token, id.v, TokenKeys::LoanMintingEnabled};
@@ -1756,7 +1762,7 @@ std::optional<CLoanView::CLoanSetLoanTokenImpl> CCustomCSView::GetLoanTokenFromA
 
 std::optional<CLoanView::CLoanSetCollateralTokenImpl> CCustomCSView::GetCollateralTokenFromAttributes(
     const DCT_ID &id) const {
-    const auto attributes = GetAttributes();
+    const auto attributes = GetAttributesConst();
     CLoanSetCollateralTokenImplementation collToken;
 
     CDataStructureV0 pairKey{AttributeTypes::Token, id.v, TokenKeys::FixedIntervalPriceId};
@@ -1779,19 +1785,19 @@ std::optional<CLoanView::CLoanSetCollateralTokenImpl> CCustomCSView::GetCollater
 }
 
 uint32_t CCustomCSView::GetVotingPeriodFromAttributes() const {
-    const auto attributes = GetAttributes();
+    const auto attributes = GetAttributesConst();
     CDataStructureV0 votingKey{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::VotingPeriod};
     return attributes->GetValue(votingKey, Params().GetConsensus().props.votingPeriod);
 }
 
 uint32_t CCustomCSView::GetEmergencyPeriodFromAttributes(const CProposalType &type) const {
-    const auto attributes = GetAttributes();
+    const auto attributes = GetAttributesConst();
     CDataStructureV0 VOCKey{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::VOCEmergencyPeriod};
     return attributes->GetValue(VOCKey, Params().GetConsensus().props.emergencyPeriod);
 }
 
 CAmount CCustomCSView::GetApprovalThresholdFromAttributes(const CProposalType &type) const {
-    const auto attributes = GetAttributes();
+    const auto attributes = GetAttributesConst();
     CDataStructureV0 CFPKey{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::CFPApprovalThreshold};
     CDataStructureV0 VOCKey{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::VOCApprovalThreshold};
 
@@ -1806,7 +1812,7 @@ CAmount CCustomCSView::GetApprovalThresholdFromAttributes(const CProposalType &t
 }
 
 CAmount CCustomCSView::GetQuorumFromAttributes(const CProposalType &type, bool emergency) const {
-    const auto attributes = GetAttributes();
+    const auto attributes = GetAttributesConst();
 
     CDataStructureV0 quorumKey{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::Quorum};
     CDataStructureV0 vocEmergencyQuorumKey{
@@ -1820,7 +1826,7 @@ CAmount CCustomCSView::GetQuorumFromAttributes(const CProposalType &type, bool e
 }
 
 CAmount CCustomCSView::GetFeeBurnPctFromAttributes() const {
-    const auto attributes = GetAttributes();
+    const auto attributes = GetAttributesConst();
 
     CDataStructureV0 feeBurnPctKey{AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::FeeBurnPct};
 

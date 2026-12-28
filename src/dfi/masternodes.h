@@ -574,6 +574,7 @@ private:
 protected:
     CHistoryWriters writers;
 
+    const CGovView *GetParentGovView() const override { return parentView; }
     void OnShareSet(DCT_ID const &poolId, const CScript &provider, uint32_t height) override;
     void OnShareDel(DCT_ID const &poolId, const CScript &provider) override;
 

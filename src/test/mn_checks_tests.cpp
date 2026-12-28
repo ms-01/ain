@@ -1094,4 +1094,79 @@ BOOST_AUTO_TEST_CASE(mn_checks_pool_swap_paths_execute_and_swap_to_dfi_dusd) {
     }
 }
 
+BOOST_AUTO_TEST_CASE(mn_checks_apply_custom_tx_pre_post_df22_opreturn_guard) {
+    LOCK(cs_main);
+    CCustomCSView mnview(*pcustomcsview);
+    Consensus::Params consensus = Params().GetConsensus();
+    consensus.DF22MetachainHeight = 1000;
+
+    // Populate ATTRIBUTES with 500 keys + a tight CoreOPReturn limit (20 bytes)
+    auto attrs = mnview.GetAttributes();
+    for (uint32_t id = 1; id <= 500; ++id) {
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, id, TokenKeys::LoanMintingInterest},
+                        CAmount{static_cast<int64_t>(id) * 1000});
+    }
+    attrs->SetValue(CDataStructureV0{AttributeTypes::Rules, RulesIDs::TXRules, RulesKeys::CoreOPReturn}, uint64_t{20});
+    BOOST_REQUIRE(mnview.SetVariable(*attrs).ok);
+
+    // Plain UTXO tx (CustomTxType::None) with a 100-byte OP_RETURN payload (exceeds 20-byte limit)
+    CCoinsViewCache coins(&::ChainstateActive().CoinsTip());
+    CMutableTransaction mtx;
+    mtx.vin.emplace_back(COutPoint(NextCheckTx(), 0));
+    mtx.vout.emplace_back(0, CScript() << OP_RETURN << std::vector<unsigned char>(100, 0x42));
+    mtx.vout.emplace_back(COIN, MakeCheckScript(0x77));
+    const CTransaction oversizedTx(mtx);
+
+    // Below DF22MetachainHeight: OP_RETURN limits are not enforced and lookup is skipped
+    {
+        BlockContext blockCtx{999, 10000, consensus, &mnview, /*enabled=*/false};
+        TransactionContext txCtx{coins, oversizedTx, blockCtx};
+        const auto res = ApplyCustomTx(blockCtx, txCtx);
+        BOOST_CHECK_MESSAGE(res.ok, res.msg);
+    }
+
+    // At DF22MetachainHeight: OP_RETURN limits are enforced identically
+    {
+        BlockContext blockCtx{1000, 10000, consensus, &mnview, /*enabled=*/false};
+        TransactionContext txCtx{coins, oversizedTx, blockCtx};
+        const auto res = ApplyCustomTx(blockCtx, txCtx);
+        BOOST_CHECK(!res.ok);
+        BOOST_CHECK_EQUAL(res.code, CustomTxErrCodes::Fatal);
+        BOOST_CHECK(res.msg.find("OP_RETURN size check: vout[0] Core failure") != std::string::npos);
+    }
+
+    // Plain UTXO tx within limit passes at DF22MetachainHeight
+    CMutableTransaction smallMtx;
+    smallMtx.vin.emplace_back(COutPoint(NextCheckTx(), 0));
+    smallMtx.vout.emplace_back(COIN, MakeCheckScript(0x78));
+    const CTransaction plainTx(smallMtx);
+    {
+        BlockContext blockCtx{1000, 10000, consensus, &mnview, /*enabled=*/false};
+        TransactionContext txCtx{coins, plainTx, blockCtx};
+        const auto res = ApplyCustomTx(blockCtx, txCtx);
+        BOOST_CHECK_MESSAGE(res.ok, res.msg);
+    }
+
+    // Microbenchmark: ApplyCustomTx on plain UTXO tx pre-DF22 vs post-DF22 (cached)
+    constexpr int kIters = 10000;
+    const int64_t tPre = GetTimeMicros();
+    for (int i = 0; i < kIters; ++i) {
+        BlockContext blockCtx{999, 10000, consensus, &mnview, /*enabled=*/false};
+        TransactionContext txCtx{coins, plainTx, blockCtx};
+        BOOST_REQUIRE(ApplyCustomTx(blockCtx, txCtx).ok);
+    }
+    const int64_t preDf22Us = GetTimeMicros() - tPre;
+
+    const int64_t tPost = GetTimeMicros();
+    for (int i = 0; i < kIters; ++i) {
+        BlockContext blockCtx{1000, 10000, consensus, &mnview, /*enabled=*/false};
+        TransactionContext txCtx{coins, plainTx, blockCtx};
+        BOOST_REQUIRE(ApplyCustomTx(blockCtx, txCtx).ok);
+    }
+    const int64_t postDf22Us = GetTimeMicros() - tPost;
+
+    BOOST_TEST_MESSAGE("ApplyCustomTx plain-UTXO microbenchmark (" << kIters << " iters, 500-key ATTRIBUTES): pre_df22="
+                       << preDf22Us << "us, post_df22_cached=" << postDf22Us << "us");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -23,7 +23,7 @@ static bool IsTransferDomainEnabled(const int height, const CCustomCSView &view,
     }
 
     const CDataStructureV0 enabledKey{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::TransferDomain};
-    auto attributes = view.GetAttributes();
+    const auto attributes = view.GetAttributesConst();
     return attributes->GetValue(enabledKey, false);
 }
 
