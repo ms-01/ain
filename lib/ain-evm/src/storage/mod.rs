@@ -225,6 +225,18 @@ impl Storage {
         }
         self.cache.put_latest_block(Some(block))
     }
+
+    #[cfg(test)]
+    pub(crate) fn get_block_deployed_code_hash(
+        &self,
+        block_number: U256,
+        address: H160,
+    ) -> Result<Option<H256>> {
+        let cf = self
+            .blockstore
+            .column::<db::columns::BlockDeployedCodeHashes>();
+        Ok(cf.get(&(block_number, address))?)
+    }
 }
 
 impl Storage {

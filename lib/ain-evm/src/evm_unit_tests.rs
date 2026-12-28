@@ -34,7 +34,7 @@ use crate::{
     },
     core::{EVMCoreService, EthCallArgs},
     executor::{AinExecutor, ExecutorContext},
-    storage::{traits::BlockStorage, Storage},
+    storage::Storage,
     transaction::{
         cache::{SignedTxCache, TransactionCache, TxValidationCache},
         system::TransferDirection,
@@ -246,6 +246,24 @@ fn backend_account_code_storage_commit_and_restore() {
     let new_root = backend.commit(false).unwrap();
     assert_ne!(new_root, GENESIS_STATE_ROOT);
     let _ro = backend.ro_handle();
+    drop(_ro);
+
+    // Deployed code is buffered on EVMBackend until explicitly persisted
+    let deployed_codes = backend.take_deployed_codes();
+    assert_eq!(deployed_codes.len(), 1);
+    assert_eq!(deployed_codes[0].0, addr);
+    assert_eq!(deployed_codes[0].2, code);
+    assert_eq!(
+        storage
+            .get_code_by_hash(addr, deployed_codes[0].1)
+            .unwrap(),
+        None
+    );
+    for (code_addr, code_hash, code_bytes) in deployed_codes {
+        storage
+            .put_code(U256::from(5), code_addr, code_hash, code_bytes)
+            .unwrap();
+    }
 
     // Restore from committed root with empty overlay and verify persistence
     let restored = EVMBackend::from_root(
@@ -530,6 +548,11 @@ fn backend_overlay_delete_then_write_pre_and_post_df25() {
         assert!(!backend.exists_with_df25(still_empty, true));
 
         let root = backend.commit_with_df25(false, true).unwrap();
+        for (code_addr, code_hash, code_bytes) in backend.take_deployed_codes() {
+            storage
+                .put_code(U256::from(10), code_addr, code_hash, code_bytes)
+                .unwrap();
+        }
         let restored = EVMBackend::from_root(
             root,
             Arc::clone(&trie_store),
@@ -683,6 +706,11 @@ fn backend_overlay_selfdestruct_then_read_and_recreate_post_df25() {
     );
 
     let root2 = block2.commit_with_df25(false, true).unwrap();
+    for (code_addr, code_hash, code_bytes) in block2.take_deployed_codes() {
+        storage
+            .put_code(U256::from(21), code_addr, code_hash, code_bytes)
+            .unwrap();
+    }
     let restored = EVMBackend::from_root(
         root2,
         Arc::clone(&trie_store),
@@ -1144,16 +1172,18 @@ fn core_service_state_queries_nonces_and_call() {
         )
         .unwrap();
     let state_root = backend.commit(false).unwrap();
+    let deployed_codes = backend.take_deployed_codes();
 
-    // Persist a block with this state_root
+    // Persist a block with this state_root and its deployed codes atomically
     let header = sample_header(0, state_root, Vec::new());
     let block: Block<TransactionV2> = Block {
         header,
         transactions: Vec::new(),
         ommers: Vec::new(),
     };
-    storage.put_block(&block).unwrap();
-    storage.put_latest_block(Some(&block)).unwrap();
+    storage
+        .commit_block(&block, &[], &std::collections::HashMap::new(), &deployed_codes)
+        .unwrap();
 
     assert_eq!(core.get_latest_state_root().unwrap(), state_root);
     assert_eq!(core.get_balance(addr, state_root).unwrap(), U256::from(555));
@@ -1979,6 +2009,134 @@ fn execute_tx_transferdomain_and_dst20_nonce_and_codehash_checks() {
     assert!(
         err.contains("transferdomain account codehash mismatch"),
         "expected codehash mismatch, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn backend_selfdestruct_preserves_ancestor_storage_trie() {
+    for df25_active in [false, true] {
+        let (_guard, mut backend, trie_store, storage, dir) = new_backend(Vicinity {
+            block_number: U256::from(1),
+            ..Vicinity::default()
+        });
+        let contract = H160::from_low_u64_be(0x30701);
+        let slot1 = H256::from_low_u64_be(1);
+        let val1 = H256::from_low_u64_be(0xdeadbeef);
+        let slot2 = H256::from_low_u64_be(2);
+        let val2 = H256::from_low_u64_be(0xcafebabe);
+        let code = vec![0x60, 0x01, 0x60, 0x00, 0x55];
+
+        backend
+            .apply_with_df25(
+                contract,
+                Some(Basic {
+                    balance: U256::from(1_000),
+                    nonce: U256::from(1),
+                }),
+                Some(code.clone()),
+                vec![(slot1, val1), (slot2, val2)],
+                true,
+                df25_active,
+            )
+            .unwrap();
+        let ancestor_root = backend.commit_with_df25(false, df25_active).unwrap();
+
+        // Simulate SELFDESTRUCT / account deletion in a subsequent block with is_miner = false
+        let mut child_backend = EVMBackend::from_root(
+            ancestor_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity {
+                block_number: U256::from(2),
+                ..Vicinity::default()
+            },
+            None,
+        )
+        .unwrap();
+        child_backend.apply_backend_with_df25(
+            vec![Apply::<Vec<(H256, H256)>>::Delete { address: contract }],
+            Vec::new(),
+            true,
+            df25_active,
+        );
+        let deleted_root = child_backend.commit_with_df25(false, df25_active).unwrap();
+        assert_ne!(deleted_root, ancestor_root);
+
+        // At deleted_root, the account must be removed from state trie
+        let at_deleted = EVMBackend::from_root(
+            deleted_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+        assert!(!at_deleted.exists_with_df25(contract, df25_active));
+        assert_eq!(at_deleted.storage_with_df25(contract, slot1, df25_active), H256::zero());
+
+        // At ancestor_root, the contract and its storage trie must remain restorable
+        let at_ancestor = EVMBackend::from_root(
+            ancestor_root,
+            Arc::clone(&trie_store),
+            Arc::clone(&storage),
+            Vicinity::default(),
+            None,
+        )
+        .unwrap();
+        assert!(at_ancestor.exists_with_df25(contract, df25_active));
+        assert_eq!(at_ancestor.storage_with_df25(contract, slot1, df25_active), val1);
+        assert_eq!(at_ancestor.storage_with_df25(contract, slot2, df25_active), val2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn genesis_state_root_from_json_persists_contract_codes() {
+    let (_guard, trie_store, storage, dir) = new_temp_storage();
+    let contract_addr = H160::from_low_u64_be(0x30702);
+    let genesis_code = vec![0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+    let genesis_json = format!(
+        r#"{{
+            "alloc": {{
+                "{contract_addr:x}": {{
+                    "balance": "0x10",
+                    "code": [96, 42, 96, 0, 82, 96, 32, 96, 0, 243]
+                }}
+            }}
+        }}"#
+    );
+    let json_path = dir.join("genesis.json");
+    std::fs::write(&json_path, genesis_json).unwrap();
+
+    let (state_root, _genesis) =
+        TrieDBStore::genesis_state_root_from_json(&trie_store, &storage, json_path).unwrap();
+    assert_ne!(state_root, GENESIS_STATE_ROOT);
+
+    let restored = EVMBackend::from_root(
+        state_root,
+        Arc::clone(&trie_store),
+        Arc::clone(&storage),
+        Vicinity::default(),
+        None,
+    )
+    .unwrap();
+    let account = restored.get_account(&contract_addr).unwrap();
+    assert!(!account.code_hash.is_zero());
+    assert_eq!(restored.code(contract_addr), genesis_code);
+    assert_eq!(
+        storage
+            .get_code_by_hash(contract_addr, account.code_hash)
+            .unwrap(),
+        Some(genesis_code)
+    );
+    assert_eq!(
+        storage
+            .get_block_deployed_code_hash(U256::zero(), contract_addr)
+            .unwrap(),
+        Some(account.code_hash)
     );
 
     let _ = std::fs::remove_dir_all(dir);

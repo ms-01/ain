@@ -1,5 +1,5 @@
 use ethereum::{Block, ReceiptV3, TransactionV2};
-use ethereum_types::{Bloom, H160, U256};
+use ethereum_types::{Bloom, H160, H256, U256};
 
 use crate::{
     backend::{EVMBackend, Vicinity},
@@ -44,6 +44,7 @@ impl TemplateTxItem {
 pub struct BlockData {
     pub block: Block<TransactionV2>,
     pub receipts: Vec<Receipt>,
+    pub deployed_codes: Vec<(H160, H256, Vec<u8>)>,
 }
 
 /// The `BlockTemplateData` contains:
@@ -175,7 +176,7 @@ mod tests {
         EIP658ReceiptData, LegacyTransaction, ReceiptV3, TransactionAction, TransactionSignature,
         TransactionV2,
     };
-    use ethereum_types::{Bloom, H160, U256};
+    use ethereum_types::{Bloom, H160, H256, U256};
 
     use super::*;
     use crate::{

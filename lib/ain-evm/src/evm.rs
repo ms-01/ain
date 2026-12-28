@@ -237,6 +237,7 @@ impl EVMServices {
             .add_balance(beneficiary, total_priority_fees)?;
 
         let state_root = executor.commit(is_miner)?;
+        let deployed_codes = executor.backend.take_deployed_codes();
 
         let extra_data = format!("DFI: {}", template.ctx.dvm_block).into_bytes();
         let block = Block::new(
@@ -270,7 +271,11 @@ impl EVMServices {
             block.header.number,
             base_fee,
         )?;
-        template.block_data = Some(BlockData { block, receipts });
+        template.block_data = Some(BlockData {
+            block,
+            receipts,
+            deployed_codes,
+        });
 
         Ok(FinalizedBlockInfo {
             block_hash,
@@ -287,7 +292,12 @@ impl EVMServices {
     /// across all usages. Note: To be replaced with a proper lock flow later.
     ///
     pub unsafe fn commit_block(&self, template: &BlockTemplate) -> Result<()> {
-        let Some(BlockData { block, receipts }) = template.block_data.clone() else {
+        let Some(BlockData {
+            block,
+            receipts,
+            deployed_codes,
+        }) = template.block_data.clone()
+        else {
             return Err(format_err!("no constructed EVM block exist in template id").into());
         };
 
@@ -298,7 +308,7 @@ impl EVMServices {
 
         let logs_map = LogService::build_logs_map(&receipts, block.header.number)?;
         self.storage
-            .commit_block(&block, &receipts, &logs_map, &[])?;
+            .commit_block(&block, &receipts, &logs_map, &deployed_codes)?;
         self.subscriptions
             .send(Notification::Block(block.header.hash()))?;
         self.core.clear_account_nonce();
@@ -932,5 +942,172 @@ mod tests {
         assert_eq!(latest_hash.to_fixed_bytes(), finalized.block_hash);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn construct_block_defers_put_code_until_commit_block() {
+        let (_guard, services, trie_store, dir) = make_test_services();
+        let base_fee = U256::from(10_000_000_000u64);
+        let beneficiary = H160::from_low_u64_be(0xbee);
+        let miner_contract = H160::from_low_u64_be(0x30710);
+        let validator_contract = H160::from_low_u64_be(0x30711);
+        let miner_code = vec![0x60, 0x01, 0x60, 0x00, 0xf3];
+        let validator_code = vec![0x60, 0x02, 0x60, 0x00, 0xf3];
+
+        let make_template = |block_number: U256| {
+            let vicinity = Vicinity {
+                beneficiary,
+                block_number,
+                timestamp: 1_700_000_020,
+                block_gas_limit: U256::from(30_000_000),
+                block_base_fee_per_gas: base_fee,
+                dvm_block: Some(2),
+                ..Vicinity::default()
+            };
+            let backend = EVMBackend::from_root(
+                GENESIS_STATE_ROOT,
+                Arc::clone(&trie_store),
+                Arc::clone(&services.storage),
+                vicinity.clone(),
+                None,
+            )
+            .unwrap();
+            BlockTemplate::new(vicinity, BlockContext::new_for_test(2, 30_000_000), backend)
+        };
+
+        // 1. Miner template: deploy code, construct block, then discard without commit_block
+        let mut miner_template = make_template(U256::one());
+        {
+            let mut exec = AinExecutor::new(&mut miner_template.backend);
+            exec.deploy_contract(miner_contract, Bytes::from(miner_code.clone()), vec![])
+                .unwrap();
+        }
+        // Intra-block code() resolves from overlay while Storage remains empty
+        assert_eq!(
+            evm::backend::Backend::code(&miner_template.backend, miner_contract),
+            miner_code
+        );
+        let miner_code_hash = miner_template
+            .backend
+            .get_account(&miner_contract)
+            .unwrap()
+            .code_hash;
+        assert_eq!(
+            services
+                .storage
+                .get_code_by_hash(miner_contract, miner_code_hash)
+                .unwrap(),
+            None
+        );
+
+        unsafe {
+            services
+                .construct_block_in_template(&mut miner_template, true)
+                .unwrap();
+        }
+        assert_eq!(
+            miner_template
+                .block_data
+                .as_ref()
+                .unwrap()
+                .deployed_codes,
+            vec![(miner_contract, miner_code_hash, miner_code.clone())]
+        );
+        // Uncommitted miner template must write zero entries to AddressCodeMap and BlockDeployedCodeHashes
+        assert_eq!(
+            services
+                .storage
+                .get_code_by_hash(miner_contract, miner_code_hash)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            services
+                .storage
+                .get_block_deployed_code_hash(U256::one(), miner_contract)
+                .unwrap(),
+            None
+        );
+        drop(miner_template);
+
+        // 2. Validator template: construct block -> still zero entries -> commit_block -> persisted
+        let mut validator_template = make_template(U256::one());
+        {
+            let mut exec = AinExecutor::new(&mut validator_template.backend);
+            exec.deploy_contract(
+                validator_contract,
+                Bytes::from(validator_code.clone()),
+                vec![],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            evm::backend::Backend::code(&validator_template.backend, validator_contract),
+            validator_code
+        );
+        let validator_code_hash = validator_template
+            .backend
+            .get_account(&validator_contract)
+            .unwrap()
+            .code_hash;
+
+        unsafe {
+            services
+                .construct_block_in_template(&mut validator_template, false)
+                .unwrap();
+        }
+        assert_eq!(
+            validator_template
+                .block_data
+                .as_ref()
+                .unwrap()
+                .deployed_codes,
+            vec![(
+                validator_contract,
+                validator_code_hash,
+                validator_code.clone()
+            )]
+        );
+        assert_eq!(
+            services
+                .storage
+                .get_code_by_hash(validator_contract, validator_code_hash)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            services
+                .storage
+                .get_block_deployed_code_hash(U256::one(), validator_contract)
+                .unwrap(),
+            None
+        );
+
+        // Now commit_block atomically persists AddressCodeMap + BlockDeployedCodeHashes
+        unsafe { services.commit_block(&validator_template).unwrap() };
+        assert_eq!(
+            services
+                .storage
+                .get_code_by_hash(validator_contract, validator_code_hash)
+                .unwrap(),
+            Some(validator_code)
+        );
+        assert_eq!(
+            services
+                .storage
+                .get_block_deployed_code_hash(U256::one(), validator_contract)
+                .unwrap(),
+            Some(validator_code_hash)
+        );
+        // Discarded miner template code must still not exist in Storage
+        assert_eq!(
+            services
+                .storage
+                .get_code_by_hash(miner_contract, miner_code_hash)
+                .unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

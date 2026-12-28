@@ -202,6 +202,7 @@ pub struct EVMBackend {
     storage: Arc<Storage>,
     pub vicinity: Vicinity,
     overlay: Overlay,
+    deployed_codes: Vec<(H160, H256, Vec<u8>)>,
 }
 
 impl EVMBackend {
@@ -223,7 +224,12 @@ impl EVMBackend {
             storage,
             vicinity,
             overlay: overlay.unwrap_or_default(),
+            deployed_codes: Vec::new(),
         })
+    }
+
+    pub fn take_deployed_codes(&mut self) -> Vec<(H160, H256, Vec<u8>)> {
+        std::mem::take(&mut self.deployed_codes)
     }
 
     pub fn increase_tx_count(&mut self) {
@@ -321,7 +327,7 @@ impl EVMBackend {
 
     pub(crate) fn apply_overlay_with_df25(
         &mut self,
-        is_miner: bool,
+        _is_miner: bool,
         df25_active: bool,
     ) -> Result<()> {
         if df25_active {
@@ -329,12 +335,10 @@ impl EVMBackend {
                 self.state.remove(address.as_bytes()).map_err(|e| {
                     BackendError::TrieError(format!("Error removing address in state: {e}"))
                 })?;
-
-                if !is_miner {
-                    self.trie_store.trie_db.trie_remove(address.as_bytes());
-                }
             }
         }
+
+        let mut deployed_codes = Vec::new();
 
         for (
             address,
@@ -358,10 +362,6 @@ impl EVMBackend {
                 self.state.remove(address.as_bytes()).map_err(|e| {
                     BackendError::TrieError(format!("Error removing address in state: {e}"))
                 })?;
-
-                if !is_miner {
-                    self.trie_store.trie_db.trie_remove(address.as_bytes());
-                }
 
                 continue;
             }
@@ -387,12 +387,7 @@ impl EVMBackend {
             }
 
             if let Some(code) = code {
-                self.storage.put_code(
-                    self.vicinity.block_number,
-                    address,
-                    account.code_hash,
-                    code,
-                )?;
+                deployed_codes.push((address, account.code_hash, code));
             }
 
             self.state
@@ -400,6 +395,7 @@ impl EVMBackend {
                 .map_err(|e| BackendError::TrieError(format!("{e}")))?;
         }
 
+        self.deployed_codes.extend(deployed_codes);
         self.overlay.deletes.clear();
         self.overlay.creates.clear();
         Ok(())

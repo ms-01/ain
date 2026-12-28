@@ -1,6 +1,6 @@
 use std::{fs, io::BufReader, path::PathBuf, sync::Arc};
 
-use ethereum_types::H256;
+use ethereum_types::{H256, U256};
 use evm::backend::{Backend, Basic};
 use log::debug;
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,9 @@ impl TrieDBStore {
         }
 
         let state_root = backend.commit(false)?;
+        for (address, code_hash, code) in backend.take_deployed_codes() {
+            storage.put_code(U256::zero(), address, code_hash, code)?;
+        }
         debug!("Loaded genesis state_root : {:#x}", state_root);
         Ok((state_root, genesis))
     }
