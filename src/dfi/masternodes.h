@@ -30,7 +30,11 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 class CAccountHistoryStorage;
 class CBlockIndex;
@@ -530,6 +534,29 @@ class CCustomCSView : public CMasternodesView,
     // clang-format on
 
 private:
+    struct ScriptBytesHasher {
+        std::size_t operator()(const CScript &script) const noexcept {
+            return std::hash<std::string_view>{}(
+                std::string_view(reinterpret_cast<const char *>(script.data()), script.size()));
+        }
+    };
+
+public:
+    using ShareHeightEntry = std::pair<DCT_ID, uint32_t>;
+    using ShareDeltaEntry = std::pair<DCT_ID, std::optional<uint32_t>>;
+
+private:
+    using BaseShareIndexMap = std::unordered_map<CScript, std::vector<ShareHeightEntry>, ScriptBytesHasher>;
+    using ShareDeltaMap = std::unordered_map<CScript, std::vector<ShareDeltaEntry>, ScriptBytesHasher>;
+
+    CCustomCSView *parentView{nullptr};
+    bool shareIndexEnabled{false};
+    BaseShareIndexMap baseShareIndex;
+    ShareDeltaMap shareDelta;
+
+    void BuildShareIndex();
+    void ApplyUndoToShareIndex(const CUndo &undo);
+
     Res PopulateLoansData(CVaultAssets &result,
                           const CVaultId &vaultId,
                           uint32_t height,
@@ -546,6 +573,9 @@ private:
 
 protected:
     CHistoryWriters writers;
+
+    void OnShareSet(DCT_ID const &poolId, const CScript &provider, uint32_t height) override;
+    void OnShareDel(DCT_ID const &poolId, const CScript &provider) override;
 
 public:
     // Increase version when underlaying tables are changed
@@ -566,6 +596,14 @@ public:
                   CVaultHistoryStorage *vaultView);
 
     ~CCustomCSView() = default;
+
+    bool Flush() override;
+
+    bool GetOwnerShares(const CScript &owner, std::vector<ShareHeightEntry> &shares) const;
+    bool IsShareIndexEnabled() const { return shareIndexEnabled; }
+    size_t GetShareIndexOwnerCount() const;
+    size_t GetShareIndexEntryCount() const;
+    size_t GetShareIndexMemoryUsage() const;
 
     // cause depends on current mns:
     CTeamView::CTeam CalcNextTeam(int height, const uint256 &stakeModifier);

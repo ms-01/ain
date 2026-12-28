@@ -346,6 +346,9 @@ Res CCustomTxVisitor::DelShares(const CScript &owner, const TAmounts &balances) 
 void CCustomTxVisitor::CalculateOwnerRewards(const CScript &owner) const {
     const auto height = txCtx.GetHeight();
     auto &mnview = blockCtx.GetView();
+    if (mnview.GetBalancesHeight(owner) >= height) {
+        return;
+    }
 
     CCustomCSView view(mnview);
     view.CalculateOwnerRewards(owner, height);

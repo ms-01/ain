@@ -102,6 +102,7 @@ CAccountsHistoryWriter::CAccountsHistoryWriter(CCustomCSView &storage,
                                                const uint256 &txid,
                                                uint8_t type)
     : CStorageView(new CFlushableStorageKV(static_cast<CStorageKV &>(storage.GetStorage()))),
+      CCustomCSView(storage),
       height(height),
       txn(txn),
       txid(txid),

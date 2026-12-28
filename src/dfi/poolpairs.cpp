@@ -1100,6 +1100,7 @@ std::pair<CAmount, CAmount> CPoolPairView::UpdatePoolRewards(
 
 Res CPoolPairView::SetShare(DCT_ID const &poolId, const CScript &provider, uint32_t height) {
     WriteBy<ByShare>(PoolShareKey{poolId, provider}, height);
+    OnShareSet(poolId, provider, height);
     return Res::Ok();
 }
 
@@ -1192,6 +1193,7 @@ TotalCommissionPerShareValue CPoolPairView::GetTotalCommissionPerShare(const Tot
 
 Res CPoolPairView::DelShare(DCT_ID const &poolId, const CScript &provider) {
     EraseBy<ByShare>(PoolShareKey{poolId, provider});
+    OnShareDel(poolId, provider);
     return Res::Ok();
 }
 
