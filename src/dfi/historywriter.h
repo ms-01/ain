@@ -113,7 +113,7 @@ public:
     void SubVaultCollateral(const CTokenAmount &amount, const uint256 &vaultID);
 
     void ClearState();
-    void FlushDB();
+    bool FlushDB();
     void Flush(const uint32_t height,
                const uint256 &txid,
                const uint32_t txn,

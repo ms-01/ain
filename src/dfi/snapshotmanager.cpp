@@ -111,6 +111,7 @@ static void ReturnSnapshot(T &db, U &snapshot, V &checkedMap) {
 template <typename T, typename U>
 static void SetCurrentSnapshot(T &db, U &currentSnapshot, SnapshotType type, const CBlockIndex *block) {
     if (db) {
+        db->Flush();
         // Get database snapshot
         const auto snapshot = db->GetStorage().CreateLevelDBSnapshot();
 
@@ -168,6 +169,7 @@ std::pair<MapKV, std::unique_ptr<CStorageLevelDB>> CSnapshotManager::GetGlobalVi
 }
 
 std::unique_ptr<CCheckedOutSnapshot> CSnapshotManager::GetGlobalHistorySnapshot() {
+    paccountHistoryDB->Flush();
     // Get database snapshot and flushable storage changed map
     auto snapshot = paccountHistoryDB->GetStorage().CreateLevelDBSnapshot();
 
@@ -186,6 +188,7 @@ std::unique_ptr<CCheckedOutSnapshot> CSnapshotManager::GetGlobalHistorySnapshot(
 }
 
 std::unique_ptr<CCheckedOutSnapshot> CSnapshotManager::GetGlobalVaultSnapshot() {
+    pvaultHistoryDB->Flush();
     // Get database snapshot and flushable storage changed map
     auto snapshot = pvaultHistoryDB->GetStorage().CreateLevelDBSnapshot();
 

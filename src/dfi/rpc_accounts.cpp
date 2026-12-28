@@ -1781,6 +1781,7 @@ UniValue listburnhistory(const JSONRPCRequest &request) {
 
     {
         LOCK(cs_main);
+        pburnHistoryDB->Flush();
         pburnHistoryDB->ForEachAccountHistory(shouldContinueToNextAccountHistory, {}, maxBlockHeight);
     }
 
@@ -2598,6 +2599,7 @@ UniValue getburninfo(const JSONRPCRequest &request) {
     BufferPool<CGetBurnInfoResult> resultsPool{nWorkers};
 
     LOCK(cs_main);  // Lock for pburnHistoryDB
+    pburnHistoryDB->Flush();
 
     auto &pool = DfTxTaskPool->pool;
     auto processedHeight = initialResult.height;

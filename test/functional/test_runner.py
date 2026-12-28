@@ -436,6 +436,7 @@ BASE_SCRIPTS = [
     "feature_checkpoint.py",
     "rpc_getmininginfo.py",
     "feature_burn_address.py",
+    "feature_history_ibd_batch.py",
     "feature_eunos_balances.py",
     "feature_sendutxosfrom.py",
     "feature_testpoolswap.py",
