@@ -558,7 +558,13 @@ mod tests {
                     .apply(addr, Some(basic), code, BTreeMap::new(), false)
                     .expect("apply account");
             }
-            backend.commit(false).expect("commit")
+            let root = backend.commit(false).expect("commit");
+            for (address, code_hash, code) in backend.take_deployed_codes() {
+                self.storage
+                    .put_code(U256::zero(), address, code_hash, code)
+                    .expect("put_code");
+            }
+            root
         }
 
         fn store_block(&self, number: u64, parent_hash: H256, state_root: H256) -> BlockAny {
