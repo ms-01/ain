@@ -227,7 +227,7 @@ private:
 // Flushable Key-Value Storage Iterator
 class CFlushableStorageKVIterator : public CStorageKVIterator {
 public:
-    explicit CFlushableStorageKVIterator(std::unique_ptr<CStorageKVIterator>&& pIt, MapKV& map) : map(map), pIt(std::move(pIt)) {
+    explicit CFlushableStorageKVIterator(std::unique_ptr<CStorageKVIterator>&& pIt, const MapKV& map) : map(map), pIt(std::move(pIt)) {
         itState = Invalid;
     }
     CFlushableStorageKVIterator(const CFlushableStorageKVIterator&) = delete;
@@ -313,7 +313,12 @@ public:
     explicit CFlushableStorageKV(CStorageKV& db_) : db(db_) {}
 
     // Snapshot constructor
-    explicit CFlushableStorageKV(std::unique_ptr<CStorageLevelDB> &db_, MapKV changed) : snapshotDB(std::move(db_)), db(*snapshotDB), changed(std::move(changed)), snapshot(true) {}
+    explicit CFlushableStorageKV(std::unique_ptr<CStorageLevelDB> &db_, MapKV changed)
+        : snapshotDB(std::move(db_)), db(*snapshotDB), changed(std::move(changed)), snapshot(true) {
+        for (const auto& [key, value] : this->changed) {
+            dynamicUsage += EntryDynamicUsage(key, value);
+        }
+    }
 
     CFlushableStorageKV(const CFlushableStorageKV&) = delete;
     ~CFlushableStorageKV() override = default;
@@ -326,11 +331,24 @@ public:
         return db.Exists(key);
     }
     bool Write(const TBytes& key, const TBytes& value) override {
-        changed[key] = value;
+        auto [it, inserted] = changed.try_emplace(key, value);
+        if (inserted) {
+            dynamicUsage += EntryDynamicUsage(it->first, it->second);
+        } else {
+            dynamicUsage -= ValueDynamicUsage(it->second);
+            it->second.emplace(value);
+            dynamicUsage += ValueDynamicUsage(it->second);
+        }
         return true;
     }
     bool Erase(const TBytes& key) override {
-        changed[key] = {};
+        auto [it, inserted] = changed.try_emplace(key, std::nullopt);
+        if (inserted) {
+            dynamicUsage += EntryDynamicUsage(it->first, it->second);
+        } else if (it->second) {
+            dynamicUsage -= ValueDynamicUsage(it->second);
+            it->second.reset();
+        }
         return true;
     }
     bool Read(const TBytes& key, TBytes& value) const override {
@@ -348,26 +366,25 @@ public:
         if (snapshot) {
             throw std::runtime_error("Cannot Flush on storage based off a snapshot");
         }
-        for (const auto& it : changed) {
-            if (!it.second) {
-                if (!db.Erase(it.first)) {
-                    return false;
-                }
-            } else if (!db.Write(it.first, it.second.value())) {
+        for (auto it = changed.begin(); it != changed.end();) {
+            const bool ok = it->second ? db.Write(it->first, *it->second) : db.Erase(it->first);
+            if (!ok) {
                 return false;
             }
+            dynamicUsage -= EntryDynamicUsage(it->first, it->second);
+            it = changed.erase(it);
         }
-        changed.clear();
+        assert(dynamicUsage == 0);
         return true;
     }
     size_t SizeEstimate() const override {
-        return memusage::DynamicUsage(changed);
+        return dynamicUsage;
     }
     std::unique_ptr<CStorageKVIterator> NewIterator() override {
         return std::make_unique<CFlushableStorageKVIterator>(db.NewIterator(), changed);
     }
 
-    MapKV& GetRaw() {
+    const MapKV& GetRaw() const {
         return changed;
     }
 
@@ -382,9 +399,20 @@ public:
     }
 
 private:
+    static size_t ValueDynamicUsage(const std::optional<TBytes>& value) {
+        return value ? memusage::DynamicUsage(*value) : 0;
+    }
+
+    size_t EntryDynamicUsage(const TBytes& key, const std::optional<TBytes>& value) const {
+        return memusage::IncrementalDynamicUsage(changed) +
+               memusage::DynamicUsage(key) +
+               ValueDynamicUsage(value);
+    }
+
     std::unique_ptr<CStorageLevelDB> snapshotDB;
     CStorageKV& db;
     MapKV changed;
+    size_t dynamicUsage{0};
 
     // Whether this view is using a snapshot
     bool snapshot{};
@@ -487,7 +515,7 @@ public:
 
 // Creates an iterator to single level key value storage
 template<typename By, typename KeyType>
-CStorageIteratorWrapper<By, KeyType> NewKVIterator(const KeyType& key, MapKV& map) {
+CStorageIteratorWrapper<By, KeyType> NewKVIterator(const KeyType& key, const MapKV& map) {
     auto emptyParent = std::make_unique<CStorageKVEmptyIterator>();
     auto flushableIterator = std::make_unique<CFlushableStorageKVIterator>(std::move(emptyParent), map);
     CStorageIteratorWrapper<By, KeyType> it{std::move(flushableIterator)};

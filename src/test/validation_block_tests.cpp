@@ -1272,4 +1272,52 @@ BOOST_FIXTURE_TEST_CASE(fork_warning_conditions_on_large_fork, TestChain100Setup
     SetMockTime(0);
 }
 
+BOOST_FIXTURE_TEST_CASE(flush_state_to_disk_triggers_on_custom_payload_size, TestChain100Setup)
+{
+    const uint256 mnA = testMasternodeKeys.begin()->first;
+    const size_t savedCustomMem = nCustomMemUsage;
+
+    // Mine a fresh block so there is dirty block-index state and a non-null best block.
+    CreateAndProcessBlock({}, CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG, mnA);
+
+    const CBlockIndex* tip = nullptr;
+    {
+        LOCK(cs_main);
+        tip = ::ChainActive().Tip();
+    }
+    BOOST_REQUIRE(tip != nullptr);
+
+    // Lower nCustomMemUsage so a single 512 KiB payload exceeds memoryCacheSizeMax (even outside IBD, where cap is 2x).
+    nCustomMemUsage = 128 * 1024;
+    const TBytes bigKey = {'Z', 't', 'e', 's', 't', '_', 'u', 'n', 'd', 'o'};
+    const TBytes bigVal(512 * 1024, 0x5A);
+
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(pcustomcsview != nullptr);
+        BOOST_REQUIRE(pcustomcsDB != nullptr);
+        BOOST_REQUIRE(pcustomcsview->GetStorage().Write(bigKey, bigVal));
+        BOOST_CHECK_GT(pcustomcsview->SizeEstimate(), nCustomMemUsage << 1);
+
+        CValidationState state;
+        BOOST_REQUIRE(::ChainstateActive().FlushStateToDisk(Params(), state, FlushStateMode::IF_NEEDED));
+
+        // Custom state and coinstate were both flushed, and the payload is persisted in pcustomcsDB.
+        BOOST_CHECK_EQUAL(pcustomcsview->SizeEstimate(), 0U);
+        BOOST_CHECK_EQUAL(pcustomcsDB->SizeEstimate(), 0U);
+        BOOST_CHECK_EQUAL(::ChainstateActive().CoinsTip().GetCacheSize(), 0U);
+
+        TBytes persisted;
+        BOOST_CHECK(pcustomcsDB->Read(bigKey, persisted));
+        BOOST_CHECK(persisted == bigVal);
+
+        // Block index metadata for the mined tip was flushed to pblocktree before chainstate/custom state.
+        CDiskBlockIndex diskIndex;
+        BOOST_CHECK(pblocktree->Read(std::make_pair('b', tip->GetBlockHash()), diskIndex));
+        BOOST_CHECK_EQUAL(diskIndex.GetBlockHash(), tip->GetBlockHash());
+    }
+
+    nCustomMemUsage = savedCustomMem;
+}
+
 BOOST_AUTO_TEST_SUITE_END()
