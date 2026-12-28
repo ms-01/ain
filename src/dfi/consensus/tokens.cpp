@@ -248,7 +248,7 @@ Res CTokensConsensus::operator()(const CUpdateTokenMessage &obj) const {
         // check auth, depends from token's "origins"
         const Coin &auth = coins.AccessCoin(COutPoint(token.creationTx, 1));  // always n=1 output
 
-        const auto attributes = mnview.GetAttributes();
+        const auto attributes = mnview.GetAttributesConst();
         std::set<CScript> databaseMembers;
         if (attributes->GetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::GovFoundation},
                                  false)) {
@@ -300,7 +300,7 @@ Res CTokensConsensus::operator()(const CMintTokensMessage &obj) const {
     const auto anybodyCanMint = IsRegtestNetwork() && !isRegTestSimulateMainnet;
 
     CDataStructureV0 enabledKey{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::MintTokens};
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
     const auto toAddressEnabled = attributes->GetValue(enabledKey, IsRegtestNetwork() ? true : false);
 
     if (!toAddressEnabled && !obj.to.empty()) {

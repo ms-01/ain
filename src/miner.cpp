@@ -123,7 +123,7 @@ static void AddSplitEVMTxs(BlockContext &blockCtx, const SplitMap &splitMap) {
     }
 
     auto &mnview = blockCtx.GetView();
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
 
     DCT_ID newId{};
     mnview.ForEachToken(
@@ -194,7 +194,7 @@ static void AddTokenRestartTxs(BlockContext &blockCtx,
                                CBlock &pblock,
                                CBlockTemplate &pblocktemplate) {
     auto &mnview = blockCtx.GetView();
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
 
     CDataStructureV0 lockKey{AttributeTypes::Param, ParamIDs::dTokenRestart, static_cast<uint32_t>(height)};
     CDataStructureV0 lockedTokenKey{AttributeTypes::Live, ParamIDs::Economy, EconomyKeys::LockedTokens};
@@ -495,7 +495,7 @@ ResVal<std::unique_ptr<CBlockTemplate>> BlockAssembler::CreateNewBlock(const CSc
         timeOrdering = false;
     }
 
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
     const auto isEvmEnabledForBlock = blockCtx.GetEVMEnabledForBlock();
     const auto &evmTemplate = blockCtx.GetEVMTemplate();
 
@@ -1267,7 +1267,7 @@ namespace pos {
             }
             subNodeBlockTime =
                 pcustomcsview->GetBlockTimes(operatorId, blockHeight, creationHeight, *timeLock)[subNode];
-            const auto attributes = pcustomcsview->GetAttributes();
+            const auto attributes = pcustomcsview->GetAttributesConst();
             CDataStructureV0 enabledKey{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::AscendingBlockTime};
             ascendingEnabled =
                 attributes->GetValue(enabledKey, false) || gArgs.GetBoolArg("-ascendingstaketime", false);

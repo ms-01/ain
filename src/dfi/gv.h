@@ -10,6 +10,9 @@
 #include <flushablestorage.h>
 #include <univalue/include/univalue.h>
 
+#include <atomic>
+#include <mutex>
+
 class ATTRIBUTES;
 class CCustomCSView;
 
@@ -115,6 +118,7 @@ public:
     void EraseUnsetStoredVariables(const uint32_t height);
 
     std::shared_ptr<ATTRIBUTES> GetAttributes() const;
+    std::shared_ptr<const ATTRIBUTES> GetAttributesConst() const;
 
     [[nodiscard]] virtual bool AreTokensLocked(const std::set<uint32_t> &tokenIds) const = 0;
 
@@ -128,6 +132,20 @@ public:
     struct ByUnsetHeightVars {
         static constexpr uint8_t prefix() { return 0x7E; }
     };
+
+protected:
+    virtual const CGovView *GetParentGovView() const { return nullptr; }
+    void InvalidateAttributesCache(bool locallyModified);
+    void PropagateAttributesToParent(CGovView &parent);
+    static const TBytes &GetAttributesStorageKey();
+
+private:
+    void OnAttributesFlushed(std::shared_ptr<const ATTRIBUTES> flushedAttributes);
+    std::shared_ptr<const ATTRIBUTES> LoadAttributesUncached() const;
+
+    mutable std::mutex attributesCacheMutex;
+    mutable std::shared_ptr<const ATTRIBUTES> cachedAttributes;
+    std::atomic<bool> attributesLocallyModified{false};
 };
 
 struct CGovernanceUnsetMessage {

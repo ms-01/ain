@@ -3,22 +3,26 @@
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
+#include <dfi/accountshistory.h>
 #include <dfi/errors.h>
 #include <dfi/govvariables/attributes.h>
 #include <dfi/masternodes.h>
 #include <dfi/mn_checks.h>
+#include <dfi/undo.h>
 #include <key.h>
 #include <key_io.h>
 #include <script/standard.h>
 #include <streams.h>
 #include <test/setup_common.h>
 #include <univalue.h>
+#include <util/time.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1104,6 +1108,373 @@ BOOST_AUTO_TEST_CASE(store_gov_vars_negative_interest_and_import_edges) {
         ATTRIBUTES badAuth;
         BOOST_CHECK(!badAuth.Import(MakeObj("v0/transferdomain/evm-dvm/auth-formats", MakeStrArr({"erc55"}))).ok);
     }
+}
+
+BOOST_AUTO_TEST_CASE(attributes_cache_hit_mutation_isolation_and_child_views) {
+    LOCK(cs_main);
+    CCustomCSView root(*pcustomcsview);
+
+    const CDataStructureV0 k1{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::EVMEnabled};
+    const CDataStructureV0 k2{AttributeTypes::Rules, RulesIDs::TXRules, RulesKeys::CoreOPReturn};
+    const CDataStructureV0 k3{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::ICXEnabled};
+
+    auto verifyParity = [](const CCustomCSView &view) {
+        ATTRIBUTES raw;
+        view.ReadBy<CGovView::ByName>(std::string(ATTRIBUTES::TypeName()), raw);
+        const auto cached = view.GetAttributesConst();
+        BOOST_REQUIRE(cached != nullptr);
+        BOOST_CHECK(DbTypeToBytes(*cached) == DbTypeToBytes(raw));
+    };
+
+    // 1. Cold load + pointer identity on root, child, CAccountsHistoryWriter, and grandchild
+    {
+        auto init = root.GetAttributes();
+        init->SetValue(k1, true);
+        init->SetValue(k2, CAmount{512});
+        BOOST_REQUIRE(root.SetVariable(*init).ok);
+        verifyParity(root);
+
+        const auto pRoot1 = root.GetAttributesConst();
+        const auto pRoot2 = root.GetAttributesConst();
+        BOOST_CHECK_EQUAL(pRoot1.get(), pRoot2.get());
+        BOOST_CHECK(pRoot1->GetValue(k1, false));
+        BOOST_CHECK_EQUAL(pRoot1->GetValue(k2, CAmount{0}), 512);
+
+        CCustomCSView child(root);
+        const auto pChild = child.GetAttributesConst();
+        BOOST_CHECK_EQUAL(pChild.get(), pRoot1.get());
+
+        CAccountsHistoryWriter txWriter(child, 10, 1, NextAttrTestTx(), uint8_t(CustomTxType::None));
+        const auto pTxWriter = txWriter.GetAttributesConst();
+        BOOST_CHECK_EQUAL(pTxWriter.get(), pRoot1.get());
+
+        CCustomCSView grandchild(child);
+        const auto pGrandchild = grandchild.GetAttributesConst();
+        BOOST_CHECK_EQUAL(pGrandchild.get(), pRoot1.get());
+    }
+
+    // 2. Mutation isolation: mutating GetAttributes() or GetVariable("ATTRIBUTES") without SetVariable()
+    {
+        const auto before = root.GetAttributesConst();
+        auto mutableCopy = root.GetAttributes();
+        BOOST_CHECK_NE(mutableCopy.get(), before.get());
+        mutableCopy->SetValue(k1, false);
+        mutableCopy->SetValue(k3, true);
+        mutableCopy->EraseKey(k2);
+
+        auto varCopy = std::dynamic_pointer_cast<ATTRIBUTES>(root.GetVariable("ATTRIBUTES"));
+        BOOST_REQUIRE(varCopy != nullptr);
+        varCopy->SetValue(k2, CAmount{9999});
+
+        const auto after = root.GetAttributesConst();
+        BOOST_CHECK_EQUAL(after.get(), before.get());
+        BOOST_CHECK(after->GetValue(k1, false));
+        BOOST_CHECK_EQUAL(after->GetValue(k2, CAmount{0}), 512);
+        BOOST_CHECK(!after->GetValue(k3, false));
+        verifyParity(root);
+    }
+
+    // 3. SetVariable() with empty changed set is a no-op (cache pointer preserved)
+    {
+        const auto before = root.GetAttributesConst();
+        auto unchanged = root.GetAttributes();
+        BOOST_REQUIRE(root.SetVariable(*unchanged).ok);
+        BOOST_CHECK_EQUAL(root.GetAttributesConst().get(), before.get());
+    }
+
+    // 4. Unmodified child observes subsequent parent writes immediately
+    {
+        CCustomCSView child(root);
+        const auto before = child.GetAttributesConst();
+        auto upd = root.GetAttributes();
+        upd->SetValue(k2, CAmount{1024});
+        BOOST_REQUIRE(root.SetVariable(*upd).ok);
+
+        const auto after = child.GetAttributesConst();
+        BOOST_CHECK_NE(after.get(), before.get());
+        BOOST_CHECK_EQUAL(after.get(), root.GetAttributesConst().get());
+        BOOST_CHECK_EQUAL(after->GetValue(k2, CAmount{0}), 1024);
+        verifyParity(child);
+    }
+
+    // 5. Speculative child write & discard never pollutes parent
+    {
+        const auto parentBefore = root.GetAttributesConst();
+        {
+            CCustomCSView speculative(root);
+            auto upd = speculative.GetAttributes();
+            upd->SetValue(k2, CAmount{2048});
+            upd->SetValue(k3, true);
+            BOOST_REQUIRE(speculative.SetVariable(*upd).ok);
+
+            BOOST_CHECK_NE(speculative.GetAttributesConst().get(), parentBefore.get());
+            BOOST_CHECK_EQUAL(speculative.GetAttributesConst()->GetValue(k2, CAmount{0}), 2048);
+            BOOST_CHECK(speculative.GetAttributesConst()->GetValue(k3, false));
+            verifyParity(speculative);
+
+            // Grandchild inherits speculative child's modified cache
+            CCustomCSView grandchild(speculative);
+            BOOST_CHECK_EQUAL(grandchild.GetAttributesConst().get(), speculative.GetAttributesConst().get());
+            BOOST_CHECK_EQUAL(grandchild.GetAttributesConst()->GetValue(k2, CAmount{0}), 2048);
+
+            // Parent remains untouched
+            BOOST_CHECK_EQUAL(root.GetAttributesConst().get(), parentBefore.get());
+            BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k2, CAmount{0}), 1024);
+            BOOST_CHECK(!root.GetAttributesConst()->GetValue(k3, false));
+        }
+        BOOST_CHECK_EQUAL(root.GetAttributesConst().get(), parentBefore.get());
+        BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k2, CAmount{0}), 1024);
+        verifyParity(root);
+    }
+
+    // 6. Multi-level flush propagation: grandchild -> child -> root
+    {
+        CCustomCSView child(root);
+        {
+            CCustomCSView grandchild(child);
+            auto upd = grandchild.GetAttributes();
+            upd->SetValue(k2, CAmount{4096});
+            upd->SetValue(k3, true);
+            BOOST_REQUIRE(grandchild.SetVariable(*upd).ok);
+            BOOST_REQUIRE(grandchild.Flush());
+        }
+        // Child sees flushed value; root does not yet
+        BOOST_CHECK_EQUAL(child.GetAttributesConst()->GetValue(k2, CAmount{0}), 4096);
+        BOOST_CHECK(child.GetAttributesConst()->GetValue(k3, false));
+        BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k2, CAmount{0}), 1024);
+        BOOST_CHECK(!root.GetAttributesConst()->GetValue(k3, false));
+        verifyParity(child);
+        verifyParity(root);
+
+        // Flush child -> root
+        BOOST_REQUIRE(child.Flush());
+        BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k2, CAmount{0}), 4096);
+        BOOST_CHECK(root.GetAttributesConst()->GetValue(k3, false));
+        // After flush, child delegates back to root
+        BOOST_CHECK_EQUAL(child.GetAttributesConst().get(), root.GetAttributesConst().get());
+        verifyParity(root);
+    }
+
+    // 7. Erasing all keys caches an empty ATTRIBUTES matching uncached storage
+    {
+        auto eraseAll = root.GetAttributes();
+        std::vector<CAttributeType> keys;
+        for (const auto &[k, _] : eraseAll->GetAttributesMap()) {
+            keys.push_back(k);
+        }
+        for (const auto &k : keys) {
+            eraseAll->EraseKey(k);
+        }
+        BOOST_REQUIRE(root.SetVariable(*eraseAll).ok);
+        BOOST_CHECK(root.GetAttributesConst()->IsEmpty());
+        verifyParity(root);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(attributes_cache_undo_invalidation_and_differential_parity) {
+    LOCK(cs_main);
+    CCustomCSView root(*pcustomcsview);
+
+    const CDataStructureV0 k1{AttributeTypes::Rules, RulesIDs::TXRules, RulesKeys::CoreOPReturn};
+    const CDataStructureV0 k2{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::EVMEnabled};
+
+    auto verifyParity = [](const CCustomCSView &view) {
+        ATTRIBUTES raw;
+        view.ReadBy<CGovView::ByName>(std::string(ATTRIBUTES::TypeName()), raw);
+        const auto cached = view.GetAttributesConst();
+        BOOST_REQUIRE(cached != nullptr);
+        BOOST_CHECK(DbTypeToBytes(*cached) == DbTypeToBytes(raw));
+    };
+
+    auto applyTxWithUndo = [&](CCustomCSView &base, uint32_t height, const uint256 &txid, auto &&fn) {
+        CCustomCSView txView(base);
+        fn(txView);
+        auto undo = CUndo::Construct(base.GetStorage(), txView.GetStorage().GetRaw());
+        BOOST_REQUIRE(txView.Flush());
+        BOOST_REQUIRE(base.SetUndo(UndoKey{height, txid}, undo).ok);
+    };
+
+    // Start from empty ATTRIBUTES on root (isolate from any prior state)
+    {
+        auto clear = root.GetAttributes();
+        std::vector<CAttributeType> keys;
+        for (const auto &[k, _] : clear->GetAttributesMap()) {
+            keys.push_back(k);
+        }
+        for (const auto &k : keys) {
+            clear->EraseKey(k);
+        }
+        BOOST_REQUIRE(root.SetVariable(*clear).ok);
+    }
+    verifyParity(root);
+
+    const uint256 tx1 = NextAttrTestTx();
+    const uint256 tx2 = NextAttrTestTx();
+    const uint256 tx3 = NextAttrTestTx();
+
+    // tx1: empty -> k1=100
+    applyTxWithUndo(root, 10, tx1, [&](CCustomCSView &v) {
+        auto attrs = v.GetAttributes();
+        attrs->SetValue(k1, CAmount{100});
+        BOOST_REQUIRE(v.SetVariable(*attrs).ok);
+    });
+    BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k1, CAmount{0}), 100);
+    verifyParity(root);
+
+    // tx2: k1=100 -> k1=200, k2=true
+    applyTxWithUndo(root, 11, tx2, [&](CCustomCSView &v) {
+        auto attrs = v.GetAttributes();
+        attrs->SetValue(k1, CAmount{200});
+        attrs->SetValue(k2, true);
+        BOOST_REQUIRE(v.SetVariable(*attrs).ok);
+    });
+    BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k1, CAmount{0}), 200);
+    BOOST_CHECK(root.GetAttributesConst()->GetValue(k2, false));
+    verifyParity(root);
+
+    // tx3: k1=200 -> k1=300
+    applyTxWithUndo(root, 12, tx3, [&](CCustomCSView &v) {
+        auto attrs = v.GetAttributes();
+        attrs->SetValue(k1, CAmount{300});
+        BOOST_REQUIRE(v.SetVariable(*attrs).ok);
+    });
+    BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k1, CAmount{0}), 300);
+    verifyParity(root);
+
+    // Case A: Undo tx3 on child view, discard without Flush -> root unchanged
+    {
+        CCustomCSView undoView(root);
+        undoView.OnUndoTx(tx3, 12);
+        BOOST_CHECK_EQUAL(undoView.GetAttributesConst()->GetValue(k1, CAmount{0}), 200);
+        verifyParity(undoView);
+        BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k1, CAmount{0}), 300);
+    }
+    BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k1, CAmount{0}), 300);
+    verifyParity(root);
+
+    // Case B: Undo tx3 on child view, Flush WITHOUT reading child first (nullptr invalidation propagation)
+    {
+        CCustomCSView undoView(root);
+        undoView.OnUndoTx(tx3, 12);
+        BOOST_REQUIRE(undoView.Flush());
+    }
+    BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k1, CAmount{0}), 200);
+    BOOST_CHECK(root.GetAttributesConst()->GetValue(k2, false));
+    verifyParity(root);
+
+    // Case C: Undo tx2 on child view, read before Flush, then Flush
+    {
+        CCustomCSView undoView(root);
+        undoView.OnUndoTx(tx2, 11);
+        BOOST_CHECK_EQUAL(undoView.GetAttributesConst()->GetValue(k1, CAmount{0}), 100);
+        BOOST_CHECK(!undoView.GetAttributesConst()->GetValue(k2, false));
+        verifyParity(undoView);
+        BOOST_REQUIRE(undoView.Flush());
+    }
+    BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k1, CAmount{0}), 100);
+    BOOST_CHECK(!root.GetAttributesConst()->GetValue(k2, false));
+    verifyParity(root);
+
+    // Case D: Undo tx1 directly on root -> reverts back to empty (erased key)
+    root.OnUndoTx(tx1, 10);
+    BOOST_CHECK(root.GetAttributesConst()->IsEmpty());
+    BOOST_CHECK_EQUAL(root.GetAttributesConst()->GetValue(k1, CAmount{0}), 0);
+    verifyParity(root);
+}
+
+BOOST_AUTO_TEST_CASE(attributes_cache_concurrent_const_reads) {
+    LOCK(cs_main);
+    CCustomCSView base(*pcustomcsview);
+    const CDataStructureV0 k1{AttributeTypes::Rules, RulesIDs::TXRules, RulesKeys::CoreOPReturn};
+    {
+        auto attrs = base.GetAttributes();
+        attrs->SetValue(k1, CAmount{777});
+        BOOST_REQUIRE(base.SetVariable(*attrs).ok);
+    }
+
+    // Create a fresh view with cold cache (backed by base's storage via child view with local flush)
+    // Test concurrent cold-cache and warm-cache reads on a shared const CCustomCSView
+    const CCustomCSView &constView = base;
+    constexpr int numThreads = 8;
+    constexpr int itersPerThread = 500;
+    std::vector<std::thread> threads;
+    std::vector<const ATTRIBUTES *> observedPtrs(numThreads, nullptr);
+    std::atomic<int> mismatches{0};
+
+    threads.reserve(numThreads);
+    for (int t = 0; t < numThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            const auto first = constView.GetAttributesConst();
+            observedPtrs[t] = first.get();
+            for (int i = 0; i < itersPerThread; ++i) {
+                const auto c = constView.GetAttributesConst();
+                if (c.get() != first.get() || c->GetValue(k1, CAmount{0}) != 777) {
+                    mismatches.fetch_add(1, std::memory_order_relaxed);
+                }
+                if ((i % 50) == 0) {
+                    auto copy = constView.GetAttributes();
+                    copy->SetValue(k1, CAmount{i});
+                    if (copy->GetValue(k1, CAmount{0}) != i) {
+                        mismatches.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (auto &th : threads) {
+        th.join();
+    }
+
+    BOOST_CHECK_EQUAL(mismatches.load(), 0);
+    for (int t = 1; t < numThreads; ++t) {
+        BOOST_CHECK_EQUAL(observedPtrs[t], observedPtrs[0]);
+    }
+    BOOST_CHECK_EQUAL(constView.GetAttributesConst()->GetValue(k1, CAmount{0}), 777);
+}
+
+BOOST_AUTO_TEST_CASE(attributes_cache_microbenchmark) {
+    LOCK(cs_main);
+    CCustomCSView root(*pcustomcsview);
+
+    // Populate ~500 keys resembling mainnet ATTRIBUTES size
+    auto attrs = root.GetAttributes();
+    for (uint32_t id = 1; id <= 500; ++id) {
+        attrs->SetValue(CDataStructureV0{AttributeTypes::Token, id, TokenKeys::LoanMintingInterest},
+                        CAmount{static_cast<int64_t>(id) * 1000});
+    }
+    BOOST_REQUIRE(root.SetVariable(*attrs).ok);
+    const CDataStructureV0 probeKey{AttributeTypes::Token, 250, TokenKeys::LoanMintingInterest};
+
+    constexpr int kIters = 2000;
+    int64_t checksumUncached = 0;
+    const int64_t t0 = GetTimeMicros();
+    for (int i = 0; i < kIters; ++i) {
+        ATTRIBUTES raw;
+        root.ReadBy<CGovView::ByName>(std::string(ATTRIBUTES::TypeName()), raw);
+        checksumUncached += raw.GetValue(probeKey, CAmount{0});
+    }
+    const int64_t uncachedUs = GetTimeMicros() - t0;
+
+    int64_t checksumConst = 0;
+    const int64_t t1 = GetTimeMicros();
+    for (int i = 0; i < kIters; ++i) {
+        CCustomCSView txChild(root);
+        checksumConst += txChild.GetAttributesConst()->GetValue(probeKey, CAmount{0});
+    }
+    const int64_t cachedChildConstUs = GetTimeMicros() - t1;
+
+    int64_t checksumClone = 0;
+    const int64_t t2 = GetTimeMicros();
+    for (int i = 0; i < kIters; ++i) {
+        checksumClone += root.GetAttributes()->GetValue(probeKey, CAmount{0});
+    }
+    const int64_t cachedCloneUs = GetTimeMicros() - t2;
+
+    BOOST_CHECK_EQUAL(checksumUncached, checksumConst);
+    BOOST_CHECK_EQUAL(checksumUncached, checksumClone);
+    BOOST_TEST_MESSAGE("ATTRIBUTES microbenchmark (" << kIters << " iters, 500 keys): uncached="
+                       << uncachedUs << "us, cached_child_const=" << cachedChildConstUs
+                       << "us, cached_clone=" << cachedCloneUs << "us");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

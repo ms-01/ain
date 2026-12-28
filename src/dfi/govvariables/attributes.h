@@ -404,7 +404,7 @@ void TrackLiveBalances(CCustomCSView &mnview, const CBalances &balances, const u
 void TrackDUSDAdd(CCustomCSView &mnview, const CTokenAmount &amount);
 void TrackDUSDSub(CCustomCSView &mnview, const CTokenAmount &amount);
 
-bool IsEVMEnabled(const std::shared_ptr<ATTRIBUTES> attributes);
+bool IsEVMEnabled(const std::shared_ptr<const ATTRIBUTES> &attributes);
 bool IsEVMEnabled(const CCustomCSView &view);
 Res StoreGovVars(const CGovernanceHeightMessage &obj, CCustomCSView &view);
 Res StoreUnsetGovVars(const CGovernanceUnsetHeightMessage &obj, CCustomCSView &view);
@@ -503,6 +503,12 @@ public:
     }
 
     [[nodiscard]] const std::map<CAttributeType, CAttributeValue> &GetAttributesMap() const { return attributes; }
+
+    [[nodiscard]] std::shared_ptr<ATTRIBUTES> Clone() const {
+        auto copy = std::make_shared<ATTRIBUTES>();
+        copy->attributes = attributes;
+        return copy;
+    }
 
     ADD_OVERRIDE_VECTOR_SERIALIZE_METHODS
     ADD_OVERRIDE_SERIALIZE_METHODS(CDataStream)

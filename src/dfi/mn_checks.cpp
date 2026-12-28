@@ -545,17 +545,19 @@ Res ApplyCustomTx(BlockContext &blockCtx, TransactionContext &txCtx) {
     }
 
     const auto txType = txCtx.GetTxType();
-    auto attributes = mnview.GetAttributes();
 
     if ((txType == CustomTxType::EvmTx || txType == CustomTxType::TransferDomain) && !isEvmEnabledForBlock) {
         return Res::ErrCode(CustomTxErrCodes::Fatal, "EVM is not enabled on this block");
     }
 
-    // Check OP_RETURN sizes
-    const auto opReturnLimits = OpReturnLimits::From(height, consensus, *attributes);
-    if (opReturnLimits.shouldEnforce) {
-        if (r = opReturnLimits.Validate(tx, txType); !r) {
-            return r;
+    // Check OP_RETURN sizes (enforced from DF22MetachainHeight onwards)
+    if (static_cast<uint64_t>(height) >= static_cast<uint64_t>(consensus.DF22MetachainHeight)) {
+        const auto attributes = mnview.GetAttributesConst();
+        const auto opReturnLimits = OpReturnLimits::From(height, consensus, *attributes);
+        if (opReturnLimits.shouldEnforce) {
+            if (r = opReturnLimits.Validate(tx, txType); !r) {
+                return r;
+            }
         }
     }
 
@@ -594,7 +596,7 @@ Res ApplyCustomTx(BlockContext &blockCtx, TransactionContext &txCtx) {
                 CDataStructureV0 burnPctKey{
                     AttributeTypes::Governance, GovernanceIDs::Proposals, GovernanceKeys::FeeBurnPct};
 
-                auto attributes = view.GetAttributes();
+                const auto attributes = view.GetAttributesConst();
 
                 auto burnFee = MultiplyAmounts(tx.vout[0].nValue, attributes->GetValue(burnPctKey, COIN / 2));
                 mnview.GetHistoryWriters().AddFeeBurn(tx.vout[0].scriptPubKey, burnFee);
@@ -1225,7 +1227,7 @@ Res SwapToDFIorDUSD(CCustomCSView &mnview,
         return Res::Err("Cannot find token DUSD");
     }
 
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
     CDataStructureV0 directBurnKey{AttributeTypes::Param, ParamIDs::DFIP2206A, DFIPKeys::DUSDInterestBurn};
 
     // Direct swap from DUSD to DFI as defined in the CPoolSwapMessage.
@@ -1497,7 +1499,7 @@ struct TransferDomainConfigKeys {
 
 TransferDomainConfig TransferDomainConfig::From(const CCustomCSView &mnview) {
     TransferDomainConfigKeys k{};
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
     auto r = TransferDomainConfig::Default();
 
     r.dvmToEvmEnabled = attributes->GetValue(k.dvm_to_evm_enabled, r.dvmToEvmEnabled);
@@ -1613,7 +1615,7 @@ bool TransactionContext::GetMetadataValidation() const {
 
 std::set<CScript> GetFoundationMembers(const CCustomCSView &mnview) {
     auto members = Params().GetConsensus().foundationMembers;
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
     if (attributes->GetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::GovFoundation},
                              false)) {
         if (const auto databaseMembers = attributes->GetValue(
@@ -1627,7 +1629,7 @@ std::set<CScript> GetFoundationMembers(const CCustomCSView &mnview) {
 
 std::set<CScript> GetGovernanceMembers(const CCustomCSView &mnview) {
     std::set<CScript> members;
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
     if (attributes->GetValue(CDataStructureV0{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::CommunityGovernance},
                              false)) {
         members = attributes->GetValue(

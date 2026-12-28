@@ -1761,7 +1761,7 @@ Res ApplyGeneralCoinbaseTx(CCustomCSView &mnview,
                     }
                 } else {
                     if (height >= consensus.DF20GrandCentralHeight) {
-                        const auto attributes = mnview.GetAttributes();
+                        const auto attributes = mnview.GetAttributesConst();
 
                         if (kv.first == CommunityAccountType::CommunityDevFunds) {
                             CDataStructureV0 enabledKey{
@@ -1879,7 +1879,7 @@ void ReverseGeneralCoinbaseTx(CCustomCSView &mnview, int height, const Consensus
                     mnview.SubCommunityBalance(CommunityAccountType::Unallocated, subsidy);
                 } else {
                     if (height >= consensus.DF20GrandCentralHeight) {
-                        const auto attributes = mnview.GetAttributes();
+                        const auto attributes = mnview.GetAttributesConst();
 
                         if (kv.first == CommunityAccountType::CommunityDevFunds) {
                             CDataStructureV0 enabledKey{
@@ -2446,7 +2446,7 @@ bool CChainState::ConnectBlock(const CBlock &block,
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
     std::vector<PrecomputedTransactionData> txdata;
 
-    const auto attributes = accountsView.GetAttributes();
+    const auto attributes = accountsView.GetAttributesConst();
 
     txdata.reserve(
         block.vtx.size());  // Required so that pointers to individual PrecomputedTransactionData don't get invalidated
@@ -3089,7 +3089,7 @@ bool CChainState::FlushStateToDisk(const CChainParams &chainparams,
                     return AbortNode(state, "Failed to write to coin, masternode, or history db to disk");
                 }
                 // Flush the EVM chainstate
-                if (IsEVMEnabled(pcustomcsview->GetAttributes())) {
+                if (IsEVMEnabled(pcustomcsview->GetAttributesConst())) {
                     auto res = XResultStatusLogged(evm_try_flush_db(result));
                     if (!res) {
                         return AbortNode(state, "Failed to write to EVM db to disk");
@@ -5052,7 +5052,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader &block,
                              "bad-fork-prior-to-checkpoint");
     }
 
-    const auto attributes = pcustomcsview->GetAttributes();
+    const auto attributes = pcustomcsview->GetAttributesConst();
     CDataStructureV0 enabledKey{AttributeTypes::Param, ParamIDs::Feature, DFIPKeys::AscendingBlockTime};
 
     // Check timestamp against prev

@@ -944,7 +944,7 @@ void TrackLiveBalances(CCustomCSView &mnview, const CBalances &balances, const u
     mnview.SetVariable(*attributes);
 }
 
-bool IsEVMEnabled(const std::shared_ptr<ATTRIBUTES> attributes) {
+bool IsEVMEnabled(const std::shared_ptr<const ATTRIBUTES> &attributes) {
     if (!attributes) {
         return false;
     }
@@ -954,9 +954,7 @@ bool IsEVMEnabled(const std::shared_ptr<ATTRIBUTES> attributes) {
 }
 
 bool IsEVMEnabled(const CCustomCSView &view) {
-    auto attributes = view.GetAttributes();
-
-    return IsEVMEnabled(attributes);
+    return IsEVMEnabled(view.GetAttributesConst());
 }
 
 Res StoreGovVars(const CGovernanceHeightMessage &obj, CCustomCSView &view) {

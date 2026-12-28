@@ -163,7 +163,7 @@ Res CMasternodesConsensus::operator()(const CUpdateMasterNodeMessage &obj) const
         return DeFiErrors::MNStateNotEnabled(obj.mnId.ToString());
     }
 
-    const auto attributes = mnview.GetAttributes();
+    const auto attributes = mnview.GetAttributesConst();
 
     bool ownerType{}, operatorType{}, rewardType{};
     for (const auto &[type, addressPair] : obj.updates) {
