@@ -2121,4 +2121,227 @@ BOOST_FIXTURE_TEST_CASE(anchor_p2p_dos_hardening, TestChain100Setup) {
     SetMockTime(0);
 }
 
+BOOST_FIXTURE_TEST_CASE(version_gate_header_sync_and_peer_availability, TestChain100Setup) {
+    auto connman = std::make_unique<CConnmanTest>(0x7430, 0x7430);
+    CConnman::Options connOpts;
+    connOpts.nSendBufferMaxSize = 1 << 20;
+    connOpts.nReceiveFloodSize = 1 << 20;
+    connman->Init(connOpts);
+    auto peerLogic = std::make_unique<PeerLogicValidation>(connman.get(), nullptr, scheduler);
+    std::atomic<bool> interrupt{false};
+    const CNetMsgMaker protoMaker(PROTOCOL_VERSION);
+    bool updateConnTime = false;
+
+    const CBlockIndex *tip = nullptr;
+    {
+        LOCK(cs_main);
+        tip = ::ChainActive().Tip();
+    }
+    BOOST_REQUIRE(tip != nullptr);
+
+    const int gateHeight = tip->nHeight + 2;
+    auto &mutableConsensus = const_cast<Consensus::Params &>(Params().GetConsensus());
+    const int origGateHeight = mutableConsensus.nMNVersionGateHeight;
+    struct ScopeGuard {
+        Consensus::Params &consensus;
+        int origHeight;
+        ~ScopeGuard() {
+            consensus.nMNVersionGateHeight = origHeight;
+            SetMockTime(0);
+        }
+    } guard{mutableConsensus, origGateHeight};
+    mutableConsensus.nMNVersionGateHeight = gateHeight;
+
+    const uint256 mnID = testMasternodeKeys.begin()->first;
+    const CKey &minterKey = testMasternodeKeys.at(mnID).operatorKey;
+    uint32_t minted = 0;
+    {
+        LOCK(cs_main);
+        auto mnPtr = pcustomcsview->GetMasternode(mnID);
+        BOOST_REQUIRE(mnPtr.has_value());
+        minted = mnPtr->mintedBlocks;
+    }
+
+    const int64_t baseTime = std::max<int64_t>(GetTime(), tip->GetBlockTime() + 60);
+    SetMockTime(baseTime);
+
+    // Build pre-gate block at gateHeight - 1 (tip + 1), without submitting the full block to ChainActive().
+    auto blkPreGate = BuildSignedNextBlock(tip, mnID, minted + 1, {}, baseTime);
+    const uint256 preGateHash = blkPreGate->GetHash();
+    CBlockIndex preGateIdx(blkPreGate->GetBlockHeader());
+    preGateIdx.phashBlock = &preGateHash;
+    preGateIdx.pprev = const_cast<CBlockIndex *>(tip);
+    preGateIdx.nHeight = tip->nHeight + 1;
+    preGateIdx.nStatus = BLOCK_VALID_TREE;
+
+    // Build upgraded (bit-24) and legacy (missing bit-24) headers at gateHeight (tip + 2).
+    auto blkPostGateUpgraded = BuildSignedNextBlock(&preGateIdx, mnID, minted + 2, {}, baseTime + 30);
+    BOOST_REQUIRE((blkPostGateUpgraded->nVersion & Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW) != 0);
+
+    auto blkPostGateLegacy = BuildSignedNextBlock(&preGateIdx, mnID, minted + 2, {}, baseTime + 30, 1);
+    blkPostGateLegacy->nVersion &= ~Consensus::Params::VERSION_BIT_BALANCE_OVERFLOW;
+    BOOST_REQUIRE(minterKey.SignCompact(blkPostGateLegacy->GetHashToSign(), blkPostGateLegacy->sig));
+
+    auto makeHeaderVec = [](std::initializer_list<CBlockHeader> headers) {
+        std::vector<CBlock> out(headers.size());
+        size_t i = 0;
+        for (const auto &hdr : headers) {
+            static_cast<CBlockHeader &>(out[i++]) = hdr;
+        }
+        return out;
+    };
+
+    auto countSentCmd = [](CNode &node, const char *cmd) -> size_t {
+        LOCK(node.cs_vSend);
+        size_t n = 0;
+        for (const auto &msg : node.vSendMsg) {
+            if (msg.command == cmd) ++n;
+        }
+        return n;
+    };
+
+    auto makeOutboundPeer = [&](NodeId id, uint32_t ip) {
+        CAddress addr(MakePeerService(ip), NODE_NETWORK);
+        auto node = std::make_unique<CNode>(id,
+                                            ServiceFlags(NODE_NETWORK | NODE_WITNESS),
+                                            0,
+                                            INVALID_SOCKET,
+                                            addr,
+                                            0,
+                                            0,
+                                            CAddress(),
+                                            0,
+                                            "",
+                                            ConnectionType::OUTBOUND_FULL_RELAY);
+        node->SetSendVersion(PROTOCOL_VERSION);
+        node->nVersion = PROTOCOL_VERSION;
+        node->nServices = ServiceFlags(NODE_NETWORK | NODE_WITNESS);
+        node->fSuccessfullyConnected = true;
+        peerLogic->InitializeNode(node.get());
+        return node;
+    };
+
+    // 1. Mixed batch [gateHeight - 1, legacy gateHeight]:
+    //    - accepts pre-gate prefix, rejects legacy post-gate header without punishing peer;
+    //    - populates pindexBestKnownBlock = gateHeight - 1;
+    //    - disarms nHeadersSyncTimeout and enables block download.
+    auto peer1 = makeOutboundPeer(42301, 0x0a000301);
+    {
+        LOCK(peer1->cs_sendProcessing);
+        BOOST_CHECK(peerLogic->SendMessages(peer1.get()));
+    }
+    BOOST_CHECK_GE(countSentCmd(*peer1, NetMsgType::GETHEADERS), 1U);
+
+    // Move clock >24h past blkPreGate so pindexBestHeader is stale (old-header IBD path).
+    const int64_t staleNow = baseTime + 48 * 3600;
+    SetMockTime(staleNow);
+
+    PushRecvMessage(*peer1,
+                    protoMaker.Make(NetMsgType::HEADERS,
+                                    makeHeaderVec({blkPreGate->GetBlockHeader(), blkPostGateLegacy->GetBlockHeader()})));
+    peerLogic->ProcessMessages(peer1.get(), interrupt);
+
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(pindexBestHeader != nullptr);
+        BOOST_CHECK_EQUAL(pindexBestHeader->nHeight, gateHeight - 1);
+    }
+    CNodeStateStats stats1;
+    BOOST_REQUIRE(GetNodeStateStats(peer1->GetId(), stats1));
+    BOOST_CHECK(!peer1->fDisconnect.load());
+    BOOST_CHECK_EQUAL(stats1.nMisbehavior, 0);
+    BOOST_CHECK_EQUAL(stats1.nSyncHeight, gateHeight - 1);
+
+    // 2. Parallel initial GETHEADERS & direct gate-height batch [legacy gateHeight] (pindexLast == nullptr):
+    //    With pindexBestHeader at gateHeight - 1 (>24h old) and peer1 already syncing,
+    //    peer2 must still receive initial GETHEADERS and record availability via headers[0].hashPrevBlock.
+    auto peer2 = makeOutboundPeer(42302, 0x0a000302);
+    {
+        LOCK(peer2->cs_sendProcessing);
+        BOOST_CHECK(peerLogic->SendMessages(peer2.get()));
+    }
+    BOOST_CHECK_GE(countSentCmd(*peer2, NetMsgType::GETHEADERS), 1U);
+
+    PushRecvMessage(*peer2, protoMaker.Make(NetMsgType::HEADERS, makeHeaderVec({blkPostGateLegacy->GetBlockHeader()})));
+    peerLogic->ProcessMessages(peer2.get(), interrupt);
+
+    CNodeStateStats stats2;
+    BOOST_REQUIRE(GetNodeStateStats(peer2->GetId(), stats2));
+    BOOST_CHECK(!peer2->fDisconnect.load());
+    BOOST_CHECK_EQUAL(stats2.nMisbehavior, 0);
+    BOOST_CHECK_EQUAL(stats2.nSyncHeight, gateHeight - 1);
+
+    // Advance past CHAIN_SYNC_TIMEOUT + HEADERS_RESPONSE_TIME: neither peer1 nor peer2 is
+    // disconnected by ConsiderEviction or headers sync timeout, and historical block
+    // gateHeight - 1 is requested via GETDATA.
+    for (const int64_t t : {staleNow + 3600, staleNow + 3600 + 121}) {
+        SetMockTime(t);
+        {
+            LOCK(peer1->cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(peer1.get()));
+        }
+        {
+            LOCK(peer2->cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(peer2.get()));
+        }
+    }
+    BOOST_CHECK(!peer1->fDisconnect.load());
+    BOOST_CHECK(!peer2->fDisconnect.load());
+    BOOST_CHECK_GE(countSentCmd(*peer1, NetMsgType::GETDATA) + countSentCmd(*peer2, NetMsgType::GETDATA), 1U);
+
+    peerLogic->FinalizeNode(peer1->GetId(), updateConnTime);
+    peerLogic->FinalizeNode(peer2->GetId(), updateConnTime);
+
+    // 3. Genuinely unresponsive peer at gateHeight - 1 (never replies to GETHEADERS) still
+    //    disconnects after CHAIN_SYNC_TIMEOUT + HEADERS_RESPONSE_TIME via ConsiderEviction.
+    SetMockTime(staleNow);
+    auto peerStall = makeOutboundPeer(42303, 0x0a000303);
+    auto peerBackup = makeOutboundPeer(42304, 0x0a000304);
+    {
+        LOCK(peerStall->cs_sendProcessing);
+        BOOST_CHECK(peerLogic->SendMessages(peerStall.get()));
+    }
+    BOOST_CHECK_GE(countSentCmd(*peerStall, NetMsgType::GETHEADERS), 1U);
+    for (const int64_t t : {staleNow + 3600, staleNow + 3600 + 121}) {
+        SetMockTime(t);
+        {
+            LOCK(peerStall->cs_sendProcessing);
+            BOOST_CHECK(peerLogic->SendMessages(peerStall.get()));
+        }
+    }
+    BOOST_CHECK(peerStall->fDisconnect.load());
+    peerLogic->FinalizeNode(peerStall->GetId(), updateConnTime);
+    peerLogic->FinalizeNode(peerBackup->GetId(), updateConnTime);
+
+    // 4. Upgraded peer announcing valid bit-24 header advances pindexBestHeader past the gate,
+    //    resuming standard single-peer header sync for subsequent stale post-gate headers.
+    SetMockTime(staleNow);
+    auto peerUpgraded = makeOutboundPeer(42305, 0x0a000305);
+    {
+        LOCK(peerUpgraded->cs_sendProcessing);
+        BOOST_CHECK(peerLogic->SendMessages(peerUpgraded.get()));
+    }
+    PushRecvMessage(*peerUpgraded,
+                    protoMaker.Make(NetMsgType::HEADERS, makeHeaderVec({blkPostGateUpgraded->GetBlockHeader()})));
+    peerLogic->ProcessMessages(peerUpgraded.get(), interrupt);
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(pindexBestHeader->nHeight, gateHeight);
+    }
+    CNodeStateStats statsUpgraded;
+    BOOST_REQUIRE(GetNodeStateStats(peerUpgraded->GetId(), statsUpgraded));
+    BOOST_CHECK_EQUAL(statsUpgraded.nSyncHeight, gateHeight);
+
+    // Now pindexBestHeader is past gateHeight (still >24h old): a second peer must NOT get parallel GETHEADERS.
+    auto peerPostGate = makeOutboundPeer(42306, 0x0a000306);
+    {
+        LOCK(peerPostGate->cs_sendProcessing);
+        BOOST_CHECK(peerLogic->SendMessages(peerPostGate.get()));
+    }
+    BOOST_CHECK_EQUAL(countSentCmd(*peerPostGate, NetMsgType::GETHEADERS), 0U);
+
+    peerLogic->FinalizeNode(peerUpgraded->GetId(), updateConnTime);
+    peerLogic->FinalizeNode(peerPostGate->GetId(), updateConnTime);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

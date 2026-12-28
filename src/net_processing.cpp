@@ -2241,6 +2241,14 @@ static void UnanchorConnectedHeaders(const uint256& block_hash)
     }
 }
 
+static bool IsHeaderTipAtVersionGate(const CBlockIndex* pindex, const Consensus::Params& consensusParams)
+{
+    return consensusParams.nMNVersionGateHeight > 0 &&
+           consensusParams.nMNVersionGateHeight != std::numeric_limits<int>::max() &&
+           pindex != nullptr &&
+           pindex->nHeight == consensusParams.nMNVersionGateHeight - 1;
+}
+
 bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, std::vector<CBlockHeader>& headers, const CChainParams& chainparams, bool via_compact_block)
 {
     const CNetMsgMaker msgMaker(pfrom->GetSendVersion());
@@ -2429,6 +2437,31 @@ bool static ProcessHeadersMessage(CNode *pfrom, CConnman *connman, std::vector<C
 
     if (!fHeadersAccepted && state.IsInvalid()) {
         MaybePunishNode(pfrom->GetId(), state.GetReason(), via_compact_block, "invalid header received");
+        if (state.GetReason() == ValidationInvalidReason::BLOCK_INVALID_HEADER_VERSION) {
+            LOCK_PEER();
+            LOCK_CHAIN();
+            CNodeState *nodestate = State(pfrom->GetId());
+            if (nodestate != nullptr) {
+                const CBlockIndex *pindexValid = pindexLast;
+                if (pindexValid == nullptr) {
+                    const CBlockIndex *pindexPrev = LookupBlockIndex(headers[0].hashPrevBlock);
+                    if (pindexPrev != nullptr && pindexPrev->IsValid(BLOCK_VALID_TREE) && !(pindexPrev->nStatus & BLOCK_FAILED_MASK)) {
+                        pindexValid = pindexPrev;
+                    }
+                }
+                if (pindexValid != nullptr) {
+                    if (nodestate->nUnconnectingHeaders > 0) {
+                        LogPrint(BCLog::NET, "peer=%d: resetting nUnconnectingHeaders (%d -> 0)\n", pfrom->GetId(), nodestate->nUnconnectingHeaders);
+                    }
+                    nodestate->nUnconnectingHeaders = 0;
+                    UpdateBlockAvailability(pfrom->GetId(), pindexValid->GetBlockHash());
+                    if (IsHeaderTipAtVersionGate(pindexBestHeader, chainparams.GetConsensus()) &&
+                        pindexValid->nChainWork >= pindexBestHeader->nChainWork) {
+                        nodestate->nHeadersSyncTimeout = std::numeric_limits<int64_t>::max();
+                    }
+                }
+            }
+        }
         return false;
     }
 
@@ -5073,8 +5106,11 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
             fFetch = state.fPreferredDownload || (nPreferredDownload == 0 && !pto->fClient && !pto->fOneShot); // Download if this is a nice peer, or we have no nice peers and this one might do.
             if (!state.fSyncStarted && !pto->fClient && !fImporting && !fReindex) {
 
-                // Only actively request headers from a single peer, unless we're close to today.
-                if ((nSyncStarted == 0 && fFetch) || pindexBestHeader->GetBlockTime() > GetAdjustedTime() - 24 * 60 * 60) {
+                // Only actively request headers from a single peer, unless we're close to today
+                // or the header tip is capped at the masternode version gate boundary.
+                if ((nSyncStarted == 0 && fFetch) ||
+                    pindexBestHeader->GetBlockTime() > GetAdjustedTime() - 24 * 60 * 60 ||
+                    IsHeaderTipAtVersionGate(pindexBestHeader, consensusParams)) {
                     state.fSyncStarted = true;
                     state.nHeadersSyncTimeout = GetTimeMicros() + HEADERS_DOWNLOAD_TIMEOUT_BASE + HEADERS_DOWNLOAD_TIMEOUT_PER_HEADER * (GetAdjustedTime() - pindexBestHeader->GetBlockTime())/(consensusParams.pos.nTargetSpacing);
                     nSyncStarted++;
@@ -5486,8 +5522,11 @@ bool PeerLogicValidation::SendMessages(CNode* pto)
             }
             // Check for headers sync timeouts
             if (state.fSyncStarted && state.nHeadersSyncTimeout < std::numeric_limits<int64_t>::max()) {
+                const bool fPeerAtVersionGate = IsHeaderTipAtVersionGate(pindexBestHeader, consensusParams) &&
+                                                state.pindexBestKnownBlock != nullptr &&
+                                                state.pindexBestKnownBlock->nChainWork >= pindexBestHeader->nChainWork;
                 // Detect whether this is a stalling initial-headers-sync peer
-                if (pindexBestHeader->GetBlockTime() <= GetAdjustedTime() - 24*60*60) {
+                if (pindexBestHeader->GetBlockTime() <= GetAdjustedTime() - 24*60*60 && !fPeerAtVersionGate) {
                     if (nNow > state.nHeadersSyncTimeout && nSyncStarted == 1 && (nPreferredDownload - state.fPreferredDownload >= 1)) {
                         // Disconnect a (non-whitelisted) peer if it is our only sync peer,
                         // and we have others we could be using instead.
