@@ -86,8 +86,8 @@ impl BlockStorage for Storage {
     }
 
     fn put_latest_block(&self, block: Option<&BlockAny>) -> Result<()> {
-        self.cache.put_latest_block(block)?;
-        self.blockstore.put_latest_block(block)
+        self.blockstore.put_latest_block(block)?;
+        self.cache.put_latest_block(block)
     }
 }
 
@@ -208,6 +208,23 @@ impl Storage {
         self.blockstore
             .put_code(block_number, address, &hash, &code)
     }
+
+    pub fn commit_block(
+        &self,
+        block: &BlockAny,
+        receipts: &[Receipt],
+        logs: &HashMap<H160, Vec<LogIndex>>,
+        deployed_codes: &[(H160, H256, Vec<u8>)],
+    ) -> Result<()> {
+        self.blockstore
+            .commit_block(block, receipts, logs, deployed_codes)?;
+
+        self.cache.put_block(block)?;
+        for (_address, code_hash, code) in deployed_codes {
+            self.cache.put_code(*code_hash, code)?;
+        }
+        self.cache.put_latest_block(Some(block))
+    }
 }
 
 impl Storage {
@@ -222,8 +239,13 @@ impl Storage {
 
 impl Rollback for Storage {
     fn disconnect_latest_block(&self) -> Result<()> {
-        self.cache.disconnect_latest_block()?;
-        self.blockstore.disconnect_latest_block()
+        if let Some((disconnected_block, parent_block)) =
+            self.blockstore.disconnect_latest_block_with_info()?
+        {
+            self.cache
+                .disconnect_block(&disconnected_block, parent_block.as_ref())?;
+        }
+        Ok(())
     }
 }
 
@@ -371,6 +393,136 @@ mod tests {
         assert_eq!(restored.get_latest_block().unwrap().unwrap().header.hash(), b1.header.hash());
         assert_eq!(restored.hash_db_state().unwrap(), hash_before);
         drop(restored);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_commit_block_cache_consistency_cold_disconnect_and_genesis_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "ain_evm_storage_commit_block_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let stx0 = make_tx(0, TransactionAction::Create);
+        let stx1 = make_tx(1, TransactionAction::Call(H160::from_low_u64_be(0x4444)));
+        let b0 = make_block(0, H256::zero(), vec![stx0.transaction.clone()]);
+        let b1 = make_block(1, b0.header.hash(), vec![stx1.transaction.clone()]);
+
+        let log_emitter = H160::from_low_u64_be(0x8888);
+        let raw_receipt = ReceiptV3::EIP1559(EIP658ReceiptData {
+            status_code: 1,
+            used_gas: U256::from(25_000u64),
+            logs_bloom: Bloom::default(),
+            logs: vec![Log {
+                address: log_emitter,
+                topics: vec![H256::from_low_u64_be(0x55)],
+                data: vec![0xca, 0xfe],
+            }],
+        });
+
+        let code_addr = H160::from_low_u64_be(0x5678);
+        let code_hash = H256::from_low_u64_be(0xdeadbeef);
+        let code_bytes = vec![0x60, 0x80, 0x60, 0x40];
+
+        {
+            let storage = Arc::new(Storage::new(&dir).expect("open Storage"));
+            let receipt_service = ReceiptService::new(Arc::clone(&storage));
+
+            let r0 = receipt_service
+                .generate_receipts(
+                    &[Box::new(stx0.clone())],
+                    vec![(raw_receipt.clone(), None)],
+                    b0.header.hash(),
+                    b0.header.number,
+                    b0.header.base_fee,
+                )
+                .unwrap();
+            let logs0 = LogService::build_logs_map(&r0, b0.header.number).unwrap();
+            storage.commit_block(&b0, &r0, &logs0, &[]).unwrap();
+
+            let r1 = receipt_service
+                .generate_receipts(
+                    &[Box::new(stx1.clone())],
+                    vec![(raw_receipt, None)],
+                    b1.header.hash(),
+                    b1.header.number,
+                    b1.header.base_fee,
+                )
+                .unwrap();
+            let logs1 = LogService::build_logs_map(&r1, b1.header.number).unwrap();
+            storage
+                .commit_block(
+                    &b1,
+                    &r1,
+                    &logs1,
+                    &[(code_addr, code_hash, code_bytes.clone())],
+                )
+                .unwrap();
+
+            // Cache is warmed immediately after atomic commit_block
+            assert_eq!(
+                storage.cache.get_latest_block().unwrap().unwrap().header.hash(),
+                b1.header.hash()
+            );
+            assert_eq!(
+                storage.cache.get_block_by_number(&U256::from(1)).unwrap().unwrap().header.hash(),
+                b1.header.hash()
+            );
+            assert_eq!(
+                storage.cache.get_transaction_by_hash(&stx1.hash()).unwrap().unwrap().hash(),
+                stx1.hash()
+            );
+            assert_eq!(
+                storage.cache.get_code_by_hash(&code_hash).unwrap().unwrap(),
+                code_bytes
+            );
+            assert_eq!(storage.get_logs(&U256::from(1)).unwrap().unwrap().len(), 1);
+            assert!(storage.get_receipt(&stx1.hash()).unwrap().is_some());
+        }
+
+        // Restore with cold cache; warm only blocks/txs for block 1 (NOT latest_block),
+        // then disconnect and verify cold-cache eviction works cleanly.
+        {
+            let restored = Storage::restore(&dir).expect("restore Storage");
+            assert!(restored.cache.get_latest_block().unwrap().is_none());
+            assert_eq!(
+                restored.get_block_by_number(&U256::from(1)).unwrap().unwrap().header.hash(),
+                b1.header.hash()
+            );
+            assert_eq!(
+                restored.get_transaction_by_hash(&stx1.hash()).unwrap().unwrap().hash(),
+                stx1.hash()
+            );
+            assert!(restored.cache.get_latest_block().unwrap().is_none());
+
+            restored.disconnect_latest_block().unwrap();
+            assert!(restored.cache.get_block_by_number(&U256::from(1)).unwrap().is_none());
+            assert!(restored.cache.get_block_by_hash(&b1.header.hash()).unwrap().is_none());
+            assert!(restored.cache.get_transaction_by_hash(&stx1.hash()).unwrap().is_none());
+            assert_eq!(
+                restored.cache.get_latest_block().unwrap().unwrap().header.hash(),
+                b0.header.hash()
+            );
+            assert!(restored.get_block_by_number(&U256::from(1)).unwrap().is_none());
+            assert!(restored.get_receipt(&stx1.hash()).unwrap().is_none());
+            assert!(restored.get_logs(&U256::from(1)).unwrap().is_none());
+
+            // Disconnect genesis block 0 -> clears Cache::latest_block and RocksDB LatestBlockNumber
+            restored.disconnect_latest_block().unwrap();
+            assert!(restored.cache.get_latest_block().unwrap().is_none());
+            assert!(restored.get_latest_block().unwrap().is_none());
+            assert!(restored.get_block_by_number(&U256::zero()).unwrap().is_none());
+        }
+
+        // Reopen and verify genesis rollback persisted
+        {
+            let reopened = Storage::restore(&dir).expect("reopen Storage after genesis rollback");
+            assert!(reopened.get_latest_block().unwrap().is_none());
+            assert!(reopened.get_block_by_number(&U256::zero()).unwrap().is_none());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

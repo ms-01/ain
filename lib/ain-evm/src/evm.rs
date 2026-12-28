@@ -296,10 +296,9 @@ impl EVMServices {
             block.header.number, block.header.state_root
         );
 
-        self.block.connect_block(&block)?;
-        self.logs
-            .generate_logs_from_receipts(&receipts, block.header.number)?;
-        self.receipt.put_receipts(receipts)?;
+        let logs_map = LogService::build_logs_map(&receipts, block.header.number)?;
+        self.storage
+            .commit_block(&block, &receipts, &logs_map, &[])?;
         self.subscriptions
             .send(Notification::Block(block.header.hash()))?;
         self.core.clear_account_nonce();

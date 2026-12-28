@@ -1,5 +1,6 @@
 use std::{
     cmp::{max, min, Ordering},
+    collections::HashMap,
     sync::Arc,
 };
 
@@ -95,8 +96,8 @@ impl BlockService {
     /// Add new block to storage. This block must have passed validation before being added to storage.
     /// Once it is added to storage it becomes the latest confirmed block.
     pub fn connect_block(&self, block: &BlockAny) -> Result<()> {
-        self.storage.put_latest_block(Some(block))?;
-        self.storage.put_block(block)
+        self.storage
+            .commit_block(block, &[], &HashMap::new(), &[])
     }
 
     /// Read attributes from DVM mnview. Falls back to defaults if `mnview_ptr` is `None`.

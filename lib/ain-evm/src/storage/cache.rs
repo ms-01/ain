@@ -120,19 +120,29 @@ impl TransactionStorage for Cache {
     }
 }
 
+impl Cache {
+    pub(crate) fn disconnect_block(
+        &self,
+        block: &BlockAny,
+        parent_block: Option<&BlockAny>,
+    ) -> Result<()> {
+        let mut transaction_cache = self.transactions.lock();
+        for tx in &block.transactions {
+            transaction_cache.pop(&tx.hash());
+        }
+        drop(transaction_cache);
+
+        self.block_hashes.lock().pop(&block.header.hash());
+        self.blocks.lock().pop(&block.header.number);
+        self.put_latest_block(parent_block)
+    }
+}
+
 impl Rollback for Cache {
     fn disconnect_latest_block(&self) -> Result<()> {
         if let Some(block) = self.get_latest_block()? {
-            let mut transaction_cache = self.transactions.lock();
-            for tx in &block.transactions {
-                transaction_cache.pop(&tx.hash());
-            }
-
-            self.block_hashes.lock().pop(&block.header.hash());
-            self.blocks.lock().pop(&block.header.number);
-
             let previous_block = self.get_block_by_hash(&block.header.parent_hash)?;
-            self.put_latest_block(previous_block.as_ref())?;
+            self.disconnect_block(&block, previous_block.as_ref())?;
         }
         Ok(())
     }

@@ -127,8 +127,7 @@ impl EVMCoreService {
             Vec::new(),
             Vec::new(),
         );
-        storage.put_latest_block(Some(&block))?;
-        storage.put_block(&block)?;
+        storage.commit_block(&block, &[], &HashMap::new(), &[])?;
 
         Ok(handler)
     }
