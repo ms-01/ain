@@ -10,7 +10,7 @@ use std::{
 
 use ain_db::{
     version::{DBVersionControl, Migration},
-    Column, ColumnName, DBError, LedgerColumn, Result, Rocks, TypedColumn,
+    Column, ColumnName, DBError, LedgerColumn, Result, Rocks, TypedColumn, WriteBatch,
 };
 use rocksdb::Direction;
 use serde::{Deserialize, Serialize};
@@ -305,4 +305,56 @@ fn version_control_migrations_idempotency_and_unsupported_version() {
         store.startup(),
         Err(DBError::UnsupportedVersion)
     ));
+}
+
+#[test]
+fn write_batch_reexport_multi_cf_persists_across_reopen() {
+    let dir = TempDbDir::new("write_batch_reexport");
+
+    let alice = AccountRecord {
+        name: "alice".to_string(),
+        balance: 100,
+    };
+    let bob = AccountRecord {
+        name: "bob".to_string(),
+        balance: 250,
+    };
+
+    {
+        let store = VersionedStore::open(dir.path()).unwrap();
+        store.accounts.put(&1, &alice).unwrap();
+        store
+            .metadata
+            .put_bytes(&"drop_me".to_string(), b"obsolete")
+            .unwrap();
+
+        let mut batch = WriteBatch::default();
+        store.accounts.delete_batch(&mut batch, &1).unwrap();
+        store.accounts.put_batch(&mut batch, &2, &bob).unwrap();
+        store
+            .metadata
+            .delete_batch(&mut batch, &"drop_me".to_string())
+            .unwrap();
+        store
+            .metadata
+            .put_bytes_batch(&mut batch, &"raw_key".to_string(), b"raw_val")
+            .unwrap();
+
+        assert_eq!(store.accounts.get(&1).unwrap(), Some(alice));
+        assert_eq!(store.accounts.get(&2).unwrap(), None);
+
+        store.db.write_batch(batch).unwrap();
+    }
+
+    let reopened = VersionedStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.accounts.get(&1).unwrap(), None);
+    assert_eq!(reopened.accounts.get(&2).unwrap(), Some(bob));
+    assert_eq!(
+        reopened.metadata.get_bytes(&"drop_me".to_string()).unwrap(),
+        None
+    );
+    assert_eq!(
+        reopened.metadata.get_bytes(&"raw_key".to_string()).unwrap(),
+        Some(b"raw_val".to_vec())
+    );
 }
