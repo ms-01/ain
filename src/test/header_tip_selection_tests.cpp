@@ -4,6 +4,10 @@
 
 #include <arith_uint256.h>
 #include <chain.h>
+#include <chainparams.h>
+#include <consensus/validation.h>
+#include <dfi/masternodes.h>
+#include <primitives/block.h>
 #include <test/setup_common.h>
 #include <uint256.h>
 #include <validation.h>
@@ -147,6 +151,142 @@ BOOST_AUTO_TEST_CASE(parse_header_tip_mode_cli) {
     BOOST_CHECK(!ParseHeaderTipMode("", mode));
     BOOST_CHECK(!ParseHeaderTipMode("ANCHORED", mode));
     BOOST_CHECK(!ParseHeaderTipMode("invalid", mode));
+}
+
+BOOST_FIXTURE_TEST_CASE(loadchaintip_recomputes_anchored_best_header_past_walk_depth, TestChain100Setup) {
+    auto MakeHeader = [](const CBlockIndex *prev, uint32_t tag) {
+        CBlockHeader hdr;
+        hdr.nVersion = prev->nVersion;
+        hdr.hashPrevBlock = prev->GetBlockHash();
+        hdr.hashMerkleRoot.SetNull();
+        hdr.nTime = prev->GetBlockTime() + 1;
+        hdr.nBits = prev->nBits;
+        hdr.deprecatedHeight = prev->nHeight + 1;
+        hdr.mintedBlocks = prev->mintedBlocks;
+        hdr.stakeModifier = prev->stakeModifier;
+        hdr.hashMerkleRoot.begin()[0] = static_cast<uint8_t>(tag & 0xff);
+        hdr.hashMerkleRoot.begin()[1] = static_cast<uint8_t>((tag >> 8) & 0xff);
+        hdr.hashMerkleRoot.begin()[2] = static_cast<uint8_t>((tag >> 16) & 0xff);
+        return hdr;
+    };
+
+    uint256 origTipHash;
+    int origHeight = 0;
+    uint256 honestTipHash;
+    CBlockHeader honestTipHeader;
+    uint256 sideTipHash;
+    CBlockHeader sideTipHeader;
+    uint256 failedHeaderHash;
+    CBlockHeader failedHeader;
+
+    {
+        LOCK(cs_main);
+        CBlockIndex *origTip = ::ChainActive().Tip();
+        BOOST_REQUIRE(origTip != nullptr);
+        origTipHash = origTip->GetBlockHash();
+        origHeight = origTip->nHeight;
+
+        CBlockIndex *forkBase = origTip->GetAncestor(origHeight / 2);
+        BOOST_REQUIRE(forkBase != nullptr);
+
+        // Build an honest unvalidated header extension > MAX_ANCHORED_WALK_DEPTH ahead of active_tip.
+        const int honestLen = MAX_ANCHORED_WALK_DEPTH + 40;
+        CBlockIndex *curHonest = origTip;
+        for (int i = 0; i < honestLen; ++i) {
+            CBlockHeader hdr = MakeHeader(curHonest, static_cast<uint32_t>(1000 + i));
+            curHonest = g_blockman.AddToBlockIndex(hdr);
+            BOOST_REQUIRE(curHonest != nullptr);
+            if (i == 0) {
+                failedHeader = hdr;
+                failedHeaderHash = curHonest->GetBlockHash();
+            }
+            honestTipHeader = hdr;
+        }
+        honestTipHash = curHonest->GetBlockHash();
+
+        // Build a competing unanchored side chain forking before active_tip with higher total
+        // chainwork (more blocks -> higher cumulative GetBlockProof) and > MAX_ANCHORED_WALK_DEPTH hops.
+        const int sideLen = (origHeight - forkBase->nHeight) + honestLen + 20;
+        CBlockIndex *curSide = forkBase;
+        for (int i = 0; i < sideLen; ++i) {
+            CBlockHeader hdr = MakeHeader(curSide, static_cast<uint32_t>(50000 + i));
+            curSide = g_blockman.AddToBlockIndex(hdr);
+            BOOST_REQUIRE(curSide != nullptr);
+            sideTipHeader = hdr;
+        }
+        sideTipHash = curSide->GetBlockHash();
+        BOOST_REQUIRE(curSide->nChainWork > curHonest->nChainWork);
+
+        // Flush index + coins state to disk, then simulate a full node restart.
+        CValidationState flushState;
+        BOOST_REQUIRE(::ChainstateActive().FlushStateToDisk(Params(), flushState, FlushStateMode::ALWAYS));
+        UnloadBlockIndex();
+        BOOST_REQUIRE(LoadBlockIndex(Params()));
+        // During LoadBlockIndex(), active_tip is nullptr so unvalidated headers within
+        // MAX_ANCHORED_WALK_DEPTH still anchor to origTip, while headers strictly beyond
+        // MAX_ANCHORED_WALK_DEPTH score anchoredHeight == 0 and are dropped.
+        BOOST_REQUIRE(pindexBestHeader != nullptr);
+        BOOST_CHECK_NE(pindexBestHeader->GetBlockHash(), honestTipHash);
+        BOOST_CHECK_EQUAL(pindexBestHeader->nHeight, origHeight + MAX_ANCHORED_WALK_DEPTH);
+
+        BOOST_REQUIRE(ReplayBlocks(Params(), &::ChainstateActive().CoinsDB(), pcustomcsview.get()));
+        BOOST_REQUIRE(LoadChainTip(Params()));
+
+        // LoadChainTip() must recompute pindexBestHeader using active_tip's fast path:
+        // honest tip wins in ANCHORED mode despite side chain having higher nChainWork.
+        BOOST_REQUIRE(pindexBestHeader != nullptr);
+        BOOST_CHECK_EQUAL(pindexBestHeader->GetBlockHash(), honestTipHash);
+
+        // Switching to CHAINWORK mode must select the higher-work side chain.
+        g_blockman.SetHeaderTipMode(HeaderTipMode::CHAINWORK);
+        g_blockman.RecomputeBestHeader(::ChainActive().Tip());
+        BOOST_REQUIRE(pindexBestHeader != nullptr);
+        BOOST_CHECK_EQUAL(pindexBestHeader->GetBlockHash(), sideTipHash);
+
+        // Restore ANCHORED mode for AcceptBlockHeader defense-in-depth checks.
+        g_blockman.SetHeaderTipMode(HeaderTipMode::ANCHORED);
+        CBlockIndex *reloadedOrigTip = LookupBlockIndex(origTipHash);
+        CBlockIndex *reloadedHonestTip = LookupBlockIndex(honestTipHash);
+        CBlockIndex *reloadedSideTip = LookupBlockIndex(sideTipHash);
+        CBlockIndex *reloadedFailed = LookupBlockIndex(failedHeaderHash);
+        BOOST_REQUIRE(reloadedOrigTip && reloadedHonestTip && reloadedSideTip && reloadedFailed);
+
+        // Re-announcing a known valid better header advances a stale pindexBestHeader.
+        pindexBestHeader = reloadedOrigTip;
+        CValidationState acceptState;
+        CBlockIndex *out = nullptr;
+        BOOST_CHECK(g_blockman.AcceptBlockHeader(honestTipHeader, acceptState, Params(), &out));
+        BOOST_CHECK_EQUAL(out, reloadedHonestTip);
+        BOOST_CHECK_EQUAL(pindexBestHeader, reloadedHonestTip);
+
+        // Re-announcing an unanchored higher-work side-chain header does NOT replace origTip in ANCHORED mode.
+        pindexBestHeader = reloadedOrigTip;
+        CValidationState sideState;
+        BOOST_CHECK(g_blockman.AcceptBlockHeader(sideTipHeader, sideState, Params(), &out));
+        BOOST_CHECK_EQUAL(out, reloadedSideTip);
+        BOOST_CHECK_EQUAL(pindexBestHeader, reloadedOrigTip);
+
+        // Re-announcing a failed header is rejected and leaves pindexBestHeader unchanged.
+        reloadedFailed->nStatus |= BLOCK_FAILED_VALID;
+        g_blockman.m_failed_blocks.insert(reloadedFailed);
+        pindexBestHeader = reloadedOrigTip;
+        CValidationState failState;
+        BOOST_CHECK(!g_blockman.AcceptBlockHeader(failedHeader, failState, Params(), &out));
+        BOOST_CHECK_EQUAL(pindexBestHeader, reloadedOrigTip);
+
+        // RecomputeBestHeader() pruning/caching respects m_failed_blocks even when descendants
+        // do not have BLOCK_FAILED_CHILD set directly.
+        g_blockman.RecomputeBestHeader(::ChainActive().Tip());
+        BOOST_REQUIRE(pindexBestHeader != nullptr);
+        BOOST_CHECK_EQUAL(pindexBestHeader->GetBlockHash(), origTipHash);
+
+        // In CHAINWORK mode with m_failed_blocks populated, side chain still wins over failed honest tip.
+        g_blockman.SetHeaderTipMode(HeaderTipMode::CHAINWORK);
+        g_blockman.RecomputeBestHeader(::ChainActive().Tip());
+        BOOST_REQUIRE(pindexBestHeader != nullptr);
+        BOOST_CHECK_EQUAL(pindexBestHeader->GetBlockHash(), sideTipHash);
+        g_blockman.SetHeaderTipMode(HeaderTipMode::ANCHORED);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

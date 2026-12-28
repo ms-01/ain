@@ -4548,6 +4548,18 @@ int GetAnchoredHeight(const CBlockIndex *pindex, const CBlockIndex *active_tip, 
     return 0;
 }
 
+namespace {
+bool IsBetterHeaderTipTieBreak(const CBlockIndex *candidate, const CBlockIndex *current) {
+    if (candidate->nChainWork != current->nChainWork) {
+        return candidate->nChainWork > current->nChainWork;
+    }
+    if (candidate->phashBlock != nullptr && current->phashBlock != nullptr) {
+        return candidate->GetBlockHash() < current->GetBlockHash();
+    }
+    return candidate < current;
+}
+} // namespace
+
 bool IsBetterHeaderTip(const CBlockIndex *candidate,
                        const CBlockIndex *current,
                        const CBlockIndex *active_tip,
@@ -4568,22 +4580,28 @@ bool IsBetterHeaderTip(const CBlockIndex *candidate,
             return cand_anchored > curr_anchored;
         }
     }
-    if (candidate->nChainWork != current->nChainWork) {
-        return candidate->nChainWork > current->nChainWork;
-    }
-    if (candidate->phashBlock != nullptr && current->phashBlock != nullptr) {
-        return candidate->GetBlockHash() < current->GetBlockHash();
-    }
-    return candidate < current;
+    return IsBetterHeaderTipTieBreak(candidate, current);
 }
 
 void BlockManager::RecomputeBestHeader(const CBlockIndex *active_tip) {
     AssertLockHeld(cs_main);
     pindexBestHeader = nullptr;
+    int best_anchored = 0;
     for (const auto &entry : m_block_index) {
         CBlockIndex *pindex = entry.second;
         if (!pindex->IsValid(BLOCK_VALID_TREE) || (pindex->nStatus & BLOCK_FAILED_MASK)) {
             continue;
+        }
+        if (pindexBestHeader != nullptr) {
+            if (m_header_tip_mode == HeaderTipMode::ANCHORED) {
+                // GetAnchoredHeight(pindex, active_tip) <= pindex->nHeight always holds,
+                // so entries strictly below best_anchored cannot beat pindexBestHeader.
+                if (pindex->nHeight < best_anchored) {
+                    continue;
+                }
+            } else if (pindex->nChainWork < pindexBestHeader->nChainWork) {
+                continue;
+            }
         }
         bool has_failed_ancestor = false;
         for (const CBlockIndex *failed : m_failed_blocks) {
@@ -4595,7 +4613,15 @@ void BlockManager::RecomputeBestHeader(const CBlockIndex *active_tip) {
         if (has_failed_ancestor) {
             continue;
         }
-        if (IsBetterHeaderTip(pindex, pindexBestHeader, active_tip, m_header_tip_mode)) {
+        if (m_header_tip_mode == HeaderTipMode::ANCHORED) {
+            const int cand_anchored = GetAnchoredHeight(pindex, active_tip);
+            if (pindexBestHeader == nullptr ||
+                cand_anchored > best_anchored ||
+                (cand_anchored == best_anchored && IsBetterHeaderTipTieBreak(pindex, pindexBestHeader))) {
+                pindexBestHeader = pindex;
+                best_anchored = cand_anchored;
+            }
+        } else if (IsBetterHeaderTip(pindex, pindexBestHeader, active_tip, m_header_tip_mode)) {
             pindexBestHeader = pindex;
         }
     }
@@ -5272,6 +5298,10 @@ bool BlockManager::AcceptBlockHeader(const CBlockHeader &block,
                 return state.Invalid(ValidationInvalidReason::CACHED_INVALID,
                                      error("%s: block %s is marked invalid", __func__, hash.ToString()),
                                      "duplicate");
+            }
+            if (pindex->IsValid(BLOCK_VALID_TREE) &&
+                IsBetterHeaderTip(pindex, pindexBestHeader, ::ChainActive().Tip(), m_header_tip_mode)) {
+                pindexBestHeader = pindex;
             }
             return true;
         }
@@ -6302,6 +6332,8 @@ bool LoadChainTip(const CChainParams &chainparams) {
     ::ChainActive().SetTip(pindex);
 
     ::ChainstateActive().PruneBlockIndexCandidates();
+
+    g_blockman.RecomputeBestHeader(::ChainActive().Tip());
 
     LogPrintf("Loaded best chain: hashBestChain=%s height=%d date=%s progress=%f\n",
               ::ChainActive().Tip()->GetBlockHash().ToString(),
