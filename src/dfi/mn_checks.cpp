@@ -516,6 +516,7 @@ void PopulateVaultHistoryData(CHistoryWriters &writers,
         if (!obj.updateHeight) {
             writers.globalLoanScheme.schemeCreationTxid = txid;
         } else {
+            writers.GetVaultView()->Flush();
             writers.GetVaultView()->ForEachGlobalScheme(
                 [&writers](const VaultGlobalSchemeKey &key, CLazySerialize<VaultGlobalSchemeValue> value) {
                     if (value.get().loanScheme.identifier != writers.globalLoanScheme.identifier) {

@@ -2928,6 +2928,35 @@ void PruneCheckpoint(CCustomCSView &mnview,
     }
 }
 
+static size_t GetHistoryDBSizeEstimate() {
+    AssertLockHeld(cs_main);
+    size_t size = 0;
+    if (paccountHistoryDB) {
+        size += paccountHistoryDB->SizeEstimate();
+    }
+    if (pburnHistoryDB) {
+        size += pburnHistoryDB->SizeEstimate();
+    }
+    if (pvaultHistoryDB) {
+        size += pvaultHistoryDB->SizeEstimate();
+    }
+    return size;
+}
+
+static bool FlushHistoryDBs() {
+    AssertLockHeld(cs_main);
+    if (paccountHistoryDB && !paccountHistoryDB->Flush()) {
+        return false;
+    }
+    if (pburnHistoryDB && !pburnHistoryDB->Flush()) {
+        return false;
+    }
+    if (pvaultHistoryDB && !pvaultHistoryDB->Flush()) {
+        return false;
+    }
+    return true;
+}
+
 bool CChainState::FlushStateToDisk(const CChainParams &chainparams,
                                    CValidationState &state,
                                    FlushStateMode mode,
@@ -3033,6 +3062,7 @@ bool CChainState::FlushStateToDisk(const CChainParams &chainparams,
             }
             // use a bit more memory in normal usage
             const size_t memoryCacheSizeMax = IsInitialBlockDownload() ? nCustomMemUsage : (nCustomMemUsage << 1);
+            const size_t historyBatchSize = GetHistoryDBSizeEstimate();
             bool fMemoryCacheLarge = fDoFullFlush || (mode == FlushStateMode::IF_NEEDED &&
                                                       pcustomcsview->SizeEstimate() > memoryCacheSizeMax);
             // Flush best chain related state. This can only be done if the blocks / block index write was also done.
@@ -3047,15 +3077,16 @@ bool CChainState::FlushStateToDisk(const CChainParams &chainparams,
                 // an overestimation, as most will delete an existing entry or
                 // overwrite one. Still, use a conservative safety factor of 2.
                 if (!CheckDiskSpace(GetDataDir(),
-                                    48 * 2 * 2 * CoinsTip().GetCacheSize() + pcustomcsDB->SizeEstimate())) {
+                                    48 * 2 * 2 * CoinsTip().GetCacheSize() + pcustomcsDB->SizeEstimate() +
+                                        historyBatchSize)) {
                     return AbortNode(state,
                                      "Disk space is too low!",
                                      _("Error: Disk space is too low!").translated,
                                      CClientUIInterface::MSG_NOPREFIX);
                 }
                 // Flush the chainstate (which may refer to block index entries).
-                if (!CoinsTip().Flush() || !pcustomcsDB->Flush()) {
-                    return AbortNode(state, "Failed to write to coin or masternode db to disk");
+                if (!CoinsTip().Flush() || !pcustomcsDB->Flush() || !FlushHistoryDBs()) {
+                    return AbortNode(state, "Failed to write to coin, masternode, or history db to disk");
                 }
                 // Flush the EVM chainstate
                 if (IsEVMEnabled(pcustomcsview->GetAttributes())) {
@@ -3073,6 +3104,20 @@ bool CChainState::FlushStateToDisk(const CChainParams &chainparams,
                 }
                 nLastFlush = nNow;
                 full_flush_completed = true;
+            } else if (historyBatchSize > 0 &&
+                       (mode == FlushStateMode::ALWAYS ||
+                        historyBatchSize > std::min<size_t>(nCustomMemUsage / 4, 64ULL << 20))) {
+                // Flush history DB batches independently when exceeding the memory cap (or on ALWAYS)
+                // so IBD RAM usage stays bounded without prematurely evicting UTXO/custom-state caches.
+                if (!CheckDiskSpace(GetDataDir(), historyBatchSize)) {
+                    return AbortNode(state,
+                                     "Disk space is too low!",
+                                     _("Error: Disk space is too low!").translated,
+                                     CClientUIInterface::MSG_NOPREFIX);
+                }
+                if (!FlushHistoryDBs()) {
+                    return AbortNode(state, "Failed to write history db to disk");
+                }
             }
         }
         if (full_flush_completed) {
@@ -3231,9 +3276,8 @@ bool CChainState::DisconnectTip(CValidationState &state,
             XResultStatusLogged(ocean_invalidate_block(result, b.write()));
         }
 
-        bool flushed = view.Flush() && mnview.Flush();
+        bool flushed = view.Flush() && mnview.Flush() && mnview.GetHistoryWriters().FlushDB();
         assert(flushed);
-        mnview.GetHistoryWriters().FlushDB();
 
         if (!disconnectedConfirms.empty()) {
             for (const auto &confirm : disconnectedConfirms) {
@@ -3435,7 +3479,11 @@ bool CChainState::ConnectTip(CValidationState &state,
 
         bool flushed = view.Flush() && mnview.Flush();
         assert(flushed);
-        mnview.GetHistoryWriters().FlushDB();
+        if (!IsInitialBlockDownload()) {
+            if (!mnview.GetHistoryWriters().FlushDB()) {
+                return AbortNode(state, "Failed to write history db to disk");
+            }
+        }
 
         // Delete all other confirms from memory
         if (rewardedAnchors) {

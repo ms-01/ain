@@ -6,8 +6,11 @@
 #include <consensus/merkle.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
+#include <dfi/accountshistory.h>
 #include <dfi/govvariables/attributes.h>
+#include <dfi/historywriter.h>
 #include <dfi/masternodes.h>
+#include <dfi/vaulthistory.h>
 #include <init.h>
 #include <key.h>
 #include <net.h>
@@ -1100,6 +1103,109 @@ BOOST_AUTO_TEST_CASE(prune_checkpoint_erases_only_below_height)
     BOOST_CHECK(emptyEnd.empty());
     BOOST_CHECK(view.GetUndo(k10).has_value());
     BOOST_CHECK(view.GetUndo(k15).has_value());
+}
+
+BOOST_AUTO_TEST_CASE(storage_leveldb_flush_skips_empty_batch)
+{
+    CStorageLevelDB storage(GetDataDir() / "test_empty_flush_db", 1 << 20, true, true);
+
+    // Flushing an empty batch short-circuits cleanly.
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), 0U);
+    BOOST_CHECK(storage.Flush());
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), 0U);
+
+    const TBytes key{'k', '1'};
+    const TBytes val{'v', '1'};
+    TBytes out;
+
+    // Write buffers into CDBBatch; not visible in LevelDB until Flush().
+    BOOST_REQUIRE(storage.Write(key, val));
+    BOOST_CHECK_GT(storage.SizeEstimate(), 0U);
+    BOOST_CHECK(!storage.Read(key, out));
+
+    // Flush commits and resets SizeEstimate() to 0.
+    BOOST_REQUIRE(storage.Flush());
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), 0U);
+    BOOST_REQUIRE(storage.Read(key, out));
+    BOOST_CHECK(out == val);
+
+    // Repeated empty flush remains a safe no-op.
+    BOOST_CHECK(storage.Flush());
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), 0U);
+
+    // Erase buffers into CDBBatch and commits on Flush().
+    BOOST_REQUIRE(storage.Erase(key));
+    BOOST_CHECK_GT(storage.SizeEstimate(), 0U);
+    BOOST_REQUIRE(storage.Flush());
+    BOOST_CHECK_EQUAL(storage.SizeEstimate(), 0U);
+    BOOST_CHECK(!storage.Exists(key));
+}
+
+BOOST_AUTO_TEST_CASE(history_writers_batched_flush_and_erase_before_flush)
+{
+    CAccountHistoryStorage historyDB(GetDataDir() / "test_hist_ibd", 1 << 20, true, true);
+    CBurnHistoryStorage burnDB(GetDataDir() / "test_burn_ibd", 1 << 20, true, true);
+    CVaultHistoryStorage vaultDB(GetDataDir() / "test_vault_ibd", 1 << 20, true, true);
+
+    CHistoryWriters writers(&historyDB, &burnDB, &vaultDB);
+
+    // Empty FlushDB() succeeds without writing.
+    BOOST_CHECK(writers.FlushDB());
+    BOOST_CHECK_EQUAL(historyDB.SizeEstimate(), 0U);
+    BOOST_CHECK_EQUAL(burnDB.SizeEstimate(), 0U);
+    BOOST_CHECK_EQUAL(vaultDB.SizeEstimate(), 0U);
+
+    const CScript owner = CScript() << OP_1;
+    const CScript burnAddr = Params().GetConsensus().burnAddress;
+    const uint256 vaultId = uint256S("00000000000000000000000000000000000000000000000000000000000000aa");
+    const uint256 txid10 = uint256S("0000000000000000000000000000000000000000000000000000000000000010");
+    const uint256 txid11 = uint256S("0000000000000000000000000000000000000000000000000000000000000011");
+
+    // Buffer writes for two heights without calling FlushDB() (simulating IBD deferral).
+    const uint32_t h10 = static_cast<uint32_t>(Params().GetConsensus().DF11FortCanningHeight) + 10;
+    const uint32_t h11 = h10 + 1;
+
+    historyDB.WriteAccountHistory({owner, h10, 1}, {txid10, 1, {{DCT_ID{0}, 100}}});
+    historyDB.WriteAccountHistory({owner, h11, 1}, {txid11, 1, {{DCT_ID{0}, 200}}});
+
+    burnDB.WriteAccountHistory({burnAddr, h10, 1}, {txid10, 1, {{DCT_ID{0}, 10}}});
+    burnDB.WriteAccountHistory({burnAddr, h11, 1}, {txid11, 1, {{DCT_ID{0}, 20}}});
+
+    vaultDB.WriteVaultHistory({h10, vaultId, 1, owner}, {txid10, 1, {{DCT_ID{0}, 50}}});
+    vaultDB.WriteVaultHistory({h11, vaultId, 1, owner}, {txid11, 1, {{DCT_ID{0}, 75}}});
+
+    BOOST_CHECK_GT(historyDB.SizeEstimate(), 0U);
+    BOOST_CHECK_GT(burnDB.SizeEstimate(), 0U);
+    BOOST_CHECK_GT(vaultDB.SizeEstimate(), 0U);
+
+    // EraseHistory(h11) must flush uncommitted writes before scanning LevelDB, so h11 is erased
+    // while h10 remains intact once FlushDB() commits the erasures.
+    std::vector<AccountHistoryKey> eraseBurnEntries;
+    writers.EraseHistory(h11, eraseBurnEntries);
+    BOOST_REQUIRE(writers.FlushDB());
+
+    BOOST_CHECK_EQUAL(historyDB.SizeEstimate(), 0U);
+    BOOST_CHECK_EQUAL(burnDB.SizeEstimate(), 0U);
+    BOOST_CHECK_EQUAL(vaultDB.SizeEstimate(), 0U);
+
+    BOOST_CHECK(historyDB.ReadAccountHistory({owner, h10, 1}).has_value());
+    BOOST_CHECK(!historyDB.ReadAccountHistory({owner, h11, 1}).has_value());
+
+    BOOST_CHECK(burnDB.ReadAccountHistory({burnAddr, h10, 1}).has_value());
+    BOOST_CHECK(!burnDB.ReadAccountHistory({burnAddr, h11, 1}).has_value());
+
+    int vaultCount10 = 0;
+    int vaultCount11 = 0;
+    vaultDB.ForEachVaultHistory([&](const VaultHistoryKey &k, CLazySerialize<VaultHistoryValue>) {
+        if (k.blockHeight == h10) {
+            ++vaultCount10;
+        } else if (k.blockHeight == h11) {
+            ++vaultCount11;
+        }
+        return true;
+    });
+    BOOST_CHECK_EQUAL(vaultCount10, 1);
+    BOOST_CHECK_EQUAL(vaultCount11, 0);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

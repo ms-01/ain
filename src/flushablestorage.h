@@ -178,6 +178,7 @@ public:
         // Since all other writes are blocked, flushing
         // on snapshot is essentially a nop, and hence safe.
         if (snapshot) return true;
+        if (batch.SizeEstimate() == 0) return true;
         auto result = db->WriteBatch(batch);
         batch.Clear();
         return result;

@@ -108,6 +108,9 @@ void CHistoryWriters::ClearState() {
 }
 
 void CHistoryWriters::EraseHistory(uint32_t height, std::vector<AccountHistoryKey> &eraseBurnEntries) {
+    // Commit any deferred IBD writes before scanning LevelDB for keys to erase.
+    FlushDB();
+
     if (historyView) {
         historyView->EraseAccountHistoryHeight(height);
     }
@@ -205,14 +208,15 @@ void CHistoryWriters::WriteVaultState(CCustomCSView &mnview,
     }
 }
 
-void CHistoryWriters::FlushDB() {
-    if (historyView) {
-        historyView->Flush();
+bool CHistoryWriters::FlushDB() {
+    if (historyView && !historyView->Flush()) {
+        return false;
     }
-    if (burnView) {
-        burnView->Flush();
+    if (burnView && !burnView->Flush()) {
+        return false;
     }
-    if (vaultView) {
-        vaultView->Flush();
+    if (vaultView && !vaultView->Flush()) {
+        return false;
     }
+    return true;
 }
