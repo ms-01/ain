@@ -151,9 +151,41 @@ class PoolRewardsBatchTest(DefiTestFramework):
                 if token in ("0", "DFI"):
                     assert Decimal(value) == reward_per_height
 
-        # Verify LP-share index consistency across zero-share accounts, same-block
-        # repeat touches, liquidity removal/re-add, and multi-block reorgs
-        # (invalidateblock / reconsiderblock exercising OnUndoTx / CUndo::Revert).
+        # Verify LP-share index consistency across zero-share accounts, multi-pool LP
+        # owners, same-block repeat touches, liquidity removal/re-add, competing-fork
+        # multi-block reorgs (invalidateblock / reconsiderblock exercising OnUndoTx /
+        # CUndo::Revert), and startup backfill after restart_node.
+        collateral_c = node.getnewaddress("", "legacy")
+        node.createtoken(
+            {"symbol": "BRONZE", "name": "bronze", "collateralAddress": collateral_c}
+        )
+        node.generate(1)
+        tokens = node.listtokens()
+        token_c = [idx for idx, token in tokens.items() if token["symbol"] == "BRONZE"][
+            0
+        ]
+        node.minttokens(["100000@" + token_c])
+        node.generate(1)
+
+        pool2_owner = node.getnewaddress("", "legacy")
+        node.createpoolpair(
+            {
+                "tokenA": "GOLD#" + token_a,
+                "tokenB": "BRONZE#" + token_c,
+                "commission": 0.001,
+                "status": True,
+                "ownerAddress": pool2_owner,
+                "pairSymbol": "BRONGOLD",
+            }
+        )
+        node.generate(1)
+        pool2_id = list(node.getpoolpair("BRONGOLD").keys())[0]
+
+        node.addpoolliquidity({"*": ["1000@" + token_a, "1000@" + token_c]}, provider)
+        node.generate(1)
+        node.setgov({"LP_SPLITS": {pool_id: 0.6, pool2_id: 0.4}})
+        node.generate(1)
+
         zero_share_addr = node.getnewaddress("", "legacy")
         # Two transfers to zero_share_addr in the same block exercise both the
         # O(1) zero-share path and the CCustomTxVisitor balanceHeight >= height early exit.
@@ -166,21 +198,22 @@ class PoolRewardsBatchTest(DefiTestFramework):
         reorg_base_height = node.getblockcount()
         reorg_base_balance = dfi_balance(provider)
         reorg_base_shares = node.listpoolshares()
+        assert_equal(len(reorg_base_shares), 2)
 
-        # Generate rewards, remove all liquidity (DelShare), settle, then re-add (SetShare).
+        # Branch A: accrue rewards, remove all liquidity from pool 1 (DelShare), settle,
+        # then re-add liquidity to pool 1 (SetShare) and accrue more rewards.
         node.generate(5)
         reorg_start_hash = node.getblockhash(reorg_base_height + 1)
-        lp_amount = [
+        lp1_amount = [
             entry
             for entry in node.getaccount(provider)
             if entry.endswith("@SILVGOLD")
         ][0]
-        node.removepoolliquidity(provider, lp_amount)
+        node.removepoolliquidity(provider, lp1_amount)
         node.generate(1)
         touch(provider)
-        assert_equal(node.listpoolshares(), {})
+        assert_equal(len(node.listpoolshares()), 1)
 
-        # Re-add liquidity and accrue more rewards.
         node.addpoolliquidity({"*": ["500@" + token_a, "500@" + token_b]}, provider)
         node.generate(4)
         touch(provider)
@@ -190,28 +223,67 @@ class PoolRewardsBatchTest(DefiTestFramework):
         tip_provider_account = sorted(node.getaccount(provider))
         tip_zero_account = sorted(node.getaccount(zero_share_addr))
         tip_shares = node.listpoolshares()
+        assert_equal(len(tip_shares), 2)
 
-        # Invalidate back to reorg_base_height (reverts SetShare, DelShare, and rewards via OnUndoTx).
+        # Invalidate Branch A back to reorg_base_height (reverts SetShare, DelShare, and rewards via OnUndoTx).
         node.invalidateblock(reorg_start_hash)
+        node.clearmempool()
         assert_equal(node.getblockcount(), reorg_base_height)
         assert_equal(dfi_balance(provider), reorg_base_balance)
         assert_equal(node.listpoolshares(), reorg_base_shares)
 
-        # Reconsider original chain and verify 100% identical state after re-applying.
+        # Branch B (competing fork): divergent LP mutations — remove all liquidity from
+        # pool 2 instead of pool 1, add more liquidity to pool 1, and perform same-block
+        # repeat touches on zero_share_addr.
+        lp2_amount = [
+            entry
+            for entry in node.getaccount(provider)
+            if entry.endswith("@BRONGOLD")
+        ][0]
+        node.removepoolliquidity(provider, lp2_amount)
+        node.accounttoaccount(sender, {zero_share_addr: "0.00000004@DFI"})
+        node.accounttoaccount(sender, {zero_share_addr: "0.00000005@DFI"})
+        node.generate(1)
+        fork_start_hash = node.getblockhash(reorg_base_height + 1)
+        assert_equal(dfi_balance(zero_share_addr), Decimal("0.00000012"))
+        assert_equal(len(node.listpoolshares()), 1)
+
+        node.addpoolliquidity({"*": ["250@" + token_a, "250@" + token_b]}, provider)
+        node.generate(4)
+        touch(provider)
+        assert dfi_balance(provider) > reorg_base_balance
+
+        # Invalidate competing Branch B back to reorg_base_height and verify zero drift.
+        node.invalidateblock(fork_start_hash)
+        node.clearmempool()
+        assert_equal(node.getblockcount(), reorg_base_height)
+        assert_equal(dfi_balance(provider), reorg_base_balance)
+        assert_equal(dfi_balance(zero_share_addr), Decimal("0.00000003"))
+        assert_equal(node.listpoolshares(), reorg_base_shares)
+
+        # Reconsider original Branch A and verify 100% identical state after re-applying.
         node.reconsiderblock(tip_hash)
         assert_equal(node.getblockcount(), tip_height)
         assert_equal(sorted(node.getaccount(provider)), tip_provider_account)
         assert_equal(sorted(node.getaccount(zero_share_addr)), tip_zero_account)
         assert_equal(node.listpoolshares(), tip_shares)
 
-        # Restart node to verify startup LP-share index backfill from LevelDB ByShare.
+        # Measure steady-state multi-pool reward per height, then restart node to verify
+        # startup LP-share index backfill from LevelDB ByShare.
+        pre_measure_balance = dfi_balance(provider)
+        touch(provider)
+        multi_pool_reward_per_height = (
+            dfi_balance(provider) - pre_measure_balance - Decimal("0.00000001")
+        )
+        assert multi_pool_reward_per_height > 0
+
         self.restart_node(0)
         post_restart_balance = dfi_balance(provider)
         node.generate(5)
         touch(provider)
         assert_equal(
             dfi_balance(provider) - post_restart_balance,
-            reward_per_height * 6 + Decimal("0.00000001"),
+            multi_pool_reward_per_height * 6 + Decimal("0.00000001"),
         )
 
 

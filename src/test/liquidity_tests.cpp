@@ -1,4 +1,6 @@
 #include <chainparams.h>
+#include <dfi/accountshistory.h>
+#include <dfi/consensus/txvisitor.h>
 #include <dfi/govvariables/attributes.h>
 #include <dfi/masternodes.h>
 #include <dfi/mn_checks.h>
@@ -1287,6 +1289,252 @@ BOOST_AUTO_TEST_CASE(lp_share_index_views_and_undo)
     BOOST_TEST_MESSAGE("LP share index backfill benchmark: " << kNumOwners << " owners, " << (kNumOwners * 2U)
                        << " shares -> " << backfillMs << " ms, " << (ramBytes / 1024.0) << " KiB ("
                        << (static_cast<double>(ramBytes) / kNumOwners) << " B/owner)");
+}
+
+BOOST_AUTO_TEST_CASE(lp_share_index_differential_parity)
+{
+    struct TestTxVisitor : public CCustomTxVisitor {
+        using CCustomTxVisitor::CCustomTxVisitor;
+        using CCustomTxVisitor::CalculateOwnerRewards;
+    };
+
+    const auto compareViewsAndUndo = [](CCustomCSView &unindexedBase,
+                                        CCustomCSView &unindexedChild,
+                                        CCustomCSView &indexedBase,
+                                        CCustomCSView &indexedChild,
+                                        const std::vector<DCT_ID> &tokens,
+                                        const CScript &owner) {
+        BOOST_CHECK_EQUAL(unindexedChild.GetBalancesHeight(owner), indexedChild.GetBalancesHeight(owner));
+        CompareViews(unindexedChild, indexedChild, tokens, owner);
+        const auto undoRef = CUndo::Construct(unindexedBase.GetStorage(), unindexedChild.GetStorage().GetRaw());
+        const auto undoOpt = CUndo::Construct(indexedBase.GetStorage(), indexedChild.GetStorage().GetRaw());
+        BOOST_CHECK_EQUAL(undoRef.before.size(), undoOpt.before.size());
+        for (const auto &[key, val] : undoRef.before) {
+            const auto it = undoOpt.before.find(key);
+            BOOST_REQUIRE(it != undoOpt.before.end());
+            BOOST_CHECK(val == it->second);
+        }
+    };
+
+    const auto grandCentralHeight = static_cast<uint32_t>(Params().GetConsensus().DF20GrandCentralHeight);
+    const uint32_t startHeight = grandCentralHeight;
+    const uint32_t targetHeight = grandCentralHeight + 25;
+
+    auto dbRefPtr = std::make_unique<CStorageLevelDB>(fs::path{}, 1 << 20, /*fMemory=*/true, /*fWipe=*/true);
+    auto dbOptPtr = std::make_unique<CStorageLevelDB>(fs::path{}, 1 << 20, /*fMemory=*/true, /*fWipe=*/true);
+
+    const auto makeOwner = [](uint32_t id) {
+        CScript s;
+        s << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, static_cast<unsigned char>(id & 0xFF))
+          << static_cast<int64_t>(id) << OP_EQUALVERIFY << OP_CHECKSIG;
+        return s;
+    };
+
+    const CScript zeroOwner = makeOwner(10);
+    const CScript multiOwner = makeOwner(11);
+    const CScript height0Owner = makeOwner(12);
+
+    DCT_ID idA0, idB0, pool0;
+    DCT_ID idA1, idB1, pool1;
+    DCT_ID idA2, idB2, pool2;
+    DCT_ID idA3, idB3, poolUnowned;
+
+    // Seed two identical LevelDB instances with 4 pools (3 owned in various states + 1 unowned).
+    auto seedDb = [&](CStorageLevelDB &db) {
+        CCustomCSView setup(db);
+        std::tie(idA0, idB0, pool0) = CreatePoolNTokens(setup, "DA0", "DB0");
+        std::tie(idA1, idB1, pool1) = CreatePoolNTokens(setup, "DA1", "DB1");
+        std::tie(idA2, idB2, pool2) = CreatePoolNTokens(setup, "DA2", "DB2");
+        std::tie(idA3, idB3, poolUnowned) = CreatePoolNTokens(setup, "DA3", "DB3");
+
+        // pool0: height-0 share, coinbase + custom reward + swap commissions
+        setup.WriteBy<CPoolPairView::ByTotalLiquidity>(PoolHeightKey{pool0, startHeight}, 1000 * COIN);
+        setup.WriteBy<CPoolPairView::ByPoolReward>(PoolHeightKey{pool0, startHeight}, 80 * COIN);
+        setup.WriteBy<CPoolPairView::ByCustomReward>(PoolHeightKey{pool0, startHeight + 3},
+                                                     CBalances{TAmounts{{idA0, 12 * COIN}}});
+        setup.WriteBy<CPoolPairView::ByPoolSwap>(PoolHeightKey{pool0, startHeight + 6},
+                                                 PoolSwapValue{true, 4 * COIN, 6 * COIN});
+
+        // pool1: mid-range shareHeight, coinbase + loan reward + swap commissions
+        setup.WriteBy<CPoolPairView::ByTotalLiquidity>(PoolHeightKey{pool1, startHeight}, 2000 * COIN);
+        setup.WriteBy<CPoolPairView::ByPoolReward>(PoolHeightKey{pool1, startHeight + 1}, 120 * COIN);
+        setup.WriteBy<CPoolPairView::ByPoolLoanReward>(PoolHeightKey{pool1, startHeight + 4}, 40 * COIN);
+        setup.WriteBy<CPoolPairView::ByPoolSwap>(PoolHeightKey{pool1, startHeight + 10},
+                                                 PoolSwapValue{true, 8 * COIN, 10 * COIN});
+
+        // pool2: shareHeight >= targetHeight boundary (must be skipped at targetHeight)
+        setup.WriteBy<CPoolPairView::ByTotalLiquidity>(PoolHeightKey{pool2, startHeight}, 1000 * COIN);
+        setup.WriteBy<CPoolPairView::ByPoolReward>(PoolHeightKey{pool2, startHeight}, 50 * COIN);
+
+        // poolUnowned: active rewards, never owned by multiOwner initially
+        setup.WriteBy<CPoolPairView::ByTotalLiquidity>(PoolHeightKey{poolUnowned, startHeight}, 1000 * COIN);
+        setup.WriteBy<CPoolPairView::ByPoolReward>(PoolHeightKey{poolUnowned, startHeight}, 200 * COIN);
+
+        // multiOwner: shares in pool0 (height 0), pool1 (startHeight + 2), pool2 (targetHeight)
+        BOOST_REQUIRE(setup.AddBalance(multiOwner, {pool0, 250 * COIN}).ok);
+        BOOST_REQUIRE(setup.SetShare(pool0, multiOwner, 0).ok);
+        BOOST_REQUIRE(setup.AddBalance(multiOwner, {pool1, 500 * COIN}).ok);
+        BOOST_REQUIRE(setup.SetShare(pool1, multiOwner, startHeight + 2).ok);
+        BOOST_REQUIRE(setup.AddBalance(multiOwner, {pool2, 200 * COIN}).ok);
+        BOOST_REQUIRE(setup.SetShare(pool2, multiOwner, targetHeight).ok);
+
+        // height0Owner: share in pool0 at height 0 with pre-existing balanceHeight > 0
+        BOOST_REQUIRE(setup.AddBalance(height0Owner, {pool0, 500 * COIN}).ok);
+        BOOST_REQUIRE(setup.SetShare(pool0, height0Owner, 0).ok);
+        BOOST_REQUIRE(setup.UpdateBalancesHeight(height0Owner, startHeight + 5).ok);
+
+        BOOST_REQUIRE(setup.Flush());
+        BOOST_REQUIRE(db.Flush());
+    };
+    seedDb(*dbRefPtr);
+    seedDb(*dbOptPtr);
+
+    const std::vector<DCT_ID> allTokens{
+        DCT_ID{0}, idA0, idB0, pool0, idA1, idB1, pool1, idA2, idB2, pool2, idA3, idB3, poolUnowned};
+
+    MapKV emptySnapshot;
+    CCustomCSView unindexedRoot(dbRefPtr, emptySnapshot);
+    CCustomCSView indexedRoot(*dbOptPtr);
+    BOOST_REQUIRE(!unindexedRoot.IsShareIndexEnabled());
+    BOOST_REQUIRE(indexedRoot.IsShareIndexEnabled());
+
+    // 1. Zero-share account: skipStatic true/false and same-height repeat touch.
+    {
+        CCustomCSView ref(unindexedRoot);
+        CCustomCSView opt(indexedRoot);
+        BOOST_CHECK_EQUAL(ref.CalculateOwnerRewards(zeroOwner, targetHeight, /*skipStatic=*/true),
+                          opt.CalculateOwnerRewards(zeroOwner, targetHeight, /*skipStatic=*/true));
+        compareViewsAndUndo(unindexedRoot, ref, indexedRoot, opt, allTokens, zeroOwner);
+
+        BOOST_CHECK_EQUAL(ref.CalculateOwnerRewards(zeroOwner, targetHeight, /*skipStatic=*/false),
+                          opt.CalculateOwnerRewards(zeroOwner, targetHeight, /*skipStatic=*/false));
+        compareViewsAndUndo(unindexedRoot, ref, indexedRoot, opt, allTokens, zeroOwner);
+
+        BOOST_CHECK_EQUAL(ref.CalculateOwnerRewards(zeroOwner, targetHeight, /*skipStatic=*/false),
+                          opt.CalculateOwnerRewards(zeroOwner, targetHeight, /*skipStatic=*/false));
+        compareViewsAndUndo(unindexedRoot, ref, indexedRoot, opt, allTokens, zeroOwner);
+    }
+
+    // 2. Multi-pool LP owner (height-0 + active + shareHeight >= targetHeight + unowned pool).
+    {
+        CCustomCSView ref(unindexedRoot);
+        CCustomCSView opt(indexedRoot);
+        BOOST_CHECK_EQUAL(ref.CalculateOwnerRewards(multiOwner, targetHeight),
+                          opt.CalculateOwnerRewards(multiOwner, targetHeight));
+        BOOST_CHECK_GT(opt.GetBalance(multiOwner, DCT_ID{0}).nValue, 0);
+        BOOST_CHECK_GT(opt.GetBalance(multiOwner, idA0).nValue, 0);
+        BOOST_CHECK_GT(opt.GetBalance(multiOwner, idB0).nValue, 0);
+        BOOST_CHECK_GT(opt.GetBalance(multiOwner, idA1).nValue, 0);
+        BOOST_CHECK_GT(opt.GetBalance(multiOwner, idB1).nValue, 0);
+        compareViewsAndUndo(unindexedRoot, ref, indexedRoot, opt, allTokens, multiOwner);
+    }
+
+    // 3. Height-0 share with non-zero balanceHeight (std::max(0, balanceHeight) semantics).
+    {
+        CCustomCSView ref(unindexedRoot);
+        CCustomCSView opt(indexedRoot);
+        BOOST_CHECK_EQUAL(ref.CalculateOwnerRewards(height0Owner, targetHeight),
+                          opt.CalculateOwnerRewards(height0Owner, targetHeight));
+        BOOST_CHECK_GT(opt.GetBalance(height0Owner, DCT_ID{0}).nValue, 0);
+        compareViewsAndUndo(unindexedRoot, ref, indexedRoot, opt, allTokens, height0Owner);
+    }
+
+    // 4. Same-block repeat touches via CCustomTxVisitor::CalculateOwnerRewards + CAccountsHistoryWriter
+    //    and intra-block SetShare/DelShare transitions.
+    {
+        CCustomCSView refBlock(unindexedRoot);
+        CCustomCSView optBlock(indexedRoot);
+
+        CCoinsView dummyCoinsBase;
+        CCoinsViewCache dummyCoins(&dummyCoinsBase);
+        CMutableTransaction mtx;
+        CTransaction tx(mtx);
+
+        auto runVisitor = [&](CCustomCSView &blockView, uint32_t height, uint32_t txn, const CScript &owner) {
+            CAccountsHistoryWriter writer(blockView, height, txn, tx.GetHash(), static_cast<uint8_t>(CustomTxType::AccountToAccount));
+            BlockContext blockCtx(height, 0, Params().GetConsensus(), &writer);
+            TransactionContext txCtx(dummyCoins, tx, blockCtx, txn);
+            TestTxVisitor visitor(blockCtx, txCtx);
+            visitor.CalculateOwnerRewards(owner);
+            BOOST_REQUIRE(writer.Flush());
+        };
+
+        // Repeat same-height touches for zero-share account (2nd hits balanceHeight >= height early exit).
+        runVisitor(refBlock, targetHeight, 1, zeroOwner);
+        runVisitor(optBlock, targetHeight, 1, zeroOwner);
+        compareViewsAndUndo(unindexedRoot, refBlock, indexedRoot, optBlock, allTokens, zeroOwner);
+
+        runVisitor(refBlock, targetHeight, 2, zeroOwner);
+        runVisitor(optBlock, targetHeight, 2, zeroOwner);
+        compareViewsAndUndo(unindexedRoot, refBlock, indexedRoot, optBlock, allTokens, zeroOwner);
+
+        // Repeat same-height touches for multi-pool LP owner, then intra-block DelShare + SetShare.
+        runVisitor(refBlock, targetHeight, 3, multiOwner);
+        runVisitor(optBlock, targetHeight, 3, multiOwner);
+        runVisitor(refBlock, targetHeight, 4, multiOwner);
+        runVisitor(optBlock, targetHeight, 4, multiOwner);
+        compareViewsAndUndo(unindexedRoot, refBlock, indexedRoot, optBlock, allTokens, multiOwner);
+
+        BOOST_REQUIRE(refBlock.DelShare(pool0, multiOwner).ok);
+        BOOST_REQUIRE(optBlock.DelShare(pool0, multiOwner).ok);
+        BOOST_REQUIRE(refBlock.AddBalance(multiOwner, {poolUnowned, 250 * COIN}).ok);
+        BOOST_REQUIRE(optBlock.AddBalance(multiOwner, {poolUnowned, 250 * COIN}).ok);
+        BOOST_REQUIRE(refBlock.SetShare(poolUnowned, multiOwner, targetHeight).ok);
+        BOOST_REQUIRE(optBlock.SetShare(poolUnowned, multiOwner, targetHeight).ok);
+
+        // Same-height touch after intra-block share mutation, followed by later height settlement.
+        runVisitor(refBlock, targetHeight, 5, multiOwner);
+        runVisitor(optBlock, targetHeight, 5, multiOwner);
+        compareViewsAndUndo(unindexedRoot, refBlock, indexedRoot, optBlock, allTokens, multiOwner);
+
+        runVisitor(refBlock, targetHeight + 5, 1, multiOwner);
+        runVisitor(optBlock, targetHeight + 5, 1, multiOwner);
+        compareViewsAndUndo(unindexedRoot, refBlock, indexedRoot, optBlock, allTokens, multiOwner);
+    }
+
+    // 5. Post-OnUndoTx / CUndo::Revert differential parity vs unindexed snapshot view.
+    {
+        const uint256 tx1 = uint256S("0x101");
+        const uint256 tx2 = uint256S("0x102");
+
+        auto applyAndUndo = [&](CCustomCSView &rootView) {
+            {
+                CCustomCSView txView(rootView);
+                BOOST_REQUIRE(txView.AddBalance(zeroOwner, {poolUnowned, 250 * COIN}).ok);
+                BOOST_REQUIRE(txView.SetShare(poolUnowned, zeroOwner, startHeight).ok);
+                auto undo = CUndo::Construct(rootView.GetStorage(), txView.GetStorage().GetRaw());
+                BOOST_REQUIRE(txView.Flush());
+                BOOST_REQUIRE(rootView.SetUndo(UndoKey{startHeight + 1, tx1}, undo).ok);
+            }
+            {
+                CCustomCSView txView(rootView);
+                BOOST_REQUIRE(txView.DelShare(pool0, multiOwner).ok);
+                auto undo = CUndo::Construct(rootView.GetStorage(), txView.GetStorage().GetRaw());
+                BOOST_REQUIRE(txView.Flush());
+                BOOST_REQUIRE(rootView.SetUndo(UndoKey{startHeight + 2, tx2}, undo).ok);
+            }
+            // Revert tx2 and tx1 inside a child view (matching DisconnectBlock) and flush.
+            CCustomCSView undoView(rootView);
+            undoView.OnUndoTx(tx2, startHeight + 2);
+            undoView.OnUndoTx(tx1, startHeight + 1);
+            BOOST_REQUIRE(undoView.Flush());
+        };
+
+        applyAndUndo(unindexedRoot);
+        applyAndUndo(indexedRoot);
+
+        CCustomCSView refZero(unindexedRoot);
+        CCustomCSView optZero(indexedRoot);
+        BOOST_CHECK_EQUAL(refZero.CalculateOwnerRewards(zeroOwner, targetHeight),
+                          optZero.CalculateOwnerRewards(zeroOwner, targetHeight));
+        compareViewsAndUndo(unindexedRoot, refZero, indexedRoot, optZero, allTokens, zeroOwner);
+
+        CCustomCSView refMulti(unindexedRoot);
+        CCustomCSView optMulti(indexedRoot);
+        BOOST_CHECK_EQUAL(refMulti.CalculateOwnerRewards(multiOwner, targetHeight),
+                          optMulti.CalculateOwnerRewards(multiOwner, targetHeight));
+        compareViewsAndUndo(unindexedRoot, refMulti, indexedRoot, optMulti, allTokens, multiOwner);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
