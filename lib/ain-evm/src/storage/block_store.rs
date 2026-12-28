@@ -9,7 +9,7 @@ use std::{
 
 use ain_db::{
     version::{DBVersionControl, Migration},
-    Column, ColumnName, DBError, LedgerColumn, Result as DBResult, Rocks, TypedColumn,
+    Column, ColumnName, DBError, LedgerColumn, Result as DBResult, Rocks, TypedColumn, WriteBatch,
 };
 
 use super::{
@@ -184,15 +184,21 @@ impl BlockStorage for BlockStore {
     }
 
     fn put_block(&self, block: &BlockAny) -> Result<()> {
-        self.put_transactions_from_block(block)?;
-
+        let mut batch = WriteBatch::default();
         let block_number = block.header.number;
         let hash = block.header.hash();
+
+        let transactions_cf = self.column::<columns::Transactions>();
+        for (index, transaction) in block.transactions.iter().enumerate() {
+            transactions_cf.put_batch(&mut batch, &transaction.hash(), &(hash, index))?;
+        }
+
         let blocks_cf = self.column::<columns::Blocks>();
         let blocks_map_cf = self.column::<columns::BlockMap>();
+        blocks_cf.put_batch(&mut batch, &block_number, block)?;
+        blocks_map_cf.put_batch(&mut batch, &hash, &block_number)?;
 
-        blocks_cf.put(&block_number, block)?;
-        Ok(blocks_map_cf.put(&hash, &block_number)?)
+        Ok(self.0.write_batch(batch)?)
     }
 
     fn get_latest_block(&self) -> Result<Option<BlockAny>> {
@@ -273,63 +279,114 @@ impl BlockStore {
         let block_deployed_codes_cf = self.column::<columns::BlockDeployedCodeHashes>();
         Ok(block_deployed_codes_cf.put(&(block_number, address), hash)?)
     }
+
+    pub fn commit_block(
+        &self,
+        block: &BlockAny,
+        receipts: &[Receipt],
+        logs: &HashMap<H160, Vec<LogIndex>>,
+        deployed_codes: &[(H160, H256, Vec<u8>)],
+    ) -> Result<()> {
+        let mut batch = WriteBatch::default();
+        let block_number = block.header.number;
+        let block_hash = block.header.hash();
+
+        let transactions_cf = self.column::<columns::Transactions>();
+        for (index, transaction) in block.transactions.iter().enumerate() {
+            transactions_cf.put_batch(&mut batch, &transaction.hash(), &(block_hash, index))?;
+        }
+
+        let blocks_cf = self.column::<columns::Blocks>();
+        blocks_cf.put_batch(&mut batch, &block_number, block)?;
+
+        let blocks_map_cf = self.column::<columns::BlockMap>();
+        blocks_map_cf.put_batch(&mut batch, &block_hash, &block_number)?;
+
+        let receipts_cf = self.column::<columns::Receipts>();
+        for receipt in receipts {
+            receipts_cf.put_batch(&mut batch, &receipt.tx_hash, receipt)?;
+        }
+
+        if !logs.is_empty() {
+            let logs_cf = self.column::<columns::AddressLogsMap>();
+            logs_cf.put_batch(&mut batch, &block_number, logs)?;
+        }
+
+        let address_codes_cf = self.column::<columns::AddressCodeMap>();
+        let block_deployed_codes_cf = self.column::<columns::BlockDeployedCodeHashes>();
+        for (address, code_hash, code) in deployed_codes {
+            address_codes_cf.put_bytes_batch(&mut batch, &(*address, *code_hash), code)?;
+            block_deployed_codes_cf.put_batch(&mut batch, &(block_number, *address), code_hash)?;
+        }
+
+        let latest_block_cf = self.column::<columns::LatestBlockNumber>();
+        latest_block_cf.put_batch(&mut batch, &String::new(), &block_number)?;
+
+        Ok(self.0.write_batch(batch)?)
+    }
+
+    pub(crate) fn disconnect_latest_block_with_info(
+        &self,
+    ) -> Result<Option<(BlockAny, Option<BlockAny>)>> {
+        let Some(block) = self.get_latest_block()? else {
+            return Ok(None);
+        };
+
+        debug!(
+            "[disconnect_latest_block] disconnecting block number : {:x?}",
+            block.header.number
+        );
+        let mut batch = WriteBatch::default();
+
+        let transactions_cf = self.column::<columns::Transactions>();
+        let receipts_cf = self.column::<columns::Receipts>();
+        for tx in &block.transactions {
+            transactions_cf.delete_batch(&mut batch, &tx.hash())?;
+            receipts_cf.delete_batch(&mut batch, &tx.hash())?;
+        }
+
+        let blocks_cf = self.column::<columns::Blocks>();
+        blocks_cf.delete_batch(&mut batch, &block.header.number)?;
+
+        let blocks_map_cf = self.column::<columns::BlockMap>();
+        blocks_map_cf.delete_batch(&mut batch, &block.header.hash())?;
+
+        let latest_block_cf = self.column::<columns::LatestBlockNumber>();
+        let parent_block = self.get_block_by_hash(&block.header.parent_hash)?;
+        if let Some(ref parent) = parent_block {
+            latest_block_cf.put_batch(&mut batch, &String::new(), &parent.header.number)?;
+        } else {
+            latest_block_cf.delete_batch(&mut batch, &String::new())?;
+        }
+
+        let logs_cf = self.column::<columns::AddressLogsMap>();
+        logs_cf.delete_batch(&mut batch, &block.header.number)?;
+
+        // Retain AddressCodeMap entries (keyed by (address, code_hash)) so earlier blocks
+        // referencing the same bytecode remain intact; only drop the per-block index.
+        let block_deployed_codes_cf = self.column::<columns::BlockDeployedCodeHashes>();
+        for item in block_deployed_codes_cf.iter(
+            Some((block.header.number, H160::zero())),
+            rocksdb::Direction::Forward,
+        )? {
+            let ((block_number, address), _hash) = item?;
+
+            if block_number == block.header.number {
+                block_deployed_codes_cf
+                    .delete_batch(&mut batch, &(block.header.number, address))?;
+            } else {
+                break;
+            }
+        }
+
+        self.0.write_batch(batch)?;
+        Ok(Some((block, parent_block)))
+    }
 }
 
 impl Rollback for BlockStore {
     fn disconnect_latest_block(&self) -> Result<()> {
-        if let Some(block) = self.get_latest_block()? {
-            debug!(
-                "[disconnect_latest_block] disconnecting block number : {:x?}",
-                block.header.number
-            );
-            let mut batch = rocksdb::WriteBatch::default();
-
-            let transactions_cf = self.column::<columns::Transactions>();
-            let receipts_cf = self.column::<columns::Receipts>();
-            for tx in &block.transactions {
-                transactions_cf.delete_batch(&mut batch, &tx.hash())?;
-                receipts_cf.delete_batch(&mut batch, &tx.hash())?;
-            }
-
-            let blocks_cf = self.column::<columns::Blocks>();
-            blocks_cf.delete_batch(&mut batch, &block.header.number)?;
-
-            let blocks_map_cf = self.column::<columns::BlockMap>();
-            blocks_map_cf.delete_batch(&mut batch, &block.header.hash())?;
-
-            let latest_block_cf = self.column::<columns::LatestBlockNumber>();
-            if let Some(parent_block) = self.get_block_by_hash(&block.header.parent_hash)? {
-                latest_block_cf.put_batch(
-                    &mut batch,
-                    &String::new(),
-                    &parent_block.header.number,
-                )?;
-            } else {
-                latest_block_cf.delete_batch(&mut batch, &String::new())?;
-            }
-
-            let logs_cf = self.column::<columns::AddressLogsMap>();
-            logs_cf.delete_batch(&mut batch, &block.header.number)?;
-
-            // Retain AddressCodeMap entries (keyed by (address, code_hash)) so earlier blocks
-            // referencing the same bytecode remain intact; only drop the per-block index.
-            let block_deployed_codes_cf = self.column::<columns::BlockDeployedCodeHashes>();
-            for item in block_deployed_codes_cf.iter(
-                Some((block.header.number, H160::zero())),
-                rocksdb::Direction::Forward,
-            )? {
-                let ((block_number, address), _hash) = item?;
-
-                if block_number == block.header.number {
-                    block_deployed_codes_cf
-                        .delete_batch(&mut batch, &(block.header.number, address))?;
-                } else {
-                    break;
-                }
-            }
-
-            self.0.write(batch)?;
-        }
+        self.disconnect_latest_block_with_info()?;
         Ok(())
     }
 }
@@ -803,6 +860,137 @@ mod tests {
                 .unwrap()
                 .is_none());
             assert!(store.get_block_by_number(&U256::zero()).unwrap().is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_block_atomic_multi_cf_rollback_and_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "ain_evm_block_store_commit_block_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let tx0 = sample_tx(0, 0x100);
+        let block0 = sample_block(0, H256::zero(), vec![tx0.clone()]);
+        let b0_hash = block0.header.hash();
+        let rec0 = sample_receipt(&tx0, &block0, 0);
+        let addr0 = H160::from_low_u64_be(0x1001);
+        let code0_hash = H256::from_low_u64_be(0xc000);
+        let code0 = vec![0x60, 0x00];
+        let mut logs0 = HashMap::new();
+        logs0.insert(addr0, vec![sample_log(tx0.hash(), &block0, addr0, 0)]);
+
+        // Block 1 has no logs (verifies AddressLogsMap is not written when empty)
+        let tx1 = sample_tx(1, 0x200);
+        let block1 = sample_block(1, b0_hash, vec![tx1.clone()]);
+        let b1_hash = block1.header.hash();
+        let rec1 = sample_receipt(&tx1, &block1, 0);
+
+        // Block 2 has logs across 2 addresses and deployed codes at non-zero addresses
+        let tx2 = sample_tx(2, 0x300);
+        let block2 = sample_block(2, b1_hash, vec![tx2.clone()]);
+        let b2_hash = block2.header.hash();
+        let rec2 = sample_receipt(&tx2, &block2, 0);
+        let addr2_a = H160::from_low_u64_be(0x2002);
+        let code2_a_hash = H256::from_low_u64_be(0xc002);
+        let code2_a = vec![0x60, 0x02];
+        let addr2_b = H160::repeat_byte(0xfe);
+        let code2_b_hash = H256::from_low_u64_be(0xc003);
+        let code2_b = vec![0x60, 0x03];
+        let mut logs2 = HashMap::new();
+        logs2.insert(addr2_a, vec![sample_log(tx2.hash(), &block2, addr2_a, 0)]);
+        logs2.insert(addr2_b, vec![sample_log(tx2.hash(), &block2, addr2_b, 1)]);
+
+        {
+            let store = BlockStore::new(&dir).expect("open BlockStore");
+            store
+                .commit_block(
+                    &block0,
+                    &[rec0],
+                    &logs0,
+                    &[(addr0, code0_hash, code0.clone())],
+                )
+                .unwrap();
+            store
+                .commit_block(&block1, &[rec1], &HashMap::new(), &[])
+                .unwrap();
+            store
+                .commit_block(
+                    &block2,
+                    &[rec2],
+                    &logs2,
+                    &[
+                        (addr2_a, code2_a_hash, code2_a.clone()),
+                        (addr2_b, code2_b_hash, code2_b.clone()),
+                    ],
+                )
+                .unwrap();
+        }
+
+        // Reopen and verify all 8 data CFs persisted across reopen
+        {
+            let store = BlockStore::new(&dir).expect("reopen BlockStore after commit_block");
+            assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b2_hash);
+            assert_eq!(store.get_block_by_number(&U256::zero()).unwrap().unwrap().header.hash(), b0_hash);
+            assert_eq!(store.get_block_by_number(&U256::from(1)).unwrap().unwrap().header.hash(), b1_hash);
+            assert_eq!(store.get_block_by_hash(&b2_hash).unwrap().unwrap().header.number, U256::from(2));
+            assert_eq!(store.get_transaction_by_hash(&tx2.hash()).unwrap().unwrap().hash(), tx2.hash());
+            assert_eq!(store.get_receipt(&tx2.hash()).unwrap().unwrap().block_hash, b2_hash);
+            assert!(store.get_logs(&U256::from(1)).unwrap().is_none());
+            assert_eq!(store.get_logs(&U256::from(2)).unwrap().unwrap().len(), 2);
+            assert_eq!(store.get_code_by_hash(addr2_a, &code2_a_hash).unwrap().unwrap(), code2_a);
+            assert_eq!(store.get_code_by_hash(addr2_b, &code2_b_hash).unwrap().unwrap(), code2_b);
+
+            let deployed_cf = store.column::<columns::BlockDeployedCodeHashes>();
+            assert_eq!(deployed_cf.get(&(U256::zero(), addr0)).unwrap(), Some(code0_hash));
+            assert_eq!(deployed_cf.get(&(U256::from(2), addr2_a)).unwrap(), Some(code2_a_hash));
+            assert_eq!(deployed_cf.get(&(U256::from(2), addr2_b)).unwrap(), Some(code2_b_hash));
+
+            // Multi-block rollback: disconnect 2 -> 1 -> 0
+            store.disconnect_latest_block().unwrap();
+            assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b1_hash);
+            assert!(store.get_block_by_number(&U256::from(2)).unwrap().is_none());
+            assert!(store.get_block_by_hash(&b2_hash).unwrap().is_none());
+            assert!(store.get_transaction_by_hash(&tx2.hash()).unwrap().is_none());
+            assert!(store.get_receipt(&tx2.hash()).unwrap().is_none());
+            assert!(store.get_logs(&U256::from(2)).unwrap().is_none());
+            assert!(deployed_cf.get(&(U256::from(2), addr2_a)).unwrap().is_none());
+            assert!(deployed_cf.get(&(U256::from(2), addr2_b)).unwrap().is_none());
+            // AddressCodeMap entries retained
+            assert_eq!(store.get_code_by_hash(addr2_a, &code2_a_hash).unwrap().unwrap(), code2_a);
+            assert_eq!(store.get_code_by_hash(addr2_b, &code2_b_hash).unwrap().unwrap(), code2_b);
+
+            store.disconnect_latest_block().unwrap();
+            assert_eq!(store.get_latest_block().unwrap().unwrap().header.hash(), b0_hash);
+            assert!(store.get_block_by_number(&U256::from(1)).unwrap().is_none());
+            assert!(store.get_transaction_by_hash(&tx1.hash()).unwrap().is_none());
+            assert!(store.get_receipt(&tx1.hash()).unwrap().is_none());
+
+            // Disconnect genesis block 0 -> deletes LatestBlockNumber and block 0 deployed-code index
+            store.disconnect_latest_block().unwrap();
+            assert!(store.get_latest_block().unwrap().is_none());
+            assert!(store
+                .column::<columns::LatestBlockNumber>()
+                .get(&String::new())
+                .unwrap()
+                .is_none());
+            assert!(deployed_cf.get(&(U256::zero(), addr0)).unwrap().is_none());
+            assert_eq!(store.get_code_by_hash(addr0, &code0_hash).unwrap().unwrap(), code0);
+        }
+
+        // Reopen and verify empty tip persisted
+        {
+            let store = BlockStore::new(&dir).expect("reopen BlockStore after full rollback");
+            assert!(store.get_latest_block().unwrap().is_none());
+            assert!(store
+                .column::<columns::LatestBlockNumber>()
+                .get(&String::new())
+                .unwrap()
+                .is_none());
         }
 
         let _ = std::fs::remove_dir_all(&dir);

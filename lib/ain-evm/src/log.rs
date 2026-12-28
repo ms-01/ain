@@ -48,11 +48,10 @@ impl LogService {
         Self { storage }
     }
 
-    pub fn generate_logs_from_receipts(
-        &self,
-        receipts: &Vec<Receipt>,
+    pub fn build_logs_map(
+        receipts: &[Receipt],
         block_number: U256,
-    ) -> Result<()> {
+    ) -> Result<HashMap<H160, Vec<LogIndex>>> {
         let mut logs_map: HashMap<H160, Vec<LogIndex>> = HashMap::new();
         let mut log_index = 0_usize; // log index is a block level index
         for receipt in receipts {
@@ -66,10 +65,10 @@ impl LogService {
                 map.push(LogIndex {
                     block_hash: receipt.block_hash,
                     block_number,
-                    topics: log.clone().topics,
-                    data: log.clone().data,
+                    topics: log.topics.clone(),
+                    data: log.data.clone(),
                     log_index: U256::from(log_index),
-                    address: log.clone().address,
+                    address: log.address,
                     removed: false, // hardcoded as no reorgs on DeFiChain
                     transaction_hash: receipt.tx_hash,
                     transaction_index: U256::from(receipt.tx_index),
@@ -81,9 +80,110 @@ impl LogService {
             }
         }
 
+        Ok(logs_map)
+    }
+
+    pub fn generate_logs_from_receipts(
+        &self,
+        receipts: &Vec<Receipt>,
+        block_number: U256,
+    ) -> Result<()> {
+        let logs_map = Self::build_logs_map(receipts, block_number)?;
+
         for (address, logs) in logs_map {
             self.storage.put_logs(address, logs, block_number)?
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ethereum::{EIP658ReceiptData, Log, ReceiptV3};
+    use ethereum_types::{Bloom, H160, H256, U256};
+
+    use super::*;
+
+    fn make_receipt(tx_index: usize, tx_hash: H256, block_hash: H256, logs: Vec<Log>) -> Receipt {
+        Receipt {
+            tx_hash,
+            receipt: ReceiptV3::EIP1559(EIP658ReceiptData {
+                status_code: 1,
+                used_gas: U256::from(21_000u64),
+                logs_bloom: Bloom::default(),
+                logs,
+            }),
+            block_hash,
+            block_number: U256::from(7),
+            from: H160::from_low_u64_be(0x1111),
+            to: Some(H160::from_low_u64_be(0x2222)),
+            tx_index,
+            tx_type: 2,
+            contract_address: None,
+            logs_index: 0,
+            cumulative_gas: U256::from(21_000u64),
+            effective_gas_price: U256::from(10_000_000_000u64),
+        }
+    }
+
+    #[test]
+    fn build_logs_map_empty_receipts_returns_empty_map() {
+        let map = LogService::build_logs_map(&[], U256::from(7)).unwrap();
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn build_logs_map_groups_by_address_with_block_level_log_index() {
+        let block_hash = H256::from_low_u64_be(0xbb07);
+        let addr_a = H160::from_low_u64_be(0xaaaa);
+        let addr_b = H160::from_low_u64_be(0xbbbb);
+        let tx0_hash = H256::from_low_u64_be(0x10);
+        let tx1_hash = H256::from_low_u64_be(0x11);
+
+        let r0 = make_receipt(
+            0,
+            tx0_hash,
+            block_hash,
+            vec![
+                Log {
+                    address: addr_a,
+                    topics: vec![H256::from_low_u64_be(1)],
+                    data: vec![0x01],
+                },
+                Log {
+                    address: addr_b,
+                    topics: vec![H256::from_low_u64_be(2)],
+                    data: vec![0x02],
+                },
+            ],
+        );
+        let r1 = make_receipt(
+            1,
+            tx1_hash,
+            block_hash,
+            vec![Log {
+                address: addr_a,
+                topics: vec![H256::from_low_u64_be(3)],
+                data: vec![0x03],
+            }],
+        );
+
+        let map = LogService::build_logs_map(&[r0, r1], U256::from(7)).unwrap();
+        assert_eq!(map.len(), 2);
+
+        let logs_a = map.get(&addr_a).unwrap();
+        assert_eq!(logs_a.len(), 2);
+        assert_eq!(logs_a[0].log_index, U256::from(0));
+        assert_eq!(logs_a[0].transaction_hash, tx0_hash);
+        assert_eq!(logs_a[0].transaction_index, U256::from(0));
+        assert_eq!(logs_a[1].log_index, U256::from(2));
+        assert_eq!(logs_a[1].transaction_hash, tx1_hash);
+        assert_eq!(logs_a[1].transaction_index, U256::from(1));
+
+        let logs_b = map.get(&addr_b).unwrap();
+        assert_eq!(logs_b.len(), 1);
+        assert_eq!(logs_b[0].log_index, U256::from(1));
+        assert_eq!(logs_b[0].block_hash, block_hash);
+        assert_eq!(logs_b[0].block_number, U256::from(7));
     }
 }
