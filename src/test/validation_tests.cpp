@@ -10,6 +10,7 @@
 #include <dfi/govvariables/attributes.h>
 #include <dfi/historywriter.h>
 #include <dfi/masternodes.h>
+#include <dfi/snapshotmanager.h>
 #include <dfi/vaulthistory.h>
 #include <init.h>
 #include <key.h>
@@ -1095,14 +1096,127 @@ BOOST_AUTO_TEST_CASE(prune_checkpoint_erases_only_below_height)
     BOOST_CHECK(view.GetUndo(k10).has_value());
     BOOST_CHECK(view.GetUndo(k15).has_value());
 
-    // Calling PruneCheckpoint when no undo entries exist below the cutoff is a no-op.
+    // Calling PruneCheckpoint when no live undo entries exist below the cutoff
+    // still emits the full undo prefix range [u_0, u_height) so previously
+    // tombstoned undo SSTables are reclaimed on checkpoint crossings and restarts.
+    const auto expectedBegin = DbTypeToBytes(std::make_pair(CUndosView::ByUndoKey::prefix(), UndoKey{0, uint256{}}));
+    const auto expectedEnd = DbTypeToBytes(std::make_pair(CUndosView::ByUndoKey::prefix(), UndoKey{10, uint256{}}));
+    BOOST_CHECK(beginKey == expectedBegin);
+    BOOST_CHECK(endKey == expectedEnd);
+
     std::vector<unsigned char> emptyBegin;
     std::vector<unsigned char> emptyEnd;
     PruneCheckpoint(view, 10, emptyBegin, emptyEnd);
-    BOOST_CHECK(emptyBegin.empty());
-    BOOST_CHECK(emptyEnd.empty());
+    BOOST_CHECK(emptyBegin == expectedBegin);
+    BOOST_CHECK(emptyEnd == expectedEnd);
     BOOST_CHECK(view.GetUndo(k10).has_value());
     BOOST_CHECK(view.GetUndo(k15).has_value());
+
+    // height <= 0 leaves compaction bounds untouched.
+    std::vector<unsigned char> zeroBegin;
+    std::vector<unsigned char> zeroEnd;
+    PruneCheckpoint(view, 0, zeroBegin, zeroEnd);
+    BOOST_CHECK(zeroBegin.empty());
+    BOOST_CHECK(zeroEnd.empty());
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_manager_no_leak_and_full_prefix_undo_compaction)
+{
+    auto &db = pcustomcsview->GetStorage().GetStorageLevelDB()->GetDB();
+    const auto undoBegin = DbTypeToBytes(std::make_pair(CUndosView::ByUndoKey::prefix(), UndoKey{0, uint256{}}));
+    const auto undoEnd = DbTypeToBytes(std::make_pair(CUndosView::ByUndoKey::prefix(), UndoKey{50, uint256{}}));
+
+    // Populate substantial incompressible undo data below height 50 so LevelDB persists SSTables.
+    {
+        FastRandomContext rng(/*fDeterministic=*/true);
+        CCustomCSView view(*pcustomcsview);
+        for (uint32_t i = 1; i <= 200; ++i) {
+            auto payload = rng.randbytes(8192);
+            CUndo undo;
+            undo.before[TBytes{'p', static_cast<unsigned char>(i)}] = std::move(payload);
+            BOOST_REQUIRE(view.SetUndo(UndoKey{i % 40 + 1, GetRandHash()}, undo).ok);
+        }
+        view.Flush();
+        pcustomcsview->Flush();
+        BOOST_REQUIRE(pcustomcsDB->Flush());
+        pcustomcsDB->Compact(undoBegin, undoEnd);
+    }
+
+    const size_t sizeBefore = db->EstimateSize(refTBytes(const_cast<TBytes &>(undoBegin)),
+                                               refTBytes(const_cast<TBytes &>(undoEnd)));
+    BOOST_REQUIRE_GT(sizeBefore, 100000U);
+
+    // Trigger repeated same-key GetSnapshots() calls (no near-tip cached snapshot)
+    // and keep handles across current*Snapshot replacement to verify zero leaks
+    // and safe lifetime after overwrite.
+    std::vector<SnapshotCollection> heldSnapshots;
+    psnapshotManager->SetBlockSnapshots(pcustomcsview->GetStorage(),
+                                        paccountHistoryDB.get(),
+                                        pvaultHistoryDB.get(),
+                                        ::ChainActive().Tip(),
+                                        false);
+    for (int i = 0; i < 4; ++i) {
+        heldSnapshots.push_back(GetSnapshots());
+    }
+
+    // Concurrent calls at the same block height must not leak or corrupt snapshots.
+    {
+        std::vector<std::future<SnapshotCollection>> futures;
+        for (int i = 0; i < 4; ++i) {
+            futures.push_back(std::async(std::launch::async, [] { return GetSnapshots(); }));
+        }
+        for (auto &f : futures) {
+            heldSnapshots.push_back(f.get());
+        }
+    }
+
+    // Prune and compact while snapshots are still pinned (tombstones stay behind snapshot).
+    {
+        std::vector<unsigned char> begin;
+        std::vector<unsigned char> end;
+        PruneCheckpoint(*pcustomcsview, 50, begin, end);
+        pcustomcsview->Flush();
+        BOOST_REQUIRE(pcustomcsDB->Flush());
+        pcustomcsDB->Compact(begin, end);
+    }
+
+    // While snapshots are pinned, tombstoned undo data cannot be reclaimed by compaction.
+    const size_t sizeWhilePinned = db->EstimateSize(refTBytes(const_cast<TBytes &>(undoBegin)),
+                                                    refTBytes(const_cast<TBytes &>(undoEnd)));
+    BOOST_CHECK_GT(sizeWhilePinned, sizeBefore / 2);
+
+    // Replacing current snapshots with nearTip=false while callers still hold earlier
+    // handles must keep those handles valid until destroyed.
+    psnapshotManager->SetBlockSnapshots(pcustomcsview->GetStorage(),
+                                        paccountHistoryDB.get(),
+                                        pvaultHistoryDB.get(),
+                                        ::ChainActive().Tip(),
+                                        false);
+    for (const auto &snap : heldSnapshots) {
+        BOOST_CHECK(std::get<0>(snap) != nullptr);
+    }
+
+    // Release all checked-out handles and clear current snapshots.
+    heldSnapshots.clear();
+    psnapshotManager->SetBlockSnapshots(pcustomcsview->GetStorage(),
+                                        paccountHistoryDB.get(),
+                                        pvaultHistoryDB.get(),
+                                        ::ChainActive().Tip(),
+                                        false);
+
+    // Second PruneCheckpoint with zero live undo keys below height 50 must still
+    // emit the full undo prefix range so compaction reclaims tombstoned SSTables.
+    std::vector<unsigned char> begin2;
+    std::vector<unsigned char> end2;
+    PruneCheckpoint(*pcustomcsview, 50, begin2, end2);
+    BOOST_CHECK(begin2 == undoBegin);
+    BOOST_CHECK(end2 == undoEnd);
+
+    pcustomcsDB->Compact(begin2, end2);
+
+    const size_t sizeAfter = db->EstimateSize(refTBytes(const_cast<TBytes &>(undoBegin)),
+                                              refTBytes(const_cast<TBytes &>(undoEnd)));
+    BOOST_CHECK_LT(sizeAfter, sizeBefore / 10);
 }
 
 BOOST_AUTO_TEST_CASE(storage_leveldb_flush_skips_empty_batch)

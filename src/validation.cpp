@@ -2919,12 +2919,17 @@ void PruneCheckpoint(CCustomCSView &mnview,
         return pruned.DelUndo(key).ok;
     });
     if (pruneStarted) {
-        auto &map = pruned.GetStorage().GetRaw();
-        begin = map.begin()->first;
-        end = map.rbegin()->first;
         pruned.Flush();
         LogPrintf("Pruning undo data finished.\n");
         LogPrint(BCLog::BENCH, "    - Pruning undo data takes: %dms\n", GetTimeMillis() - time);
+    }
+    if (height > 0) {
+        // Always span the full undo prefix up to height so previously tombstoned
+        // undo SSTables stranded by earlier snapshots are reclaimed on checkpoint
+        // crossings and restarts even when no live keys remain below height.
+        begin = DbTypeToBytes(std::make_pair(CUndosView::ByUndoKey::prefix(), UndoKey{0, uint256{}}));
+        end = DbTypeToBytes(
+            std::make_pair(CUndosView::ByUndoKey::prefix(), UndoKey{static_cast<uint32_t>(height), uint256{}}));
     }
 }
 
