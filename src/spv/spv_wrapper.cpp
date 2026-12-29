@@ -204,12 +204,9 @@ CSpvWrapper::CSpvWrapper(bool isMainnet, size_t nCacheSize, bool fMemory, bool f
 {
     SetCheckpoints();
 
-    // Configuring spv logs:
-    // (we need intermediate persistent storage for filename here)
-    spv_internal_logfilename = fs::PathToString(AbsPathForConfigVal(fs::PathFromString("spv.log")));
-    spv_logfilename = spv_internal_logfilename.c_str();
-    LogPrint(BCLog::SPV, "internal logs set to %s\n", spv_logfilename);
+    // SPV peer logs are routed through BCLog::SPV (-debug=spv).
     spv_log2console = 0;
+    LogPrint(BCLog::SPV, "spv peer logging routed to debug log category spv\n");
     spv_mainnet = isMainnet ? 1 : 0;
 }
 

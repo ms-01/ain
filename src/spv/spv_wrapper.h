@@ -81,7 +81,6 @@ private:
     std::unique_ptr<CDBBatch> batch;
 
     BRPeerManager *manager = nullptr;
-    std::string spv_internal_logfilename;
 
     using db_tx_rec    = std::pair<TBytes, std::pair<uint32_t, uint32_t>>;  // serialized tx, blockHeight, timeStamp
     using db_block_rec = std::pair<TBytes, uint32_t>;                       // serialized block, blockHeight
