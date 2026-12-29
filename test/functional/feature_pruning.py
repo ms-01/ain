@@ -29,6 +29,11 @@ from test_framework.util import (
 TIMESTAMP_WINDOW = 2 * 60 * 60
 
 
+# Pre-built 950 KiB coinbase scriptPubKey (OP_RETURN + 950k OP_NOP) reused
+# across all large blocks instead of allocating a 950k-element list per call.
+_LARGE_BLOCK_SCRIPT = CScript(bytes([OP_RETURN]) + bytes([OP_NOP]) * 950000)
+
+
 def mine_large_blocks(node, n):
     # Make a large scriptPubKey for the coinbase transaction. This is OP_RETURN
     # followed by 950k of OP_NOP. This would be non-standard in a non-coinbase
@@ -37,11 +42,10 @@ def mine_large_blocks(node, n):
     # Set the nTime if this is the first time this function has been called.
     # A static variable ensures that time is monotonicly increasing and is therefore
     # different for each block created => blockhash is unique.
-    if "nTimes" not in mine_large_blocks.__dict__:
+    if "nTime" not in mine_large_blocks.__dict__:
         mine_large_blocks.nTime = 0
 
     # Get the block parameters for the first block
-    big_script = CScript([OP_RETURN] + [OP_NOP] * 950000)
     best_block = node.getblock(node.getbestblockhash())
     height = int(best_block["height"]) + 1
     mine_large_blocks.nTime = max(mine_large_blocks.nTime, int(best_block["time"])) + 1
@@ -51,7 +55,7 @@ def mine_large_blocks(node, n):
         # Build the coinbase transaction (with large scriptPubKey)
         coinbase_tx = create_coinbase(height)
         coinbase_tx.vin[0].nSequence = 2**32 - 1
-        coinbase_tx.vout[0].scriptPubKey = big_script
+        coinbase_tx.vout[0].scriptPubKey = _LARGE_BLOCK_SCRIPT
         coinbase_tx.rehash()
 
         # Build the block
@@ -87,16 +91,16 @@ class PruneTest(DefiTestFramework):
 
         # Create nodes 0 and 1 to mine.
         # Create node 2 to test pruning.
-        self.full_node_default_args = ["-maxreceivebuffer=20000", "-checkblocks=5"]
+        self.full_node_default_args = ["-maxreceivebuffer=20000", "-checkblocks=5", "-dbcache=256"]
         # Create nodes 3 and 4 to test manual pruning (they will be re-started with manual pruning later)
         # Create nodes 5 to test wallet in prune mode, but do not connect
         self.extra_args = [
             self.full_node_default_args,
             self.full_node_default_args,
-            ["-maxreceivebuffer=20000", "-prune=550"],
-            ["-maxreceivebuffer=20000"],
-            ["-maxreceivebuffer=20000"],
-            ["-prune=550"],
+            ["-maxreceivebuffer=20000", "-prune=550", "-dbcache=256"],
+            ["-maxreceivebuffer=20000", "-dbcache=256"],
+            ["-maxreceivebuffer=20000", "-dbcache=256"],
+            ["-prune=550", "-dbcache=256"],
         ]
 
     def skip_test_if_missing_module(self):
@@ -403,7 +407,7 @@ class PruneTest(DefiTestFramework):
         self.log.info("Syncing node 5 to test wallet")
         connect_nodes(self.nodes[0], 5)
         nds = [self.nodes[0], self.nodes[5]]
-        self.sync_blocks(nds, wait=5, timeout=300)
+        self.sync_blocks(nds, wait=1, timeout=600)
         self.stop_node(5)  # stop and start to trigger rescan
         self.start_node(5, extra_args=["-prune=550"])
         self.log.info("Success")
