@@ -22,15 +22,20 @@
 //  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 //  THE SOFTWARE.
 
+#include <logging.h>
 #include <netbase.h>
 #include <protocol.h>
 
+#include <cstdarg>
+#include <cstdio>
 #include <stdlib.h>
 #include <float.h>
 #include <inttypes.h>
 #include <string.h>
 #include <chrono>
 #include <limits>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <compat.h>
 #include <sys/time.h>
@@ -88,9 +93,67 @@
 //   are generated and local peer sends filterload with an updated bloom filter
 // - after filterload is sent, getdata is sent to re-request recent blocks that may contain new tx matching the filter
 
-char const * spv_logfilename = NULL;
-int spv_log2console = 1;
-std::mutex log_mutex;
+#if defined(TARGET_OS_MAC)
+#include <Foundation/Foundation.h>
+#define _peer_log(...) NSLog(__VA_ARGS__)
+#elif defined(__ANDROID__)
+#include <android/log.h>
+#define _peer_log(...) __android_log_print(ANDROID_LOG_INFO, "bread", __VA_ARGS__)
+#else
+#define _peer_log(...) printf(__VA_ARGS__)
+#endif
+
+int spv_log2console = 0;
+
+namespace {
+std::mutex g_spv_console_log_mutex;
+} // namespace
+
+void BRPeerLog(const BRPeer *peer, const char *fmt, ...)
+{
+    const bool log_spv = LogAcceptCategory(BCLog::SPV);
+    const bool log_console = (spv_log2console != 0);
+    if (!log_spv && !log_console) {
+        return;
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    va_list args_copy;
+    va_copy(args_copy, args);
+    const int needed = std::vsnprintf(nullptr, 0, fmt, args_copy);
+    va_end(args_copy);
+
+    if (needed < 0) {
+        va_end(args);
+        return;
+    }
+
+    std::string msg(static_cast<size_t>(needed), '\0');
+    std::vsnprintf(&msg[0], static_cast<size_t>(needed) + 1, fmt, args);
+    va_end(args);
+
+    std::string line;
+    if (peer) {
+        char host[INET6_ADDRSTRLEN];
+        BRPeerHostSafe(peer, host);
+        line.reserve(strlen(host) + 8 + msg.size() + 2);
+        line.append(host);
+        line.push_back(':');
+        line.append(std::to_string(peer->port));
+        line.push_back(' ');
+    }
+    line.append(msg);
+    line.push_back('\n');
+
+    if (log_spv) {
+        LogPrint(BCLog::SPV, "%s", line.c_str());
+    }
+    if (log_console) {
+        std::lock_guard<std::mutex> lock(g_spv_console_log_mutex);
+        _peer_log("%s", line.c_str());
+    }
+}
 
 typedef enum {
     inv_undefined = 0,

@@ -27,7 +27,6 @@
 
 #include <stddef.h>
 #include <inttypes.h>
-#include <mutex>
 
 #include <compat.h>
 #include <spv/support/BRAddress.h>
@@ -36,57 +35,16 @@
 #include <spv/bitcoin/BRMerkleBlock.h>
 
 /// define logs
-#define console_peer_log(peer, ...) { \
-    if (spv_log2console) { \
-        log_mutex.lock(); \
-        if (peer) { \
-            char host[INET6_ADDRSTRLEN]; \
-            BRPeerHostSafe((BRPeer const*)peer, host); \
-            _peer_log("%s:%" PRIu16 " " _va_first(__VA_ARGS__, NULL) "\n", host, ((BRPeer const*)peer)->port, _va_rest(__VA_ARGS__, NULL)); \
-        } else { \
-            _peer_log(_va_first(__VA_ARGS__, NULL) "\n", _va_rest(__VA_ARGS__, NULL)); \
-        } \
-        log_mutex.unlock(); \
-    } \
-}
-
-#define peer_log(peer, ...) { console_peer_log(peer, __VA_ARGS__); file_peer_log(peer, __VA_ARGS__); }
-
-#define _va_first(first, ...) first
-#define _va_rest(first, ...) __VA_ARGS__
-
-#define file_peer_log(peer, ...) { \
-    log_mutex.lock(); \
-    FILE* logfile = NULL; \
-    if (spv_logfilename && (logfile = fopen(spv_logfilename, "a"))) { \
-        setbuf(logfile, NULL); \
-        if (peer) { \
-            char host[INET6_ADDRSTRLEN]; \
-            BRPeerHostSafe((BRPeer const*)peer, host); \
-            fprintf(logfile, "%s:%" PRIu16 " " _va_first(__VA_ARGS__, NULL) "\n", host, ((BRPeer const*)peer)->port, _va_rest(__VA_ARGS__, NULL)); \
-        } else { \
-            fprintf(logfile, _va_first(__VA_ARGS__, NULL) "\n", _va_rest(__VA_ARGS__, NULL)); \
-        } \
-        fclose(logfile); \
-    } \
-    log_mutex.unlock(); \
-}
-//#endif
-
-#if defined(TARGET_OS_MAC)
-#include <Foundation/Foundation.h>
-#define _peer_log(...) NSLog(__VA_ARGS__)
-#elif defined(__ANDROID__)
-#include <android/log.h>
-#define _peer_log(...) __android_log_print(ANDROID_LOG_INFO, "bread", __VA_ARGS__)
-#else
-#include <stdio.h>
-#define _peer_log(...) printf(__VA_ARGS__)
+struct BRPeerStruct;
+void BRPeerLog(const struct BRPeerStruct *peer, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
 #endif
+    ;
 
-extern char const * spv_logfilename;
+#define peer_log(peer, ...) BRPeerLog((const struct BRPeerStruct *)(peer), __VA_ARGS__)
+
 extern int spv_log2console;
-extern std::mutex log_mutex;
 
 #ifndef INET6_ADDRSTRLEN // defined in netinet/in.h
 #define INET6_ADDRSTRLEN 46

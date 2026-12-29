@@ -3,9 +3,15 @@
 // file LICENSE or http://www.opensource.org/licenses/mit-license.php.
 
 #include <test/setup_common.h>
+#include <logging.h>
 #include <spv/bitcoin/BRPeer.h>
+#include <util/system.h>
 
 #include <boost/test/unit_test.hpp>
+
+#include <fstream>
+#include <sstream>
+#include <string>
 
 #ifndef WIN32
 #include <arpa/inet.h>
@@ -138,5 +144,121 @@ BOOST_AUTO_TEST_CASE(spv_peer_wait_socket_writable_timeout)
     BOOST_CHECK_EQUAL(BRPeerWaitSocketWritable(sv[0], -1.0), 0);
 }
 #endif
+
+BOOST_AUTO_TEST_CASE(spv_peer_log_suppressed_when_disabled)
+{
+    struct LoggerGuard {
+        BCLog::Logger& logger = LogInstance();
+        fs::path prev_path = logger.m_file_path;
+        bool prev_to_file = logger.m_print_to_file;
+        bool prev_to_console = logger.m_print_to_console;
+        bool prev_spv = logger.WillLogCategory(BCLog::SPV);
+        int prev_console = spv_log2console;
+        fs::path temp_path;
+
+        explicit LoggerGuard(const fs::path& path) : temp_path(path)
+        {
+            logger.DisconnectTestLogger();
+            logger.m_file_path = temp_path;
+            logger.m_print_to_file = true;
+            logger.m_print_to_console = false;
+            logger.DisableCategory(BCLog::SPV);
+            spv_log2console = 0;
+        }
+
+        ~LoggerGuard()
+        {
+            logger.DisconnectTestLogger();
+            logger.m_file_path = prev_path;
+            logger.m_print_to_file = prev_to_file;
+            logger.m_print_to_console = prev_to_console;
+            if (prev_spv) {
+                logger.EnableCategory(BCLog::SPV);
+            } else {
+                logger.DisableCategory(BCLog::SPV);
+            }
+            spv_log2console = prev_console;
+            fs::remove(temp_path);
+        }
+    };
+
+    const fs::path temp_log = GetDataDir() / "spv_log_disabled_test.log";
+    LoggerGuard guard(temp_log);
+    BOOST_REQUIRE(LogInstance().StartLogging());
+
+    BRPeer peer = BR_PEER_NONE;
+    peer.address = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1}};
+    peer.port = 8333;
+
+    peer_log(&peer, "suppressed peer message %d", 1);
+    peer_log(nullptr, "suppressed global message");
+
+    std::ifstream ifs(fs::PathToString(temp_log));
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string contents = oss.str();
+
+    BOOST_CHECK_EQUAL(contents.find("suppressed peer message"), std::string::npos);
+    BOOST_CHECK_EQUAL(contents.find("suppressed global message"), std::string::npos);
+    BOOST_CHECK(!fs::exists(GetDataDir() / "spv.log"));
+}
+
+BOOST_AUTO_TEST_CASE(spv_peer_log_emitted_when_enabled)
+{
+    struct LoggerGuard {
+        BCLog::Logger& logger = LogInstance();
+        fs::path prev_path = logger.m_file_path;
+        bool prev_to_file = logger.m_print_to_file;
+        bool prev_to_console = logger.m_print_to_console;
+        bool prev_spv = logger.WillLogCategory(BCLog::SPV);
+        int prev_console = spv_log2console;
+        fs::path temp_path;
+
+        explicit LoggerGuard(const fs::path& path) : temp_path(path)
+        {
+            logger.DisconnectTestLogger();
+            logger.m_file_path = temp_path;
+            logger.m_print_to_file = true;
+            logger.m_print_to_console = false;
+            logger.EnableCategory(BCLog::SPV);
+            spv_log2console = 0;
+        }
+
+        ~LoggerGuard()
+        {
+            logger.DisconnectTestLogger();
+            logger.m_file_path = prev_path;
+            logger.m_print_to_file = prev_to_file;
+            logger.m_print_to_console = prev_to_console;
+            if (prev_spv) {
+                logger.EnableCategory(BCLog::SPV);
+            } else {
+                logger.DisableCategory(BCLog::SPV);
+            }
+            spv_log2console = prev_console;
+            fs::remove(temp_path);
+        }
+    };
+
+    const fs::path temp_log = GetDataDir() / "spv_log_enabled_test.log";
+    LoggerGuard guard(temp_log);
+    BOOST_REQUIRE(LogInstance().StartLogging());
+
+    BRPeer peer = BR_PEER_NONE;
+    peer.address = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1}};
+    peer.port = 8333;
+
+    peer_log(&peer, "test message %d %s", 42, "100% literal");
+    peer_log(nullptr, "no-peer");
+
+    std::ifstream ifs(fs::PathToString(temp_log));
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string contents = oss.str();
+
+    BOOST_CHECK_NE(contents.find("127.0.0.1:8333 test message 42 100% literal"), std::string::npos);
+    BOOST_CHECK_NE(contents.find("no-peer"), std::string::npos);
+    BOOST_CHECK(!fs::exists(GetDataDir() / "spv.log"));
+}
 
 BOOST_AUTO_TEST_SUITE_END()
