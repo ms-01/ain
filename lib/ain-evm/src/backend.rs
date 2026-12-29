@@ -236,6 +236,10 @@ impl EVMBackend {
         self.overlay.inc()
     }
 
+    pub fn changeset_len(&self) -> usize {
+        self.overlay.changeset.len()
+    }
+
     pub(crate) fn apply_with_df25<I: IntoIterator<Item = (H256, H256)>>(
         &mut self,
         address: H160,

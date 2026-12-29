@@ -21,6 +21,10 @@ pub struct TemplateTxItem {
     pub gas_used: U256,
     pub logs_bloom: Bloom,
     pub receipt_v3: ReceiptAndOptionalContractAddress,
+    /// Number of overlay changeset snapshots that existed before this tx executed.
+    /// Used by `remove_txs_above_hash()` so rolling back keeps system-tx snapshots
+    /// (e.g. `update_state` / fork deployments) and every earlier valid tx intact.
+    pub pre_changeset_len: usize,
 }
 
 impl TemplateTxItem {
@@ -36,6 +40,7 @@ impl TemplateTxItem {
             gas_used: U256::zero(),
             logs_bloom,
             receipt_v3,
+            pre_changeset_len: 0,
         }
     }
 }
@@ -85,6 +90,7 @@ impl BlockTemplate {
             .checked_add(tx_update.gas_used)
             .ok_or(BlockTemplateError::ValueOverflow)?;
 
+        let pre_changeset_len = self.backend.changeset_len().saturating_sub(1);
         self.transactions.push(TemplateTxItem {
             tx: tx_update.tx,
             tx_hash,
@@ -92,6 +98,7 @@ impl BlockTemplate {
             gas_used: tx_update.gas_used,
             logs_bloom: tx_update.logs_bloom,
             receipt_v3: tx_update.receipt,
+            pre_changeset_len,
         });
         Ok(())
     }
@@ -104,6 +111,7 @@ impl BlockTemplate {
             .iter()
             .position(|item| item.tx_hash == target_hash)
         {
+            let keep_changeset_len = self.transactions[index].pre_changeset_len;
             removed_txs = self
                 .transactions
                 .drain(index..)
@@ -114,10 +122,10 @@ impl BlockTemplate {
                 acc.checked_add(tx.gas_used)
                     .ok_or(BlockTemplateError::ValueOverflow)
             })?;
-            if index == 0 {
+            if keep_changeset_len == 0 {
                 self.backend.clear_overlay();
             } else {
-                self.backend.reset_from_tx(index - 1);
+                self.backend.reset_from_tx(keep_changeset_len - 1);
             }
         }
 
