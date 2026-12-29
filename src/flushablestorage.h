@@ -140,8 +140,8 @@ private:
 class CStorageLevelDB : public CStorageKV {
 public:
     // Normal constructor
-    explicit CStorageLevelDB(const fs::path& dbName, std::size_t cacheSize, bool fMemory = false, bool fWipe = false)
-        : db{std::make_shared<CDBWrapper>(dbName, cacheSize, fMemory, fWipe)}, batch(*db) {}
+    explicit CStorageLevelDB(const fs::path& dbName, std::size_t cacheSize, bool fMemory = false, bool fWipe = false, std::size_t maxFileSize = 0)
+        : db{std::make_shared<CDBWrapper>(dbName, cacheSize, fMemory, fWipe, false, maxFileSize)}, batch(*db) {}
 
     // Snapshot constructor
     CStorageLevelDB(std::shared_ptr<CDBWrapper> &db, std::unique_ptr<CCheckedOutSnapshot> &otherSnapshot)
