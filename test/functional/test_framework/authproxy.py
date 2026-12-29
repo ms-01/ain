@@ -224,7 +224,7 @@ class AuthServiceProxy:
                 {"code": -342, "message": "missing HTTP response from server"}
             )
 
-        content_type = http_response.getheader("Content-Type")
+        content_type = http_response.getheader("Content-Type") or ""
         if "application/json" not in content_type:
             raise JSONRPCException(
                 {

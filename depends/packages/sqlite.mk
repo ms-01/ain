@@ -10,6 +10,13 @@ $(package)_cppflags+=-DSQLITE_DQS=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_D
 $(package)_cppflags+=-DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_JSON -DSQLITE_LIKE_DOESNT_MATCH_BLOBS
 $(package)_cppflags+=-DSQLITE_OMIT_DECLTYPE -DSQLITE_OMIT_PROGRESS_CALLBACK -DSQLITE_OMIT_AUTOINIT
 $(package)_cppflags+=-DSQLITE_OMIT_LOAD_EXTENSION
+# Avoid emitting R_X86_64_GOTPCRELX relocations in libsqlite3.a; older linkers
+# can mis-relax indirect `push [rip+disp]` (e.g. sqlite3_free in
+# sqlite3_overload_function) into `addr32 call`, corrupting the stack and
+# causing SIGSEGV on wallet open.
+ifeq ($(host_os)-$(host_arch),linux-x86_64)
+$(package)_cflags+=-Wa,-mrelax-relocations=no
+endif
 endef
 
 define $(package)_config_cmds

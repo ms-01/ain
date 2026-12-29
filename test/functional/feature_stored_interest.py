@@ -1312,17 +1312,20 @@ class StoredInterestTest(DefiTestFramework):
         )
         self.nodes[0].generate(60)
 
-        # Check attributes. Amount was 2.51369659 before, diff of 0.51369349 = ITH + IPB
+        # Check attributes. At DF25Height (regtest=1), PaybackLoanV2 correctly
+        # tracks currentLoanAmount (+0.00000001@DUSD) in test_payback_close_loan
+        # instead of silently dropping negative subInterest, so both totals are
+        # 1 satoshi higher than pre-DF25 (2.51369660 + 0.51369349 = 3.02739009).
         attrs = self.nodes[0].getgov("ATTRIBUTES")["ATTRIBUTES"]
         assert_equal(
             attrs["v0/live/economy/negative_interest"],
-            [f"3.02739008@{self.symbolDUSD}"],
+            [f"3.02739009@{self.symbolDUSD}"],
         )
 
         # Current total
         assert_equal(
             attrs["v0/live/economy/negative_interest_current"],
-            [f"7.51369661@{self.symbolDUSD}"],
+            [f"7.51369662@{self.symbolDUSD}"],
         )
 
         # Check interest after withdrawal

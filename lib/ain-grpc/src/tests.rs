@@ -322,7 +322,14 @@ pub(crate) mod harness {
                     )
                     .expect("apply account");
             }
-            backend.commit(false).expect("commit state")
+            let root = backend.commit(false).expect("commit state");
+            for (address, code_hash, code) in backend.take_deployed_codes() {
+                self.evm
+                    .storage
+                    .put_code(U256::zero(), address, code_hash, code)
+                    .expect("put_code");
+            }
+            root
         }
 
         pub fn store_block(&self, block: &BlockAny) {
