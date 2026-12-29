@@ -37,61 +37,42 @@ struct CBlockSnapshotKey {
     SnapshotType type{};
     int64_t height{};
     uint256 hash{};
-
-    struct Comparator {
-        bool operator()(const CBlockSnapshotKey &a, const CBlockSnapshotKey &b) const {
-            if (a.type < b.type) {
-                return true;
-            }
-            if (a.type > b.type) {
-                return false;
-            }
-            if (a.height < b.height) {
-                return true;
-            }
-            if (a.height > b.height) {
-                return false;
-            }
-            return a.hash < b.hash;
-        }
-    };
-};
-
-struct CBlockSnapshotValue {
-    const leveldb::Snapshot *snapshot;
-    int64_t count;
 };
 
 class CBlockSnapshot {
-    const leveldb::Snapshot *snapshot{};
+    std::shared_ptr<const leveldb::Snapshot> snapshot{};
     MapKV changed;
     CBlockSnapshotKey key;
 
 public:
-    CBlockSnapshot(const leveldb::Snapshot *otherSnapshot, const MapKV &otherChanged, const CBlockSnapshotKey &otherKey)
-        : snapshot(otherSnapshot),
+    CBlockSnapshot(std::shared_ptr<const leveldb::Snapshot> otherSnapshot,
+                   const MapKV &otherChanged,
+                   const CBlockSnapshotKey &otherKey)
+        : snapshot(std::move(otherSnapshot)),
           changed(otherChanged),
           key(otherKey) {}
 
-    [[nodiscard]] const leveldb::Snapshot *GetLevelDBSnapshot() const { return snapshot; }
+    [[nodiscard]] const leveldb::Snapshot *GetLevelDBSnapshot() const { return snapshot.get(); }
+    [[nodiscard]] const std::shared_ptr<const leveldb::Snapshot> &GetManagedSnapshot() const { return snapshot; }
     [[nodiscard]] const CBlockSnapshotKey &GetKey() const { return key; }
     [[nodiscard]] const MapKV &GetChanged() const { return changed; }
 };
 
 class CCheckedOutSnapshot {
-    const leveldb::Snapshot *snapshot;
+    std::shared_ptr<const leveldb::Snapshot> snapshot;
     CBlockSnapshotKey key;
 
 public:
-    explicit CCheckedOutSnapshot(const leveldb::Snapshot *otherSnapshot, const CBlockSnapshotKey &otherKey)
-        : snapshot(otherSnapshot),
+    explicit CCheckedOutSnapshot(std::shared_ptr<const leveldb::Snapshot> otherSnapshot,
+                                 const CBlockSnapshotKey &otherKey)
+        : snapshot(std::move(otherSnapshot)),
           key(otherKey) {}
     CCheckedOutSnapshot(const CCheckedOutSnapshot &) = delete;
     CCheckedOutSnapshot &operator=(const CCheckedOutSnapshot &) = delete;
 
-    ~CCheckedOutSnapshot();
+    ~CCheckedOutSnapshot() = default;
 
-    [[nodiscard]] const leveldb::Snapshot *GetLevelDBSnapshot() const { return snapshot; }
+    [[nodiscard]] const leveldb::Snapshot *GetLevelDBSnapshot() const { return snapshot.get(); }
 };
 
 class CSnapshotManager {
@@ -104,11 +85,6 @@ class CSnapshotManager {
     std::shared_ptr<CDBWrapper> historyDB;
     std::shared_ptr<CDBWrapper> vaultDB;
 
-    using CheckoutOutMap = std::map<CBlockSnapshotKey, CBlockSnapshotValue, CBlockSnapshotKey::Comparator>;
-    CheckoutOutMap checkedOutViewMap;
-    CheckoutOutMap checkedOutHistoryMap;
-    CheckoutOutMap checkedOutVaultMap;
-
 public:
     CSnapshotManager() = delete;
     CSnapshotManager(std::unique_ptr<CCustomCSView> &otherViewDB,
@@ -117,6 +93,7 @@ public:
 
     CSnapshotManager(const CSnapshotManager &other) = delete;
     CSnapshotManager &operator=(const CSnapshotManager &other) = delete;
+    ~CSnapshotManager() = default;
 
     SnapshotCollection GetSnapshots();
     void SetBlockSnapshots(CFlushableStorageKV &viewStorge,
@@ -124,7 +101,6 @@ public:
                            CVaultHistoryStorage *vaultView,
                            const CBlockIndex *block,
                            const bool nearTip);
-    void ReturnSnapshot(const CBlockSnapshotKey &key);
 
 private:
     std::optional<SnapshotCollection> GetCurrentSnapshots();
