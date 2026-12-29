@@ -265,6 +265,13 @@ bool ProcessNewBlock(const CChainParams &chainparams,
                      bool fForceProcessing,
                      bool *fNewBlock) LOCKS_EXCLUDED(cs_main);
 
+struct CCheckpointData;
+
+static constexpr int PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL = 5000;
+
+// Returns true when periodic pre-checkpoint DFI undo pruning should run at height.
+bool ShouldPrunePreCheckpointUndo(int height, const CCheckpointData &checkpoints);
+
 // Prunes undos based on checkpoints
 void PruneCheckpoint(CCustomCSView &mnview,
                      const int height,

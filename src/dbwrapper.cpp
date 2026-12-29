@@ -99,7 +99,7 @@ static void SetMaxOpenFiles(leveldb::Options *options) {
              options->max_open_files, default_open_files);
 }
 
-static leveldb::Options GetOptions(size_t nCacheSize)
+static leveldb::Options GetOptions(size_t nCacheSize, size_t maxFileSize = 0)
 {
     const auto ceil_power_of_two = [](size_t v) {
         v--;
@@ -112,6 +112,9 @@ static leveldb::Options GetOptions(size_t nCacheSize)
     options.block_cache = leveldb::NewLRUCache(nCacheSize / 2);
     options.write_buffer_size = ceil_power_of_two(std::min(static_cast<size_t>(64)
      << 20, nCacheSize / 4)); // Max of 64mb -more is not useful
+    if (maxFileSize > 0) {
+        options.max_file_size = maxFileSize;
+    }
     options.filter_policy = leveldb::NewBloomFilterPolicy(16);
     options.compression = leveldb::kNoCompression;
     options.info_log = new CDefiLevelDBLogger();
@@ -124,7 +127,7 @@ static leveldb::Options GetOptions(size_t nCacheSize)
     return options;
 }
 
-CDBWrapper::CDBWrapper(const fs::path& path, size_t nCacheSize, bool fMemory, bool fWipe, bool obfuscate)
+CDBWrapper::CDBWrapper(const fs::path& path, size_t nCacheSize, bool fMemory, bool fWipe, bool obfuscate, size_t maxFileSize)
     : m_name{fs::PathToString(path.stem())}
 {
     penv = nullptr;
@@ -132,7 +135,7 @@ CDBWrapper::CDBWrapper(const fs::path& path, size_t nCacheSize, bool fMemory, bo
     iteroptions.verify_checksums = true;
     iteroptions.fill_cache = false;
     syncoptions.sync = true;
-    options = GetOptions(nCacheSize);
+    options = GetOptions(nCacheSize, maxFileSize);
     options.create_if_missing = true;
 
     readoptions.verify_checksums = levelDBChecksum;

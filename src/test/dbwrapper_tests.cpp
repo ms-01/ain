@@ -318,4 +318,20 @@ BOOST_AUTO_TEST_CASE(iterator_string_ordering)
 
 
 
+BOOST_AUTO_TEST_CASE(dbwrapper_max_file_size)
+{
+    fs::path defaultPath = GetDataDir() / "dbwrapper_max_file_size_default";
+    CDBWrapper dbDefault(defaultPath, (1 << 20), true, false, false);
+    BOOST_CHECK_EQUAL(dbDefault.GetMaxFileSize(), static_cast<size_t>(2 * 1024 * 1024));
+
+    fs::path zeroPath = GetDataDir() / "dbwrapper_max_file_size_zero";
+    CDBWrapper dbZero(zeroPath, (1 << 20), true, false, false, 0);
+    BOOST_CHECK_EQUAL(dbZero.GetMaxFileSize(), static_cast<size_t>(2 * 1024 * 1024));
+
+    fs::path customPath = GetDataDir() / "dbwrapper_max_file_size_custom";
+    constexpr size_t customSize = 16ULL << 20;
+    CDBWrapper dbCustom(customPath, (1 << 20), true, false, false, customSize);
+    BOOST_CHECK_EQUAL(dbCustom.GetMaxFileSize(), customSize);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

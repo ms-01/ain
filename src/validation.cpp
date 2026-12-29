@@ -2871,6 +2871,8 @@ bool CChainState::ConnectBlock(const CBlock &block,
             });
             view.Flush();
         }
+    } else if (ShouldPrunePreCheckpointUndo(pindex->nHeight, chainparams.Checkpoints())) {
+        PruneCheckpoint(mnview, pindex->nHeight, compactBegin, compactEnd);
     }
 
     if (isSplitsBlock) {
@@ -2899,6 +2901,14 @@ bool CChainState::ConnectBlock(const CBlock &block,
              nTimeCallbacks * MILLI / nBlocksTotal);
 
     return true;
+}
+
+bool ShouldPrunePreCheckpointUndo(int height, const CCheckpointData &checkpoints) {
+    if (height <= 0 || checkpoints.mapCheckpoints.empty()) {
+        return false;
+    }
+    const int maxCheckpointHeight = checkpoints.mapCheckpoints.rbegin()->first;
+    return height < maxCheckpointHeight && (height % PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL) == 0;
 }
 
 void PruneCheckpoint(CCustomCSView &mnview,

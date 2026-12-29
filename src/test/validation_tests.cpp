@@ -1120,6 +1120,39 @@ BOOST_AUTO_TEST_CASE(prune_checkpoint_erases_only_below_height)
     BOOST_CHECK(zeroEnd.empty());
 }
 
+BOOST_AUTO_TEST_CASE(should_prune_pre_checkpoint_undo)
+{
+    // Empty checkpoints (-checkpoints=0): never prune periodically.
+    CCheckpointData empty;
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(0, empty));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL, empty));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(50000, empty));
+
+    // Genesis-only checkpoints (regtest): never prune periodically.
+    CCheckpointData genesisOnly;
+    genesisOnly.mapCheckpoints[0] = uint256();
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(0, genesisOnly));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL, genesisOnly));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL * 2, genesisOnly));
+
+    // Mainnet-style checkpoints up to 50000: prune strictly below max at interval multiples.
+    CCheckpointData checkpoints;
+    checkpoints.mapCheckpoints[0] = uint256();
+    checkpoints.mapCheckpoints[50000] = uint256();
+
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(-PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL, checkpoints));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(0, checkpoints));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(1, checkpoints));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL - 1, checkpoints));
+    BOOST_CHECK(ShouldPrunePreCheckpointUndo(PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL, checkpoints));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL + 1, checkpoints));
+    BOOST_CHECK(ShouldPrunePreCheckpointUndo(PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL * 2, checkpoints));
+    BOOST_CHECK(ShouldPrunePreCheckpointUndo(50000 - PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL, checkpoints));
+    // Exact max checkpoint and above are excluded.
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(50000, checkpoints));
+    BOOST_CHECK(!ShouldPrunePreCheckpointUndo(50000 + PRE_CHECKPOINT_UNDO_PRUNE_INTERVAL, checkpoints));
+}
+
 BOOST_AUTO_TEST_CASE(snapshot_manager_no_leak_and_full_prefix_undo_compaction)
 {
     auto &db = pcustomcsview->GetStorage().GetStorageLevelDB()->GetDB();
